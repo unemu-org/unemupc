@@ -2,7 +2,7 @@
 
 ## SeaVGABIOS VBE modes on the Bochs card (2026-11-28)
 
-`machines/generic-486-seabios-vbe.toml` is the generic 486 SeaBIOS board with the Bochs VBE card (16 MiB) and a second open video BIOS, SeaVGABIOS's Bochs VBE build (`seavgabios-1.17.0-unemu1-bochs`, 39,424 bytes, built by `vendor/seabios/fetch.sh` from the pinned fork with `vgaconfig-bochs`). Diskless POST shows the same text screen as the standard-VGA board; a project-owned program drives the BIOS's VBE functions 4F00h–4F03h, 4F05h and 4F08h: 640×480 at 8 (101h), 16 (111h) and 32 bpp (142h) through the E0000000h framebuffer, 8 bpp through the banked window, the eight-bit DAC and teletype in a direct-colour mode, every captured pixel checked, with identical retired counts and frames on both CPU engines (MEASURED, x86jit `60157dab`; [machine files § Generic 486 ISA board with Bochs VBE](design/machine-files.md#generic-486-isa-board-with-bochs-vbe)). Known gap: the BIOS still lists the 4 bpp planar modes 102h/104h/106h, which the card refuses, and reports success when one is set; the fix is a fork change awaiting a fork release.
+`machines/generic-486-seabios-vbe.toml` is the generic 486 SeaBIOS board with the Bochs VBE card (16 MiB) and a second open video BIOS, SeaVGABIOS's Bochs VBE build (`seavgabios-1.17.0-unemu2-bochs`, 39,424 bytes, built by `vendor/seabios/fetch.sh` from fork release `v1.17.0-unemu2` with `vgaconfig-bochs`, the same fragment the release's own recipe uses). Diskless POST shows the same text screen as the standard-VGA board; a project-owned program drives the BIOS's VBE functions 4F00h–4F03h, 4F05h and 4F08h: 640×480 at 8 (101h), 16 (111h) and 32 bpp (142h) through the E0000000h framebuffer, 8 bpp through the banked window, the eight-bit DAC and teletype in a direct-colour mode, every captured pixel checked, with identical retired counts and frames on both CPU engines (MEASURED, x86jit `60157dab`; [machine files § Generic 486 ISA board with Bochs VBE](design/machine-files.md#generic-486-isa-board-with-bochs-vbe)). The fork's third fix drops the 4 bpp planar modes 102h/104h/106h, which the card refuses: the BIOS logs their removal, the 4F00h mode list omits them and 4F02h for 102h fails with 014Fh, leaving the card's depth unchanged (MEASURED).
 
 ## Bochs VBE display adapter (2026-11-28)
 
@@ -1172,19 +1172,21 @@ a DOS extender remains unqualified.
 
 `seabios-1.17.0-unemu1-isa` remains **Listed**; the exact FreeDOS profiles
 are qualified above. The fixture now builds from the source of truth, `unemu-org/seabios`, release
-`v1.17.0-unemu1`, commit `ac8cabc4585f4922139a841b1c91cceb432b8728`: upstream rel-1.17.0 plus its
-documented 80386 fix set (`README.unemu.md`). The first fix computes
+`v1.17.0-unemu2`, commit `10e5c706ed23237bbad9714095c053d05cc30bb0`: upstream rel-1.17.0 plus its
+documented 80386 fix set (`README.unemu.md`) and, since `v1.17.0-unemu2`, the Bochs VBE mode fix,
+which leaves the system BIOS and standard-VGA bytes unchanged. The first fix computes
 `__swab32` in C instead of using the 486-only `BSWAP`. The second probes the
 math coprocessor before setting the BDA equipment flag and enabling IRQ13;
-fixes go upstream (`upc-o0j.23`). The maintainer replaced the release and tag
-under the same name to include both fixes, before any external users existed.
+fixes go upstream (`upc-o0j.23`). The maintainer replaced the `v1.17.0-unemu1`
+release and tag under the same name to include both fixes, before any external users existed.
 **MEASURED on 2026-11-25:** the pinned recipe builds a 131,072-byte BIOS, SHA-256
 `9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699`.
-The firmware config, version suffix and ROM filename remain unchanged. Both
-SeaBIOS entries pin the release source archive, SHA-256
-`f94f8720fc0cc9eedc9681b100ecba0c0d6d30d26f7a0e599c0b86f9138dac0a`,
-which includes the LGPLv3-noticed rebuild files. Catalogue IDs and ROM
-filenames stay unchanged; VGA bytes are unchanged. The normal catalogue-verified
+The firmware config, version suffix and ROM filename remain unchanged. All
+three SeaBIOS entries pin the release source archive, SHA-256
+`b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e`,
+which includes the LGPLv3-noticed rebuild files. The system BIOS and
+standard-VGA catalogue IDs and every ROM filename stay unchanged; the
+standard-VGA bytes are unchanged. The normal catalogue-verified
 POST probes report BDA equipment 0024h with IRQ13 masked on the no-FPU 386,
 and 0026h with IRQ13 unmasked on both integrated-FPU 486 variants.
 

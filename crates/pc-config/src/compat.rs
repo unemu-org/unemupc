@@ -164,7 +164,7 @@ pub const MACHINE_KEYS: &[Row] = &[
 pub const CATALOGUE: &[Row] = &[
     ("seabios-1.17.0-unemu1-isa", Release(0, 0, 5)),
     ("seavgabios-1.17.0-unemu1-stdvga", Release(0, 0, 5)),
-    ("seavgabios-1.17.0-unemu1-bochs", Release(0, 0, 6)),
+    ("seavgabios-1.17.0-unemu2-bochs", Release(0, 0, 6)),
     ("kiselev-xi8088-1.0.2", BASELINE),
     ("kiselev-xi8088-1.0.2-atreset", BASELINE),
     ("unemu-at-bios-1.0.2-unemu.3", BASELINE),
@@ -736,7 +736,7 @@ mod tests {
         let entry = assembly::BoardModel::Generic486Isa
             .firmware_catalogue()
             .iter()
-            .find(|entry| entry.id == "seavgabios-1.17.0-unemu1-bochs")
+            .find(|entry| entry.id == "seavgabios-1.17.0-unemu2-bochs")
             .unwrap();
         assert_eq!(
             firmware(entry.sha256, entry.size).unwrap(),

@@ -27,17 +27,17 @@ check_sha256() {
 }
 
 REPO="https://github.com/unemu-org/seabios"
-TAG="v1.17.0-unemu1"
-COMMIT="ac8cabc4585f4922139a841b1c91cceb432b8728"
-SOURCE_TREE="1da2ab6cd26a432bbc2beb998403f8b23120a13a"
-SOURCE_SHA256="668d4e73d5664deeda5b695cee481f5fcd538559cb936a99583d20828a77c229"
-SOURCE_ARCHIVE_SHA256="f94f8720fc0cc9eedc9681b100ecba0c0d6d30d26f7a0e599c0b86f9138dac0a"
+TAG="v1.17.0-unemu2"
+COMMIT="10e5c706ed23237bbad9714095c053d05cc30bb0"
+SOURCE_TREE="5a8e8f19a0588151d43f999bd4c6c99e440834f1"
+SOURCE_SHA256="911ea4c240ed2538d17f4e825b9c73481c635d2c6413192b27f8a18653ab5331"
+SOURCE_ARCHIVE_SHA256="b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e"
 CONFIG_SHA256="d1958e10e395c8eb00ea9e99ab1c6fe86cf1acb9a0480d0f7a1b551fa4fe8e2a"
 OUTPUT_SHA256="9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699"
 VGA_CONFIG_SHA256="370f78d9c30db41bd155d7b360fbf5cd0d6e26e390e19c106c14d32dbf5b5d40"
 VGA_OUTPUT_SHA256="1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925"
 VGA_BOCHS_CONFIG_SHA256="80d550bdb1ff17be47e8a6d2438fb633edd7ceac65b729312b4d93549d35cc50"
-VGA_BOCHS_OUTPUT_SHA256="609be4bab79bf84297c50ef80c070147a2bd71ae1d457e8329b3feb5ec59b8c3"
+VGA_BOCHS_OUTPUT_SHA256="404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2"
 VERSION="1.17.0"
 EXTRAVERSION="-unemupc98-isa"
 
@@ -195,6 +195,5 @@ build_vgabios vgaconfig stdvga "$VGA_OUTPUT_SHA256" 32768 vgabios.disasm vgatree
 # standard-VGA build; the option-ROM header's length byte carries the size.
 build_vgabios vgaconfig-bochs bochs "$VGA_BOCHS_OUTPUT_SHA256" 39424 vgabios-bochs.disasm vgatree-bochs
 mv "$BUILD_DIR/release-source.tar" "$SOURCE_OUT"
-# The release recipe rebuilds the system and standard-VGA ROMs. The Bochs ROM
-# also needs this script's vgaconfig-bochs until a fork release carries it.
-echo "wrote $SOURCE_OUT (source of all three ROMs, LGPL-3.0-only; the Bochs ROM also needs vgaconfig-bochs)"
+# The archive's unemu/ recipe rebuilds all three ROMs from the same fragments.
+echo "wrote $SOURCE_OUT (source and rebuild recipe of all three ROMs, LGPL-3.0-only)"

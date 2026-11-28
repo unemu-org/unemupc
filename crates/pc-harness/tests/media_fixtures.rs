@@ -420,7 +420,7 @@ const SOURCE_ARCHIVES: &[SourceArchive] = &[
         git: None,
     },
     SourceArchive {
-        relative: "seabios/build/seabios-1.17.0-unemu1-src.tar",
+        relative: "seabios/build/seabios-1.17.0-unemu2-src.tar",
         script: include_str!("../../../vendor/seabios/fetch.sh"),
         entries: &[
             ".gitignore",
@@ -444,12 +444,16 @@ const SOURCE_ARCHIVES: &[SourceArchive] = &[
                 "unemu/vgaconfig",
                 include_str!("../../../vendor/seabios/vgaconfig"),
             ),
+            (
+                "unemu/vgaconfig-bochs",
+                include_str!("../../../vendor/seabios/vgaconfig-bochs"),
+            ),
         ],
-        marker: ("unemu/BUILD.md", "Release `v1.17.0-unemu1`"),
+        marker: ("unemu/BUILD.md", "Release `v1.17.0-unemu2`"),
         absent: &[".git", "out"],
         git: Some((
-            "seabios-1.17.0-unemu1",
-            "ac8cabc4585f4922139a841b1c91cceb432b8728",
+            "seabios-1.17.0-unemu2",
+            "10e5c706ed23237bbad9714095c053d05cc30bb0",
         )),
     },
 ];

@@ -13,7 +13,7 @@ use video::{Frame, PixelFormat};
 
 const CPU_REV: &str = "dd4316586f1459cec0618008b17817a0d26245a2";
 const PROGRAM: &[u8] = include_bytes!("fixtures/seabios-vbe.bin");
-const BOCHS_ROM_SHA256: &str = "609be4bab79bf84297c50ef80c070147a2bd71ae1d457e8329b3feb5ec59b8c3";
+const BOCHS_ROM_SHA256: &str = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2";
 
 fn cranelift() -> JitBackendFactory {
     JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()))
@@ -160,7 +160,7 @@ fn generic486_vbe_shipped_file_has_listed_pinned_firmware_and_assembles() {
         .iter()
         .find(|entry| entry.sha256 == BOCHS_ROM_SHA256)
         .unwrap();
-    assert_eq!(entry.id, "seavgabios-1.17.0-unemu1-bochs");
+    assert_eq!(entry.id, "seavgabios-1.17.0-unemu2-bochs");
     assert_eq!(entry.status, FirmwareStatus::Listed);
     assert_eq!(entry.size, 39424);
     let video = config
@@ -225,12 +225,12 @@ fn generic486_vbe_diskless_post_text_matches_the_standard_vga_board() {
     assert!(vbe_serial.contains("VBE DISPI: lfb_addr=e0000000, size 16 MB"));
     assert!(!vbe_serial.contains("No VBE DISPI interface detected"));
     assert!(std_serial.contains("Start SeaVGABIOS (version 1.17.0-unemupc-stdvga)"));
-    // Only the modes wider than the card's 2560-pixel GETCAPS maximum go;
-    // every other mode fits 16 MiB. Add 102h, 104h and 106h when the fork
-    // release drops depth-4 modes.
+    // The planar 4 bpp modes go because the card refuses depth 4, and the
+    // modes wider than its 2560-pixel GETCAPS maximum go; every other mode
+    // fits 16 MiB.
     assert_eq!(
         removed_modes(&vbe_serial),
-        [0x199, 0x19A, 0x19B, 0x19C, 0x19D, 0x19E]
+        [0x102, 0x104, 0x106, 0x199, 0x19A, 0x19B, 0x19C, 0x19D, 0x19E]
     );
 }
 
@@ -392,13 +392,11 @@ fn generic486_vbe_bios_functions_drive_the_card_on_both_engines() {
     for mode in [0x101, 0x110, 0x111, 0x112, 0x142] {
         assert!(run.mode_list.contains(&mode), "{mode:X}");
     }
-    // The 4 bpp planar modes are still offered, although the card refuses
-    // depth 4; the widest modes are gone. Flip this when the fork release
-    // drops depth-4 modes.
-    for mode in [0x102, 0x104, 0x106] {
-        assert!(run.mode_list.contains(&mode), "{mode:X}");
+    // The 4 bpp planar modes, which the card refuses, and the widest modes
+    // are gone.
+    for mode in [0x102, 0x104, 0x106, 0x199] {
+        assert!(!run.mode_list.contains(&mode), "{mode:X}");
     }
-    assert!(!run.mode_list.contains(&0x199));
 
     // 4F01h for 640×480 at 8, 16 and 32 bpp.
     for offset in [0x04, 0x06, 0x08] {
@@ -409,7 +407,7 @@ fn generic486_vbe_bios_functions_drive_the_card_on_both_engines() {
     check_mode_block(&run.modes[2], 32, 6, 2560, [8, 16, 8, 8, 8, 0, 8, 24]);
 
     // 4F02h and 4F08h.
-    for offset in [0x0A, 0x0C, 0x10, 0x14, 0x16, 0x18, 0x1A, 0x1E, 0x20, 0x24] {
+    for offset in [0x0A, 0x0C, 0x10, 0x14, 0x16, 0x18, 0x1A, 0x1E, 0x20] {
         assert_eq!(word(results, offset), 0x004F, "result at {offset:#x}");
     }
     assert_eq!(
@@ -423,9 +421,9 @@ fn generic486_vbe_bios_functions_drive_the_card_on_both_engines() {
     }
     assert_eq!(word(results, 0x1C), 4, "4F05h current bank");
     assert_eq!(word(results, 0x22), 0x4111, "4F03h mode and LFB flag");
-    // 4F02h for the planar mode 102h reports success, but the card kept
-    // the previous 16 bpp: the BIOS never reads the depth back. Flip this
-    // when the fork release drops depth-4 modes (4F02h then fails).
+    // 4F02h for the planar mode 102h fails (AH=01h: the BIOS no longer
+    // knows the mode), and the card keeps the previous 16 bpp.
+    assert_eq!(word(results, 0x24), 0x014F, "4F02h for mode 102h");
     assert_eq!(word(results, 0x26), 16, "DISPI BPP after mode 102h");
 
     let markers: Vec<u16> = run.stages.iter().map(|stage| stage.0).collect();

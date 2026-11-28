@@ -395,19 +395,21 @@ a RAM marker and checking the 386 reset signature, CS hidden base, A20 source
 combinations and reset-storm report. No IBM 5170 reset wiring is changed.
 
 The firmware is built from `unemu-org/seabios`, pinned at release
-`v1.17.0-unemu1`, commit `ac8cabc4585f4922139a841b1c91cceb432b8728`: upstream rel-1.17.0 plus the
-fork's documented 80386 compatibility fixes. The initial fix replaces inline
+`v1.17.0-unemu2`, commit `10e5c706ed23237bbad9714095c053d05cc30bb0`: upstream rel-1.17.0 plus the
+fork's documented 80386 compatibility fixes and its Bochs VBE mode fix. The initial fix replaces inline
 `BSWAP` in `__swab32` with 386-compatible C. The second fix probes the math
 coprocessor before reporting it in the BDA equipment word and enabling IRQ13.
 The fork is the source of truth;
 fixes go upstream (`upc-o0j.23`). The catalogue ID distinguishes this fix set
 from the former upstream fixture, while its ROM filename stays unchanged.
-Both SeaBIOS catalogue entries pin the verified release source archive
-`vendor/seabios/build/seabios-1.17.0-unemu1-src.tar` (SHA-256
-`f94f8720fc0cc9eedc9681b100ecba0c0d6d30d26f7a0e599c0b86f9138dac0a`).
-It includes the rebuild recipe. The maintainer replaced the release and tag
-under the same name to include both fixes, before any external users existed.
-Catalogue IDs and ROM filenames stay unchanged; the BIOS and source pins change.
+All three SeaBIOS catalogue entries pin the verified release source archive
+`vendor/seabios/build/seabios-1.17.0-unemu2-src.tar` (SHA-256
+`b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e`).
+It includes the rebuild recipe of all three ROMs. The maintainer once replaced
+the `v1.17.0-unemu1` release and tag under the same name to include both 80386
+fixes, before any external users existed. Release `v1.17.0-unemu2` leaves the
+system BIOS and standard-VGA bytes unchanged, so their catalogue IDs keep the
+`unemu1` names; ROM filenames stay unchanged.
 
 **MEASURED at CPU pin `b7c10b6f` (2026-11-24):** the shipped diskless
 machine completes POST within a 10,000,000-step bound. Port 402h reports
@@ -645,13 +647,14 @@ SeaVGABIOS Bochs VBE build as its video ROM:
 ```toml
 [[firmware.option_roms]]
 image = "../vendor/seabios/build/vgabios-1.17.0-bochs.bin"
-sha256 = "609be4bab79bf84297c50ef80c070147a2bd71ae1d457e8329b3feb5ec59b8c3"
+sha256 = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2"
 base = 0xC0000
 ```
 
-The catalogue ID is `seavgabios-1.17.0-unemu1-bochs` (39,424 bytes,
+The catalogue ID is `seavgabios-1.17.0-unemu2-bochs` (39,424 bytes,
 LGPL-3.0-only, built by `vendor/seabios/fetch.sh` from the same pinned fork
-commit as the other two ROMs, with our `vgaconfig-bochs`; see
+commit as the other two ROMs, with our `vgaconfig-bochs`, which matches the
+release recipe's; see
 [`vendor/seabios/README.md`](../../../vendor/seabios/README.md#bochs-vbe-rom)).
 It is delivered through fw_cfg like the standard-VGA ROM. Without the
 DISPI interface it falls back to standard VGA, so it also runs on a plain
@@ -663,13 +666,14 @@ that the card maps.
 
 - Diskless POST reaches `No bootable device.` with the same text rows and
   the same font-rendered hash as `generic-486-seabios.toml`
-  (`a9ec051a…`), at 11,020,243 retired instructions against 10,975,155
+  (`a9ec051a…`), at 11,025,005 retired instructions against 10,975,155
   after the 10,000,000-step budget. COM1 shows `Start SeaVGABIOS (version
   1.17.0-unemupc-bochs)` and `VBE DISPI: lfb_addr=e0000000, size 16 MB`.
-  The BIOS removes only modes 199h–19Eh (3840, 4096 and 5120 pixels wide,
+  The BIOS removes the planar 4 bpp modes 102h, 104h and 106h, whose depth
+  the card refuses, and modes 199h–19Eh (3840, 4096 and 5120 pixels wide,
   above the card's 2560-pixel GETCAPS maximum).
 - 4F00h returns `VESA`, version 0300h and 256 × 64 KiB. The mode list holds
-  100h–107h, 10Dh–11Fh, 140h–14Ch, 175h–198h, then the standard VGA modes
+  100h, 101h, 103h, 105h, 107h, 10Dh–11Fh, 140h–14Ch, 175h–198h, then the standard VGA modes
   00h–07h, 0Dh–13h and 6Ah. The 640×480 modes are **101h** (8 bpp),
   **110h** (15), **111h** (16), **112h** (24) and **142h** (32).
 - A project-owned program (`fixtures/seabios-vbe.asm`, two sectors on a
@@ -683,15 +687,17 @@ that the card maps.
   every pixel checked; and prints `VBE` with INT 10h AH=0Eh in 111h. The
   teletype draws through INT 15h AH=87h: white glyphs only in the first
   three 8×16 cells (38, 45 and 40 lit pixels), black elsewhere. 4F03h
-  returns 4111h.
-- Both CPU engines retire 19,796,148 instructions, reach each stage at the
+  returns 4111h. 4F02h for the planar mode 102h then fails with 014Fh and
+  the DISPI BPP register still reads 16.
+- Both CPU engines retire 19,796,429 instructions, reach each stage at the
   same count and leave identical frames, results and VBE blocks.
 
-**Known limitation:** the BIOS lists the 4 bpp planar modes 102h, 104h and
-106h, which the card does not support. Setting 102h after 111h returns
-004Fh, but the DISPI BPP register still reads 16. A fork change that probes
-each mode's depth at initialisation (write BPP, read it back) removes them;
-it needs a fork release, so the shipped ROM keeps the upstream behaviour.
+**4 bpp planar modes.** The card does not support depth 4. Upstream
+SeaVGABIOS kept 102h, 104h and 106h in its list and reported success when
+one was set, with the card's previous depth left in place. The fork release
+`v1.17.0-unemu2` probes each mode's depth at initialisation (write BPP,
+read it back, with DISPI disabled) and removes the refused ones, so a guest
+sees only modes the card can show.
 
 ### Serial mouse
 

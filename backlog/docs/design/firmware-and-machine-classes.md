@@ -503,14 +503,18 @@ pin `8979fc9`, not a SeaBIOS boot result.
 
 **Firmware source (2026-11-25).** The shipped build now pins the source of
 truth, [unemu-org/seabios](https://github.com/unemu-org/seabios), at release
-`v1.17.0-unemu1`, commit `ac8cabc4585f4922139a841b1c91cceb432b8728`: upstream rel-1.17.0 plus the
+`v1.17.0-unemu2`, commit `10e5c706ed23237bbad9714095c053d05cc30bb0`: upstream rel-1.17.0 plus the
 fix set in the fork's `README.unemu.md`. The initial code fix replaces
 `__swab32`'s inline `bswapl` with C compiled for the 80386 (`byteorder.h:15–20`).
 Upstream's inline instruction requires a 486 despite `-march=i386`; the
 fw_cfg directory, ATA and block commands reach it. The second fix probes the
 math coprocessor before setting the BDA equipment bit and enabling IRQ13.
-The maintainer replaced the release and tag under the same name to include
-both fixes, before any external users existed. The old fixture shut down
+The maintainer replaced the `v1.17.0-unemu1` release and tag under the same
+name to include both fixes, before any external users existed. Release
+`v1.17.0-unemu2` adds a third fix, in SeaVGABIOS's Bochs VBE setup, which
+drops the modes whose depth the DISPI interface refuses, and the Bochs VBE
+ROM to the release recipe; the system BIOS and standard-VGA bytes are
+unchanged. The old fixture shut down
 on #UD at `0008:000F510B`, after 3,582 retired instructions. Fixes belong in
 the fork and go upstream (`upc-o0j.23`), rather than in CPU or board workarounds.
 Source citations below retain the spike's upstream revision unless marked fork.
@@ -587,7 +591,7 @@ description. ROM catalogue placement must distinguish firmware-loaded ROMs
 from pre-mapped ROMs. This distinction is implemented for video ROMs: both
 generic ISA boards use the normal `firmware.option_roms` source at C0000h,
 with catalogue `seavgabios-1.17.0-unemu1-stdvga`, or
-`seavgabios-1.17.0-unemu1-bochs` for the Bochs VBE card
+`seavgabios-1.17.0-unemu2-bochs` for the Bochs VBE card
 (machine-files.md §Generic 486 ISA board with Bochs VBE). Assembly freezes its resolved
 bytes as `vgaroms/vga-c0000.bin` and leaves C0000h empty for SeaBIOS to deploy.
 Normal pins, ROM header/checksum, board/CPU/card requirements and catalogue
@@ -686,12 +690,13 @@ and [the optional local DOOM sound probe](../user-media.md#sound-variant).
 Tested: a 131,072-byte system BIOS at E0000h, SHA-256
 `9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699`.
 It is open firmware (LGPL-3.0-only), built by `vendor/seabios/fetch.sh`
-from release `v1.17.0-unemu1`, fork commit
-`ac8cabc4585f4922139a841b1c91cceb432b8728`. Both SeaBIOS and SeaVGABIOS
-pin its corresponding source archive, SHA-256
-`f94f8720fc0cc9eedc9681b100ecba0c0d6d30d26f7a0e599c0b86f9138dac0a`;
-the replacement release includes rebuild files and documentation as well as
-the byte-swap fix and coprocessor probe. Catalogue IDs and ROM filenames stay unchanged.
+from release `v1.17.0-unemu2`, fork commit
+`10e5c706ed23237bbad9714095c053d05cc30bb0`; its bytes are unchanged since
+`v1.17.0-unemu1`, so the ID keeps that name. The system BIOS and both
+SeaVGABIOS entries pin the release source archive, SHA-256
+`b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e`,
+which includes the rebuild recipe of all three ROMs and documentation as
+well as the fixes. ROM filenames stay unchanged.
 The catalogue declares an 80386 minimum, AT keyboard/PICs and 128-byte CMOS. It belongs to both
 `generic-386-isa` and `generic-486-isa`, provides floppy/fixed-disk services and enables
 `cmos-qemu-layout`. It has no pre-mapped ROM scan window. The shipped
