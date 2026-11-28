@@ -936,6 +936,32 @@ them (one per floppy command or DSP block). `machine/tests/in_process_dma.rs`
 pins all three cases at CPU rates where a step crosses one clock, several
 or none.
 
+Plain-memory accesses skip the work after the access. A device classifies
+an MMIO access as plain memory (`Device::plain_mmio`, false by default) when
+it reads or writes storage and nothing else: it changes neither the
+device's next event, its interrupt outputs, its DMA request nor a reset
+signal, nor any state another device's next event depends on. The VGA
+classifies every valid access to its aperture so (its CPU memory path
+reaches no register; IBM VGA/XGA Technical Reference, Figs. 2-69–2-80).
+Once a served access has taken the full path and asked for no stop, the
+run's state is known: every device's next event cached, the next
+deadline's step known, no DMA pending and every wired line sampled. While
+it stays known, a plain-memory access the bus admits
+(`Bus::plain_mmio_device`: one decode window, no declared access dependents,
+the device's answer cached, no DMA party) charges the steps before it,
+synchronizes its device as before any access (so device state and trace
+stamps match) and is served by `Bus::plain_mmio`, which keeps the device's
+cached answer. The settle, the line sampling, the controller poll and the
+deadline query are skipped: they would find the same state. Every other
+access, and the first of each run, takes the full path. Debug builds check
+after each plain-memory access that every cached answer is current, every
+wired line is at its sampled level and no DMA is pending. MEASURED on
+DOOM's demo loop on a 486DX-33 machine before this path: the deadline
+query, settle and line forwarding after each display-memory store took
+about a quarter of host time under the JIT engine; with it, demo1's wall
+time fell from about 14 s to 9.1 s under the JIT engine and from about
+50 s to 45 s under the interpreter, at the same retired count.
+
 Two limits remain. A served INS element's store completes before the loop
 services DMA its port read raised, where after the ordinary stop the
 transfer runs before the store; no modelled device starts DMA on a port

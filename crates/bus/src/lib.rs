@@ -519,6 +519,71 @@ impl Bus {
         self.mmio_write(addr + u64::from(chunk), remaining, rest)
     }
 
+    /// The bus index of the device an MMIO access of `size` bytes at `addr`
+    /// (a store when `write`) reaches, when [`Bus::plain_mmio`] may serve it:
+    /// the whole access lies in one decode window, its device has no declared
+    /// access dependents (an access would synchronize them as well), its next
+    /// event is cached, it classifies the access as plain memory
+    /// ([`Device::plain_mmio`]) and `accept` admits its index. Nothing is
+    /// accessed or synchronized.
+    pub fn plain_mmio_device(
+        &self,
+        addr: u64,
+        size: u8,
+        write: bool,
+        accept: impl FnOnce(usize) -> bool,
+    ) -> Option<usize> {
+        let (index, chunk) = self.mmio_chunk(addr, size).ok()?;
+        (chunk == size
+            && self.access_dependents[index].is_empty()
+            && self.deadlines[index].is_some()
+            && self.devices[index].plain_mmio(addr, size, write)
+            && accept(index))
+        .then_some(index)
+    }
+
+    /// Serve an MMIO access [`Bus::plain_mmio_device`] admitted for the
+    /// device at `index`: a store of `value` when one is given, else a read.
+    ///
+    /// The device is synchronized at the bus clock as before any access, so
+    /// its state and trace stamps are the ones [`Bus::mmio_write`] would
+    /// leave, but it keeps its cached next event, which a plain access does
+    /// not change, and it is not marked for [`Bus::settle_accessed`], whose
+    /// second synchronization at the same clock would change nothing. Pins
+    /// are marked for sampling at the next clock, as after any access.
+    pub fn plain_mmio(
+        &mut self,
+        index: usize,
+        addr: u64,
+        size: u8,
+        value: Option<u64>,
+    ) -> Result<u64, BusError> {
+        #[cfg(feature = "host-profile")]
+        let _span = self.profile.span(device::profile::ProfilePhase::Mmio);
+        let now = self.now.get();
+        let dev = &mut self.devices[index];
+        debug_assert!(
+            self.deadlines[index].is_some(),
+            "a plain MMIO access needs the device's cached next event"
+        );
+        if self.deadlines[index] != Some(NextEvent::EveryPitClock) {
+            #[cfg(feature = "host-profile")]
+            self.profile
+                .event(device::profile::ProfileEvent::DeviceSync);
+            dev.sync(now);
+        }
+        self.pins_dirty = true;
+        let result = match value {
+            Some(value) => dev.mmio_write(addr, size, value).map(|()| 0),
+            None => dev.mmio_read(addr, size),
+        };
+        debug_assert!(
+            self.deadlines[index].is_none_or(|event| event == dev.next_event(now)),
+            "a plain MMIO access changed the next event of device {index}"
+        );
+        Ok(result?)
+    }
+
     /// Advance every device to virtual time `now` (§6).
     pub fn tick_all(&mut self, now: VClock) {
         #[cfg(feature = "host-profile")]
@@ -1497,6 +1562,122 @@ mod tests {
             self.reset();
             Ok(())
         }
+    }
+
+    /// Two bytes of storage that classify their accesses as plain memory
+    /// when `plain` is set, counting deadline queries and synchronizations.
+    struct PlainStore {
+        plain: bool,
+        bytes: [u8; 2],
+        base: u64,
+        queries: std::rc::Rc<std::cell::Cell<u32>>,
+        syncs: std::rc::Rc<std::cell::Cell<u32>>,
+    }
+
+    impl Device for PlainStore {
+        fn name(&self) -> &'static str {
+            "plain-store"
+        }
+        fn port_read(&mut self, _: u16, _: u8) -> Result<u32, DeviceError> {
+            Ok(0xFF)
+        }
+        fn port_write(&mut self, _: u16, _: u8, _: u32) -> Result<(), DeviceError> {
+            Ok(())
+        }
+        fn mmio_read(&mut self, addr: u64, size: u8) -> Result<u64, DeviceError> {
+            let offset = (addr - self.base) as usize;
+            Ok((0..usize::from(size))
+                .map(|i| u64::from(self.bytes[offset + i]) << (8 * i))
+                .sum())
+        }
+        fn mmio_write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), DeviceError> {
+            let offset = (addr - self.base) as usize;
+            for i in 0..usize::from(size) {
+                self.bytes[offset + i] = (value >> (8 * i)) as u8;
+            }
+            Ok(())
+        }
+        fn plain_mmio(&self, _: u64, _: u8, _: bool) -> bool {
+            self.plain
+        }
+        fn tick(&mut self, _: VClock) {}
+        fn sync(&mut self, _: VClock) {
+            self.syncs.set(self.syncs.get() + 1);
+        }
+        fn next_event(&self, _: VClock) -> NextEvent {
+            self.queries.set(self.queries.get() + 1);
+            NextEvent::At(VClock(1000))
+        }
+        fn irq_pending(&self) -> bool {
+            false
+        }
+        fn reset(&mut self) {}
+        fn save(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn restore(&mut self, _: &[u8]) -> Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    /// A plain-memory store is admitted only within one window of a device
+    /// that opts in, has no access dependents and has its answer cached;
+    /// served, it synchronizes the device once and keeps its cached answer,
+    /// where an ordinary store drops it.
+    #[test]
+    fn plain_mmio_keeps_the_cached_deadline_of_an_opted_in_device() {
+        let counter = || std::rc::Rc::new(std::cell::Cell::new(0));
+        let (queries, syncs) = (counter(), counter());
+        let store = |plain, base| {
+            Box::new(PlainStore {
+                plain,
+                bytes: [0; 2],
+                base,
+                queries: queries.clone(),
+                syncs: syncs.clone(),
+            }) as Box<dyn Device>
+        };
+        let mut bus = Bus::new(
+            vec![store(true, 0x2000), store(false, 0x2002)],
+            DecodeMap {
+                ports: Vec::new(),
+                mmio: vec![
+                    MmioRange {
+                        addrs: 0x2000..=0x2001,
+                        device: 0,
+                    },
+                    MmioRange {
+                        addrs: 0x2002..=0x2003,
+                        device: 1,
+                    },
+                ],
+            },
+        );
+        let admit = |bus: &Bus, addr, size| bus.plain_mmio_device(addr, size, true, |_| true);
+        assert_eq!(admit(&bus, 0x2000, 2), None, "no cached answer yet");
+        bus.next_event();
+        assert_eq!(queries.get(), 2);
+        assert_eq!(admit(&bus, 0x2000, 2), Some(0));
+        assert_eq!(admit(&bus, 0x2001, 2), None, "spans two windows");
+        assert_eq!(admit(&bus, 0x2002, 1), None, "the device does not opt in");
+        assert_eq!(bus.plain_mmio_device(0x2000, 1, true, |_| false), None);
+
+        bus.plain_mmio(0, 0x2000, 2, Some(0xBEEF)).unwrap();
+        assert_eq!(syncs.get(), 1);
+        assert_eq!(bus.plain_mmio(0, 0x2000, 2, None).unwrap(), 0xBEEF);
+        bus.settle_accessed();
+        assert_eq!(syncs.get(), 2, "nothing is left marked for the settle");
+        // Debug builds ask the device once per plain access to check the
+        // answer it keeps.
+        let checks = if cfg!(debug_assertions) { 2 } else { 0 };
+        bus.next_event();
+        assert_eq!(queries.get(), 2 + checks, "the cached answer is kept");
+
+        bus.mmio_write(0x2000, 1, 0x11).unwrap();
+        bus.next_event();
+        assert_eq!(queries.get(), 3 + checks, "an ordinary store drops it");
+        bus.add_access_coupling(0, 1).unwrap();
+        assert_eq!(admit(&bus, 0x2000, 1), None, "an access dependent");
     }
 
     fn timed_bus(event: NextEvent) -> (Bus, CallLog) {

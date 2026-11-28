@@ -609,6 +609,26 @@ pub trait Device {
     /// Write the low `size` bytes of `value` to MMIO address `addr`.
     fn mmio_write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), DeviceError>;
 
+    /// Whether an MMIO access of `size` bytes at `addr` (a store when
+    /// `write`) is plain memory: it reads or writes storage and nothing else.
+    /// It must not change this device's next event, its interrupt outputs or
+    /// its DMA request, nor any state another device's next event depends
+    /// on, nor any interrupt-controller, board-signal (reset, A20) or
+    /// memory-map or RAM-window state, and its effect must not depend on the
+    /// device clock beyond the trace stamp synchronization gives it.
+    ///
+    /// The bus may then serve the access without dropping the device's
+    /// cached deadline (`Bus::plain_mmio`), and the machine skips the settle,
+    /// the interrupt-line sampling and the deadline query that follow any
+    /// other served access (`backlog/docs/design/scheduler.md` §In-process
+    /// device access). This is a pure query. The default, false, keeps every
+    /// access on the full path; a device opts in only for accesses it can
+    /// prove plain.
+    fn plain_mmio(&self, addr: u64, size: u8, write: bool) -> bool {
+        let _ = (addr, size, write);
+        false
+    }
+
     /// Advance internal state to virtual time `now` (§6).
     ///
     /// Times earlier than the device's current time violate the caller contract:

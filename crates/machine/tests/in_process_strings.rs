@@ -299,5 +299,12 @@ fn an_access_running_past_its_served_range_returns() {
         (exits, time, retired)
     );
     // Only the byte OUT at 8Fh is served.
-    assert_eq!(count, ServedAccesses { ports: 1, mmio: 0 });
+    assert_eq!(
+        count,
+        ServedAccesses {
+            ports: 1,
+            mmio: 0,
+            plain_mmio: 0
+        }
+    );
 }

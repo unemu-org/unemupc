@@ -65,6 +65,19 @@
 //! delivers the trap first and does not stop. A deadline the access moves
 //! earlier than the run's budget ends the run there. The next deadline's
 //! step is kept between accesses.
+//!
+//! A plain-memory access ([`device::Device::plain_mmio`], the display
+//! memory window) skips the work after the access once a served access has
+//! left the run in a known state: every device's next event cached, the
+//! next deadline's step known, no stop pending, no DMA pending, and the
+//! wired lines sampled. Such an access changes no device's next event,
+//! interrupt line, DMA request or reset signal, so the settle, the line
+//! sampling, the controller poll and the deadline query that follow any
+//! other access would find exactly that state again. It still charges the
+//! steps before it and synchronizes its device, so the clock, the device
+//! and its trace stamps match the full path. Any other access, and any
+//! access while that state is unknown, takes the full path, which
+//! establishes the state afresh.
 
 use std::cell::Cell;
 use std::num::NonZeroU64;
@@ -149,12 +162,16 @@ pub struct ServedAccesses {
     pub ports: u64,
     /// MMIO accesses.
     pub mmio: u64,
+    /// Of the MMIO accesses, those served as plain memory, without the
+    /// settle and deadline query after them (see the module docs).
+    pub plain_mmio: u64,
 }
 
 impl ServedAccesses {
     pub(crate) fn add(&mut self, other: &Self) {
         self.ports += other.ports;
         self.mmio += other.mmio;
+        self.plain_mmio += other.plain_mmio;
     }
 }
 
@@ -243,8 +260,14 @@ pub(crate) struct InProcess<'a> {
     pub budget: u64,
     /// The step of this run at which the clock reaches the next device
     /// deadline (`u64::MAX` for none), as last computed with every device's
-    /// answer cached and no device touched since; `None` when unknown.
+    /// answer cached and no device touched since but by plain-memory
+    /// accesses; `None` when unknown.
     pub deadline_at: Option<u64>,
+    /// The last served access took the full path and left no stop, DMA or
+    /// unsampled line pending, and only plain-memory accesses followed it:
+    /// a plain-memory access may skip the work after it (see the module
+    /// docs). False at the start of a run.
+    pub settled: bool,
     pub outcome: ServedRun,
 }
 
@@ -330,6 +353,58 @@ impl InProcess<'_> {
         true
     }
 
+    /// Whether the device at bus index `index` is a wired DMA requester or
+    /// controller.
+    fn dma_party(&self, index: usize) -> bool {
+        self.dma_wirings
+            .iter()
+            .any(|wiring| wiring.requester == index || wiring.controller == index)
+            || self
+                .dma_channel_wirings
+                .iter()
+                .any(|route| route.requester == index || route.controller == index)
+    }
+
+    /// The bus index of the device a plain-memory MMIO access reaches, when
+    /// it may skip the work after it: the run's state is settled, the
+    /// access's charge stays short of the next deadline, and the bus admits
+    /// it ([`Bus::plain_mmio_device`]) for a device that is no DMA party.
+    /// Nothing changes here.
+    fn plain_device(&self, access: &DeviceAccess) -> Option<usize> {
+        if access.space != AccessSpace::Mmio || access.delivery || !self.settled {
+            return None;
+        }
+        if !self.deadline_at.is_some_and(|at| access.steps < at) {
+            return None;
+        }
+        self.bus
+            .plain_mmio_device(access.address, access.size, access.write, |index| {
+                !self.dma_party(index)
+            })
+    }
+
+    /// Debug builds check after a plain-memory access that it left the state
+    /// the work after a full access would have found: every cached answer
+    /// current, every wired line at its last sampled level, and no DMA
+    /// pending.
+    #[cfg(debug_assertions)]
+    fn check_plain(&self) {
+        let stale = self.bus.stale_deadlines();
+        debug_assert!(
+            stale.is_empty(),
+            "a plain-memory access changed the next event of devices {stale:?}"
+        );
+        for (line, last) in self.irq_lines.iter().zip(self.last_levels.iter()) {
+            let level = self.bus.device_irq_output(line.device, line.output);
+            debug_assert!(
+                level.is_none() || level == *last,
+                "a plain-memory access moved interrupt line {}",
+                line.irq
+            );
+        }
+        debug_assert!(!self.dma_pending(), "a plain-memory access raised DMA");
+    }
+
     /// Whether the access may be served here at all; see the module docs.
     fn eligible(&mut self, access: &DeviceAccess) -> bool {
         if access.delivery {
@@ -350,16 +425,7 @@ impl InProcess<'_> {
         // to service it (see the module docs). An MMIO access to a DMA
         // requester or controller could start a transfer the loop would run
         // before the access's instruction completes and its step is charged.
-        let dma_wirings = self.dma_wirings;
-        let channel_wirings = self.dma_channel_wirings;
-        let free = |index: usize| {
-            !dma_wirings
-                .iter()
-                .any(|wiring| wiring.requester == index || wiring.controller == index)
-                && !channel_wirings
-                    .iter()
-                    .any(|route| route.requester == index || route.controller == index)
-        };
+        let free = |index: usize| !self.dma_party(index);
         let reaches = if port {
             // Only whether the bus would fault.
             self.bus
@@ -451,15 +517,22 @@ impl InProcess<'_> {
         if port && !access.write && access.steps >= self.budget {
             return AccessResult::Fallback;
         }
-        if (port && charge == 0) || !self.eligible(access) {
+        // A RAM-window access reaches guest RAM, never the device, so the
+        // device's plain-memory classification does not apply to it.
+        let plain = in_ram
+            .is_none()
+            .then(|| self.plain_device(access))
+            .flatten();
+        if plain.is_none() && ((port && charge == 0) || !self.eligible(access)) {
             return AccessResult::Fallback;
         }
-        // `eligible` proved the clock stays short of the next deadline.
+        // `plain_device` or `eligible` proved the clock stays short of the
+        // next deadline.
         if let Err(error) = self.advance(charge - u64::from(port)) {
             return self.fail(error);
         }
-        let result = match (access.space, access.write) {
-            (AccessSpace::Mmio, write) if in_ram.is_some() => {
+        let result = match (plain, access.space, access.write) {
+            (None, AccessSpace::Mmio, write) if in_ram.is_some() => {
                 let (Some(base), Some(ram)) = (in_ram, ram) else {
                     return AccessResult::Fallback;
                 };
@@ -476,25 +549,33 @@ impl InProcess<'_> {
                     Ok(u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * len)))
                 }
             }
-            (AccessSpace::Port, true) => self
+            (Some(index), _, write) => self.bus.plain_mmio(
+                index,
+                access.address,
+                access.size,
+                write.then_some(access.value),
+            ),
+            (None, AccessSpace::Port, true) => self
                 .bus
                 .port_write(access.address as u16, access.size, access.value as u32)
                 .map(|()| 0),
-            (AccessSpace::Port, false) => self
+            (None, AccessSpace::Port, false) => self
                 .bus
                 .port_read(access.address as u16, access.size)
                 .map(u64::from),
-            (AccessSpace::Mmio, true) => self
+            (None, AccessSpace::Mmio, true) => self
                 .bus
                 .mmio_write(access.address, access.size, access.value)
                 .map(|()| 0),
-            (AccessSpace::Mmio, false) => self.bus.mmio_read(access.address, access.size),
+            (None, AccessSpace::Mmio, false) => self.bus.mmio_read(access.address, access.size),
         };
         if port {
             self.outcome.served.ports += 1;
         } else {
             self.outcome.served.mmio += 1;
         }
+        let plain = plain.is_some() && result.is_ok();
+        self.outcome.served.plain_mmio += u64::from(plain);
         #[cfg(feature = "host-profile")]
         {
             use device::profile::{ProfileEvent, ProfileSpace};
@@ -507,6 +588,16 @@ impl InProcess<'_> {
             profile.event(event);
             profile.access(space, access.address, true);
         }
+        // A plain-memory access left the state the last full path settled;
+        // the work below would find it again. A failed one ends the run
+        // through the full path's failure handling.
+        if plain {
+            #[cfg(debug_assertions)]
+            self.check_plain();
+            return AccessResult::Handled(result.unwrap_or_default());
+        }
+        // Known again only once this access's full path ends without a stop.
+        self.settled = false;
         // What the loop does after the access, in its order.
         let mut stop = false;
         if port && access.write {
@@ -577,6 +668,7 @@ impl InProcess<'_> {
                 if at < self.budget {
                     control.stop_at(at);
                 }
+                self.settled = true;
             }
             _ => control.stop_at(self.outcome.charged),
         }
@@ -715,6 +807,7 @@ mod tests {
             irq_stop_armed: false,
             budget: 100,
             deadline_at: None,
+            settled: false,
             outcome: ServedRun::default(),
         };
         let before = queries.get();
@@ -747,5 +840,421 @@ mod tests {
         let (handled, queries) = store(true);
         assert!(!handled);
         assert!(queries >= 1, "{queries} queries after the failed store");
+    }
+
+    const SIGNAL: u64 = 0xC0000;
+
+    /// A device that does not classify any access as plain memory: a store
+    /// sets its interrupt line to the stored value's low bit.
+    #[derive(Default)]
+    struct Signal {
+        level: bool,
+    }
+
+    impl Device for Signal {
+        fn name(&self) -> &'static str {
+            "test-signal"
+        }
+        fn port_read(&mut self, _: u16, _: u8) -> Result<u32, DeviceError> {
+            Ok(0xFF)
+        }
+        fn port_write(&mut self, _: u16, _: u8, _: u32) -> Result<(), DeviceError> {
+            Ok(())
+        }
+        fn mmio_read(&mut self, _: u64, _: u8) -> Result<u64, DeviceError> {
+            Ok(u64::from(self.level))
+        }
+        fn mmio_write(&mut self, _: u64, _: u8, value: u64) -> Result<(), DeviceError> {
+            self.level = value & 1 != 0;
+            Ok(())
+        }
+        fn tick(&mut self, _: VClock) {}
+        fn next_event(&self, _: VClock) -> NextEvent {
+            NextEvent::Dormant
+        }
+        fn irq_pending(&self) -> bool {
+            self.level
+        }
+        fn reset(&mut self) {}
+        fn save(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn restore(&mut self, _: &[u8]) -> Result<(), DeviceError> {
+            Ok(())
+        }
+    }
+
+    /// The VGA with its plain-memory classification withheld, so every
+    /// access to it takes the full path.
+    struct Withheld(devices::Vga);
+
+    impl Device for Withheld {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn port_read(&mut self, port: u16, size: u8) -> Result<u32, DeviceError> {
+            self.0.port_read(port, size)
+        }
+        fn port_write(&mut self, port: u16, size: u8, value: u32) -> Result<(), DeviceError> {
+            self.0.port_write(port, size, value)
+        }
+        fn mmio_read(&mut self, addr: u64, size: u8) -> Result<u64, DeviceError> {
+            self.0.mmio_read(addr, size)
+        }
+        fn mmio_write(&mut self, addr: u64, size: u8, value: u64) -> Result<(), DeviceError> {
+            self.0.mmio_write(addr, size, value)
+        }
+        fn tick(&mut self, now: VClock) {
+            self.0.tick(now);
+        }
+        fn sync(&mut self, now: VClock) {
+            self.0.sync(now);
+        }
+        fn next_event(&self, now: VClock) -> NextEvent {
+            self.0.next_event(now)
+        }
+        fn irq_pending(&self) -> bool {
+            self.0.irq_pending()
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+        fn save(&self) -> Vec<u8> {
+            self.0.save()
+        }
+        fn restore(&mut self, blob: &[u8]) -> Result<(), DeviceError> {
+            self.0.restore(blob)
+        }
+    }
+
+    /// One served access: a byte store, or a word OUT.
+    #[derive(Clone, Copy)]
+    enum Op {
+        Store(u64, u8),
+        Out(u16, u16),
+    }
+
+    /// What serving a sequence of accesses left behind.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Served {
+        /// The handler's next-deadline step after each access.
+        deadlines: Vec<Option<u64>>,
+        /// The wired line's sampled level after each access.
+        levels: Vec<Option<bool>>,
+        /// The earliest stop asked for, which is the one the CPU keeps.
+        stop: Option<u64>,
+        clock: VClock,
+        vga: Vec<u8>,
+    }
+
+    /// The outcome of [`serve`]: what it left, the stop each access asked
+    /// for, and how many accesses took the plain-memory path.
+    struct Outcome {
+        served: Served,
+        stops: Vec<Option<u64>>,
+        plain: u64,
+        /// Per access: handled, and whether it took the plain-memory path.
+        paths: Vec<(bool, bool)>,
+    }
+
+    /// The step at which a full re-query of every device would put the
+    /// next deadline, asking each device directly so no cached answer is
+    /// used or refilled.
+    fn fresh_deadline(handler: &InProcess<'_>) -> Option<u64> {
+        let now = *handler.clock;
+        let deadline = (0..)
+            .map_while(|index| handler.bus.device(index))
+            .filter_map(|device| match device.next_event(now) {
+                NextEvent::At(at) => Some(at),
+                NextEvent::Dormant => None,
+                NextEvent::EveryPitClock => unreachable!("no test device asks for every clock"),
+            })
+            .min();
+        Some(deadline.map_or(u64::MAX, |deadline| {
+            handler.outcome.charged
+                + steps_until(
+                    deadline,
+                    now,
+                    *handler.clock_remainder,
+                    handler.cpu_rate_numerator,
+                    handler.cpu_tick_denominator,
+                )
+        }))
+    }
+
+    /// A VGA programmed for 320x200 in 256 colours (IBM VGA/XGA Technical
+    /// Reference, mode 13h register values), with its decode window and
+    /// registers at bus index 0 and a [`Signal`] at index 1 wired to IRQ 5,
+    /// serving `ops` at their step positions in one run, with `pic` as the
+    /// interrupt controller. Every handled access is checked against a full
+    /// re-query of the next deadline.
+    fn serve(
+        vga: Box<dyn Device>,
+        ops: &[(u64, Op)],
+        pic: &mut dyn InterruptController,
+    ) -> Outcome {
+        let mut bus = Bus::new(
+            vec![vga, Box::new(Signal::default())],
+            DecodeMap {
+                ports: vec![bus::PortRange {
+                    ports: 0x3B0..=0x3DF,
+                    device: 0,
+                    width: bus::PortWidth::Byte,
+                }],
+                mmio: vec![
+                    MmioRange {
+                        addrs: WINDOW..=0xBFFFF,
+                        device: 0,
+                    },
+                    MmioRange {
+                        addrs: SIGNAL..=SIGNAL + 0xFFF,
+                        device: 1,
+                    },
+                ],
+            },
+        );
+        let crtc: [u8; 24] = [
+            0x5F, 0x4F, 0x50, 0x82, 0x54, 0x80, 0xBF, 0x1F, 0x00, 0x41, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x9C, 0x0E, 0x8F, 0x28, 0x40, 0x96, 0xB9, 0xA3,
+        ];
+        bus.port_write(0x3C2, 1, 0x63).unwrap();
+        for (index, value) in [(1, 0x01), (2, 0x0F), (4, 0x0E)] {
+            bus.port_write(0x3C4, 2, value << 8 | index).unwrap();
+        }
+        for (index, value) in crtc.into_iter().enumerate() {
+            bus.port_write(0x3D4, 2, u32::from(value) << 8 | index as u32)
+                .unwrap();
+        }
+        bus.settle();
+        bus.next_event();
+        let lines = [IrqLine {
+            device: 1,
+            output: 0,
+            irq: 5,
+        }];
+        let mut levels = [None];
+        let mut clock = VClock::ZERO;
+        let (mut completed, mut remainder) = (0, 0);
+        let mut handler = InProcess {
+            bus: &mut bus,
+            pic,
+            clock: &mut clock,
+            completed_steps: &mut completed,
+            clock_remainder: &mut remainder,
+            cpu_rate_numerator: NonZeroU64::MIN,
+            cpu_tick_denominator: 1,
+            irq_lines: &lines,
+            last_levels: &mut levels,
+            dma_wirings: &[],
+            dma_channel_wirings: &[],
+            a20_line: None,
+            reset_signal: None,
+            memory_map: ObservedPorts::None,
+            ram_window: None,
+            irq_stop_armed: false,
+            budget: 1 << 40,
+            deadline_at: None,
+            settled: false,
+            outcome: ServedRun::default(),
+        };
+        let (mut deadlines, mut levels_after, mut stops) = (Vec::new(), Vec::new(), Vec::new());
+        let mut paths = Vec::new();
+        for (index, &(steps, op)) in ops.iter().enumerate() {
+            let (space, address, size, value) = match op {
+                Op::Store(address, value) => (AccessSpace::Mmio, address, 1, u64::from(value)),
+                Op::Out(port, value) => (AccessSpace::Port, u64::from(port), 2, u64::from(value)),
+            };
+            let mut control = AccessControl::default();
+            let plain_before = handler.outcome.served.plain_mmio;
+            let result = handler.access(
+                &DeviceAccess {
+                    space,
+                    write: true,
+                    address,
+                    size,
+                    value,
+                    steps,
+                    delivery: false,
+                },
+                &mut control,
+            );
+            let handled = matches!(result, AccessResult::Handled(_));
+            paths.push((handled, false));
+            if !handled {
+                continue;
+            }
+            assert_eq!(
+                handler.deadline_at,
+                fresh_deadline(&handler),
+                "access {index}"
+            );
+            deadlines.push(handler.deadline_at);
+            levels_after.push(handler.last_levels[0]);
+            stops.push(control.stop());
+            if let Some(path) = paths.last_mut() {
+                path.1 = handler.outcome.served.plain_mmio > plain_before;
+            }
+        }
+        let plain = handler.outcome.served.plain_mmio;
+        assert_eq!(
+            handler.outcome.served.mmio + handler.outcome.served.ports,
+            paths.iter().filter(|path| path.0).count() as u64
+        );
+        bus.settle();
+        let served = Served {
+            deadlines,
+            levels: levels_after,
+            stop: stops.iter().flatten().copied().min(),
+            clock,
+            vga: bus.device(0).unwrap().save(),
+        };
+        Outcome {
+            served,
+            stops,
+            plain,
+            paths,
+        }
+    }
+
+    /// `ops` two steps apart, from step 1.
+    fn spaced(ops: &[Op]) -> Vec<(u64, Op)> {
+        ops.iter()
+            .enumerate()
+            .map(|(index, &op)| (2 * index as u64 + 1, op))
+            .collect()
+    }
+
+    fn serve_spaced(vga: Box<dyn Device>, ops: &[Op]) -> Outcome {
+        serve(vga, &spaced(ops), &mut chipset::NoInterruptController)
+    }
+
+    /// Display-memory stores around a start-address write (which makes the
+    /// display latch pending at the next vertical retrace), a Clocking Mode
+    /// write that halves the dot clock (which moves that retrace) and a
+    /// store that raises an interrupt line.
+    const OPS: [Op; 8] = [
+        Op::Store(WINDOW, 0x11),
+        Op::Store(WINDOW + 1, 0x22),
+        Op::Out(0x3D4, 0x120C),
+        Op::Store(WINDOW + 2, 0x33),
+        Op::Out(0x3C4, 0x0901),
+        Op::Store(WINDOW + 3, 0x44),
+        Op::Store(SIGNAL, 1),
+        Op::Store(WINDOW + 4, 0x55),
+    ];
+
+    /// A display-memory store after a settled full-path access skips the
+    /// work after it; the first store of a run, register writes and a store
+    /// to a device that does not opt in take the full path.
+    #[test]
+    fn display_memory_stores_skip_the_work_after_a_served_access() {
+        assert_eq!(serve_spaced(Box::new(devices::Vga::new()), &OPS).plain, 4);
+    }
+
+    /// Register writes that set or move the display latch's deadline, and a
+    /// store that raises an interrupt line, still move the deadline, ask for
+    /// the stop and sample the line, between plain-memory stores; the
+    /// result equals serving every access through the full path.
+    #[test]
+    fn plain_memory_stores_leave_what_the_full_path_leaves() {
+        let plain = serve_spaced(Box::new(devices::Vga::new()), &OPS);
+        let full = serve_spaced(Box::new(Withheld(devices::Vga::new())), &OPS);
+        assert_eq!(
+            full.plain, 0,
+            "a device that does not opt in takes the full path"
+        );
+        assert_eq!(plain.plain, 4);
+        assert_eq!(plain.served, full.served);
+        let deadlines = &plain.served.deadlines;
+        // No latch pending, then the retrace after the start-address write,
+        // then another once the dot clock is halved.
+        assert_eq!(deadlines[..2], [Some(u64::MAX); 2]);
+        let latched = deadlines[2].unwrap();
+        assert!(latched < u64::MAX);
+        assert_eq!(plain.stops[2], Some(latched));
+        let halved = deadlines[4].unwrap();
+        assert_ne!(halved, latched);
+        assert_eq!(plain.stops[4], Some(halved));
+        assert_eq!(deadlines[5..], [Some(halved); 3]);
+        assert_eq!(
+            plain.served.levels[5..],
+            [Some(false), Some(true), Some(true)]
+        );
+    }
+
+    /// An 8259A initialized as the master (ICW1 11h, ICW2 08h, ICW3 04h,
+    /// ICW4 01h: edge-triggered, cascaded, 8086 mode; Intel 8259A datasheet,
+    /// Initialization Command Words), every input unmasked.
+    fn master_pic() -> devices::Pic8259 {
+        let mut pic = devices::Pic8259::new();
+        for (port, value) in [(0x20, 0x11), (0x21, 0x08), (0x21, 0x04), (0x21, 0x01)] {
+            pic.port_write(port, 1, value).unwrap();
+        }
+        pic
+    }
+
+    /// A full-path access that asks for a stop (here a request it raises at
+    /// the interrupt controller, which the loop's acceptance check must see)
+    /// leaves the run's state unsettled: the display stores after it in the
+    /// same run take the full path again and ask for the stop again.
+    #[test]
+    fn a_display_store_after_a_stop_takes_the_full_path() {
+        let ops = spaced(&[
+            Op::Store(WINDOW, 0x11),
+            Op::Store(WINDOW + 1, 0x22),
+            Op::Store(SIGNAL, 1),
+            Op::Store(WINDOW + 2, 0x33),
+            Op::Store(WINDOW + 3, 0x44),
+        ]);
+        let mut pic = master_pic();
+        let outcome = serve(Box::new(devices::Vga::new()), &ops, &mut pic);
+        assert_eq!(pic.poll(), Some(0x0D), "IRQ 5 pending at the controller");
+        assert_eq!(
+            outcome.paths,
+            [
+                (true, false),
+                (true, true),
+                (true, false),
+                (true, false),
+                (true, false)
+            ]
+        );
+        // Each access after the request ends the run at its own boundary.
+        assert_eq!(outcome.stops[2..], [Some(5), Some(7), Some(9)]);
+        // Without a request, the same stores after the IRQ store are plain.
+        let quiet = serve(
+            Box::new(devices::Vga::new()),
+            &ops,
+            &mut chipset::NoInterruptController,
+        );
+        assert_eq!(quiet.paths[3..], [(true, true); 2]);
+    }
+
+    /// A display store whose steps stop one short of the next deadline is
+    /// plain; one at the deadline's step is not served at all, since its
+    /// charge would reach the deadline the loop must visit.
+    #[test]
+    fn a_display_store_at_the_deadline_step_is_not_plain() {
+        let prefix = spaced(&[Op::Store(WINDOW, 0x11), Op::Out(0x3D4, 0x120C)]);
+        let probe = serve(
+            Box::new(devices::Vga::new()),
+            &prefix,
+            &mut chipset::NoInterruptController,
+        );
+        let deadline = probe.served.deadlines[1].unwrap();
+        assert!(deadline > 10 && deadline < u64::MAX);
+        let mut ops = prefix;
+        ops.push((deadline - 1, Op::Store(WINDOW + 1, 0x22)));
+        ops.push((deadline, Op::Store(WINDOW + 2, 0x33)));
+        let outcome = serve(
+            Box::new(devices::Vga::new()),
+            &ops,
+            &mut chipset::NoInterruptController,
+        );
+        assert_eq!(
+            outcome.paths,
+            [(true, false), (true, false), (true, true), (false, false)]
+        );
+        assert_eq!(outcome.served.deadlines[2], Some(deadline));
     }
 }

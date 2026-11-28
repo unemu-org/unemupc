@@ -181,9 +181,26 @@ struct RasterTiming {
 
 impl RasterTiming {
     fn edge_count(&self, line: u128) -> u128 {
+        // Every display-memory access synchronizes the card, which counts
+        // these edges while a latch is pending: when the operands fit 64
+        // bits the same quotient comes from 64-bit division, and the
+        // 128-bit form covers the rest.
+        if let Some(count) = self.narrow_edge_count(line) {
+            return u128::from(count);
+        }
         let period = self.horizontal.0 * self.vertical.0;
         let edge = (line % self.vertical.0) * self.horizontal.0;
         (self.characters + period - edge) / period
+    }
+
+    fn narrow_edge_count(&self, line: u128) -> Option<u64> {
+        let characters = u64::try_from(self.characters).ok()?;
+        let line = u64::try_from(line).ok()?;
+        let horizontal = u64::try_from(self.horizontal.0).ok()?;
+        let vertical = u64::try_from(self.vertical.0).ok()?;
+        let period = horizontal.checked_mul(vertical)?;
+        let edge = line % vertical * horizontal;
+        Some(characters.checked_add(period - edge)? / period)
     }
 
     fn next_edge(&self, line: u128) -> Option<VClock> {
@@ -1104,6 +1121,19 @@ impl Device for Vga {
         });
         Ok(())
     }
+    /// IBM VGA/XGA Technical Reference Manual, Figs. 2-69–2-80: a CPU memory
+    /// access passes the latches, logic and masks to the four maps and
+    /// reaches no register. The raster timing and the display latches come
+    /// from the CRTC, sequencer, attribute and Miscellaneous Output
+    /// registers alone, and the model drives no interrupt or DMA request, so
+    /// every valid access to the aperture is plain memory. With the Bochs
+    /// VBE DISPI interface enabled the machine serves the bank window from
+    /// video memory before an access could reach this device, and an
+    /// aperture access that still reaches it reads FFh or is dropped, which
+    /// is plain memory as well.
+    fn plain_mmio(&self, addr: u64, size: u8, _write: bool) -> bool {
+        Self::check_mmio(addr, size).is_ok()
+    }
     /// IBM VGA/XGA Technical Reference Manual, Start Address High/Low:
     /// the start address latches at vertical retrace start. ASSUMED frame
     /// approximation: sample CRTC 08h with that address bundle.
@@ -1380,6 +1410,45 @@ mod clock_domain_regressions {
                     .unwrap()
             );
             vga.crtc[0] = 0;
+        }
+    }
+
+    /// The 64-bit edge count gives the 128-bit quotient wherever it applies,
+    /// and the 128-bit form takes over where the character count does not
+    /// fit 64 bits.
+    #[test]
+    fn clock_domain_edge_count_matches_wide_arithmetic() {
+        let max = u128::from(u64::MAX);
+        for characters in [
+            0,
+            1,
+            99,
+            44_899,
+            44_900,
+            1 << 40,
+            max - 44_900,
+            max - 1,
+            max,
+            max + 1,
+        ] {
+            for (horizontal, vertical) in [(38, 449), (100, 449), (105, 1025), (5, 2)] {
+                for line in [0, 1, 412, 448, 449, 1023, 1039] {
+                    let timing = RasterTiming {
+                        characters,
+                        horizontal: (horizontal, 1),
+                        vertical: (vertical, 1),
+                        retrace: (0, 1),
+                        character_clock: PIT,
+                    };
+                    let period = horizontal * vertical;
+                    let edge = line % vertical * horizontal;
+                    assert_eq!(
+                        timing.edge_count(line),
+                        (characters + period - edge) / period,
+                        "{characters} {horizontal}x{vertical} line {line}"
+                    );
+                }
+            }
         }
     }
 

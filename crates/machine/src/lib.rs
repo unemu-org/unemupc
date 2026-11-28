@@ -1206,6 +1206,7 @@ impl<C: Cpu> Machine<C> {
                             && !self.cpu.interrupts_enabled(),
                         budget,
                         deadline_at,
+                        settled: false,
                         outcome: in_process::ServedRun::default(),
                     };
                     let run = self.cpu.run_steps_serving(budget, options, &mut handler);
