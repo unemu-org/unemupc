@@ -862,7 +862,7 @@ fn generic_boards_reject_reviewed_system_bios_in_video_slot() {
         BindingItem::new(id, K::FirmwareRom, entry.size, digest).with_roles(vec![role.into()])
     };
     let system = item("system", "seabios-1.17.0-unemu3-isa", "system-bios");
-    let video = item("adapter", "seavgabios-1.17.0-unemu1-stdvga", "video-bios");
+    let video = item("adapter", "seavgabios-1.17.0-unemu4-stdvga", "video-bios");
     for (board, cpu) in [
         ("generic-386-isa", "80386dx"),
         ("generic-486-isa", "80486dx"),

@@ -28,7 +28,7 @@ sha256 = "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789"
 # E0000000h.
 [[firmware.option_roms]]
 image = "../vendor/seabios/build/vgabios-1.17.0-bochs.bin"
-sha256 = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2"
+sha256 = "080a46fa66f9e8ccfbfd668812a40a4841c9ccf77817081f8a8f677936cfdf32"
 base = 0xC0000
 
 [[card]]

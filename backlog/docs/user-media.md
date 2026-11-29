@@ -621,7 +621,7 @@ snapshots that mtools refused were taken with Windows still running.
 `user_media_win95_stage5_vbe` starts from the installed system of stage 4,
 swaps the display card for the Bochs VBE card of
 `machines/generic-486-seabios-vbe.toml` (16 MiB, with its SeaVGABIOS Bochs
-build, `seavgabios-1.17.0-unemu2-bochs`), installs the VMDisp9x VESA display
+build, `seavgabios-1.17.0-unemu4-bochs`), installs the VMDisp9x VESA display
 driver and brings the desktop up at 640x480 in 16-bit colour, then, after a
 restart, at 800x600 in 32-bit colour. It needs the stage-4 variables plus
 `UNEMUPC_USER_VMDISP9X_DIR`, the directory of the driver's unpacked 2D
@@ -688,26 +688,31 @@ closes the Welcome window over the wallpaper; the settled frame after it
 must show more than 256 distinct colours, in all and inside the wallpaper.
 No frame hash or screen text is kept. In the first round MS-DOS Prompt
 opens and closes next: **Ctrl+Esc** (Start menu), **R** (Run), `command`
-**ENTER**, then `exit` **ENTER** once the DOS session's window is up. The
+**ENTER**, once the DOS session's window is up `dir c:\windows` **ENTER**,
+which fills the window and scrolls it, then `exit` **ENTER**. The
 window counts as up when a held frame differs from the desktop before the
 Start menu in at least 10,000 pixels and the CPU spent at least half of
 that frame's hold halted (Windows halts through the APM CPU Idle call only
 when every virtual machine waits; virtual time beyond the retired
 instructions is halted time). It counts as closed when a held frame
 differs from that desktop in fewer than a tenth of the pixels the window
-changed. Each of the two waits ends at the step deadline. Then **Ctrl+Esc**
+changed. Each of the two waits ends at the step deadline. The closed
+desktop must then differ from the desktop before the Start menu in at most
+64 pixels above the taskbar (its bottom 28 rows, whose clock may move on):
+Windows repaints what the window covered, so only output drawn outside the
+window can stay (see the smear finding below). Then **Ctrl+Esc**
 (Start menu), **U** (Shut Down), **R** (Restart) or, in the last round,
 **S** (Shut down), and **ENTER**. Each step must change at least 10,000
 pixels for the Welcome window, the Start menu and the Shut Down dialog.
 
-**MEASURED**, x86jit `c560a856`, release profile, shared host, SeaBIOS
-fork release `v1.17.0-unemu3` (`seabios-1.17.0-unemu3-isa`), ATA read-block
-wait derived from the disk's geometry: identical milestones, retired and
-virtual counts and findings on the interpreter and on the JIT (one run
-each, 275 s and 224 s of host time). The runs started from a retained
-stage-4 directory that was produced at the earlier fixed 17-sector rate; a
-fresh chain at the new rate writes a different disk, so its counts may
-differ.
+**MEASURED**, x86jit `165a2340`, release profile, shared host, SeaBIOS
+fork release `v1.17.0-unemu4` (`seabios-1.17.0-unemu3-isa`,
+`seavgabios-1.17.0-unemu4-bochs`), ATA read-block wait derived from the
+disk's geometry: identical milestones, retired and virtual counts and
+findings on the interpreter and on the JIT (one run each, 231 s and 180 s
+of host time). The runs started from a retained stage-4 directory that was
+produced at the earlier fixed 17-sector rate; a fresh chain at the new rate
+writes a different disk, so its counts may differ.
 
 | Point | Retired instructions |
 | --- | ---: |
@@ -715,31 +720,37 @@ differ.
 | Startup menu, item 5 | 14,675,610 |
 | `C:\>`: batch file typed | 23,195,303 |
 | Batch marker: Ctrl+Alt+Del | 32,354,573 |
-| Board restart (CF9h) | 32,394,404 |
-| DISPI enabled, 640x480x16 | 288,132,229 |
-| Settled desktop | 806,773,799 |
-| ESC settled | 807,897,589 |
-| MS-DOS Prompt: Ctrl+Esc; R settled | 811,719,524; 817,966,656 |
-| `command` ENTER: window up (96% halted) | 851,650,731 |
-| `exit` ENTER: window closed (1,961 pixels off the desktop) | 855,411,228 |
-| Ctrl+Esc; U settled | 858,921,127; 865,506,560 |
-| R settled, ENTER | 866,729,403 |
-| DISPI disabled | 869,566,659 |
-| Exit stalled; runner's board reset | 1,202,528,640 |
-| Round 2: firmware's own restart (CF9h) | 1,202,531,389 |
-| F8 | 1,216,139,197 |
-| Batch marker: Ctrl+Alt+Del; board restart | 1,226,539,027; 1,226,578,831 |
-| DISPI enabled, 800x600x32 | 2,523,209,445 |
-| Settled desktop | 2,618,451,038 |
-| ESC settled | 2,619,647,178 |
-| S settled, ENTER | 2,632,733,856 |
-| DISPI disabled | 2,635,428,279 |
-| Exit stalled: boundary | 2,935,394,569 |
+| Board restart (CF9h) | 32,394,265 |
+| DISPI enabled, 640x480x16 | 288,130,037 |
+| Settled desktop | 807,453,515 |
+| ESC settled | 808,574,857 |
+| MS-DOS Prompt: Ctrl+Esc; R settled | 812,391,148; 818,634,872 |
+| `command` ENTER: window up (97% halted) | 851,076,327 |
+| `dir c:\windows` ENTER settled | 916,111,330 |
+| `exit` ENTER: window closed (25 pixels off the desktop, none above the taskbar) | 919,657,899 |
+| Ctrl+Esc; U settled | 923,169,225; 929,752,914 |
+| R settled, ENTER | 930,976,073 |
+| DISPI disabled | 933,854,138 |
+| Exit stalled; runner's board reset | 1,266,816,169 |
+| Round 2: firmware's own restart (CF9h) | 1,266,818,918 |
+| F8 | 1,280,426,726 |
+| Batch marker: Ctrl+Alt+Del; board restart | 1,290,826,556; 1,290,866,379 |
+| DISPI enabled, 800x600x32 | 2,587,511,432 |
+| Settled desktop | 2,682,608,441 |
+| ESC settled | 2,683,767,273 |
+| S settled, ENTER | 2,696,833,889 |
+| DISPI disabled | 2,699,147,647 |
+| Exit stalled: boundary | 2,999,113,885 |
 
-The DOS session's window differs from the desktop in 132,797 pixels. The
-earlier tables, at x86jit `dd431658` with the `v1.17.0-unemu2` BIOS and
-without MS-DOS Prompt, and at `ca9120b1` with the fixed 17-sector rate,
-agreed between the engines too. Before the geometry-derived ATA wait, at
+The DOS session's window differs from the desktop in 129,755 pixels, and
+the 25 pixels left after `exit` are the taskbar clock. The earlier tables,
+at x86jit `dd431658` with the `v1.17.0-unemu2` BIOS and without MS-DOS
+Prompt, at `ca9120b1` with the fixed 17-sector rate, and at `c560a856`
+with the `v1.17.0-unemu3` BIOS (settled desktops at 806,773,799 and
+2,618,451,038; the window then differed from the desktop in 132,797 pixels
+and left 1,961 behind), agreed between the engines too. The new video BIOS
+moves the counts from the board restart on: 139 fewer at the restart and
+2,192 fewer at the first DISPI mode set. Before the geometry-derived ATA wait, at
 `ca9120b1` (one JIT run each), the `v1.17.0-unemu2` and `v1.17.0-unemu3`
 BIOSes agreed up to the first batch file's marker and differed from the
 board restart on: by 1 at the restart, by 51 at the DISPI mode set, and by
@@ -810,6 +821,54 @@ fails (**MEASURED**, one JIT run at `ca9120b1`, before the
 geometry-derived ATA wait): after `command` ENTER no held frame shows the
 window with the CPU idle, and the step stops at its deadline of a billion
 units, with the whole stage failing.
+
+**MS-DOS Prompt output smeared the desktop (video BIOS), fixed in
+`v1.17.0-unemu4`.** **MEASURED** on the `v1.17.0-unemu3` BIOS,
+x86jit `165a2340`, release profile, with a local probe that is not kept
+(`dir` typed three times before `exit`), in round 1 (640x480, 16-bit) and
+round 2 (800x600, 32-bit): from `command` on, and more with each `dir`, the
+session's text also appears outside its window, in 8x16 character cells on
+black on a grid of 80 columns from the screen's top-left corner; scrolling
+copies the mouse pointer up the screen in a column, and the text stays
+after `exit` (106,461 pixels above the taskbar differ from the desktop in
+round 1). The interpreter and the JIT showed the same frame at every
+screen poll (1,123 polls) with the same counts and interrupt deliveries,
+so the CPU engine is not the cause.
+
+Cause (**MEASURED**): inside the DOS session the standard BIOS data area
+mode byte (0449h) reads 03h, but the bytes at 04B9h–04BDh, where
+SeaVGABIOS keeps the mode it last set and from which it finds the current
+mode (`get_current_mode`), hold the desktop's VBE mode 111h with the linear
+framebuffer flag, the same in the session as on the desktop: Windows keeps
+the standard video fields per virtual machine, not these. The VESA driver's
+mini-VDD drops the session's INT 10h mode sets (VMDisp9x readme, "DOS in
+window"; registry value `DosWindowSetMode` 0 by default), so the BIOS never
+switches. Each INT 10h AH=0Eh teletype call from the session is then
+followed by many INT 15h AH=87h block moves, SeaVGABIOS's way of writing a
+direct-colour framebuffer from real mode, which Windows performs on
+physical memory: the characters land in the card's framebuffer at
+E0000000h, on the desktop. Every character costs several block moves
+through the VMM, which matches the slow frame rate in the viewer. The
+card's A0000h window and linear framebuffer are not involved beyond
+receiving those writes. **INFERRED**: the 1,961 pixels left after `exit`
+in the `c560a856` measurement were the first lines of the session's output
+drawn left of its window.
+
+Control (**MEASURED**, a local build not kept): SeaVGABIOS's Bochs build
+from the `v1.17.0-unemu3` source tree, which rebuilt the published ROM byte
+for byte, then changed so that `get_current_mode` returns the mode in
+0449h whenever that byte holds a standard mode that differs from the
+recorded one. With it the output stays inside the window, no INT 15h block
+move occurs, after `exit` only the taskbar clock differs from the desktop
+(25 pixels in round 1, none in round 2), and the whole stage passes, with
+identical counts on both engines. The fork took that change unchanged as
+its fifth fix: release `v1.17.0-unemu4` builds exactly that Bochs ROM
+(`080a46fa…`), and the standard-VGA ROM changes with it. On the pinned
+`v1.17.0-unemu4` ROMs the stage passes on both engines (table above). On
+the `v1.17.0-unemu3` ROMs the stage now fails, as it should: after
+`dir c:\windows` 255,310 pixels above the taskbar differ from the desktop,
+the window never counts as closed, and the step stops at its deadline
+(**MEASURED**, interpreter).
 
 **The exit stall has another cause.** **MEASURED**: with the serial console
 off, both exits still stall. During the stall, the only interrupt

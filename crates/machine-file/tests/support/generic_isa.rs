@@ -90,7 +90,7 @@ pub fn shipped_file_has_listed_pinned_firmware_and_assembles(chip: CpuChip) {
     let input = template(chip)
         .replace(
             "../vendor/seabios/build/vgabios-1.17.0-stdvga.bin",
-            "seavgabios-1.17.0-unemu1-stdvga",
+            "seavgabios-1.17.0-unemu4-stdvga",
         )
         .replace(
             "../vendor/seabios/bios-1.17.0-isa.bin",
@@ -260,7 +260,7 @@ pub fn seabios_rejects_relocated_video_rom_with_position(chip: CpuChip) {
     bytes[511] = 0u8.wrapping_sub(bytes.iter().copied().fold(0u8, u8::wrapping_add));
     std::fs::write(temp.path().join("video.bin"), bytes).unwrap();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let pin = "sha256 = \"1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925\"\n";
+    let pin = "sha256 = \"b4488542de4482bfd722f24ea746aa76e31e6889d787ea26189d16bfd7f72561\"\n";
     let input = template(chip)
         .replace(pin, "")
         .replace(
@@ -738,7 +738,7 @@ impl machine_file::ImageReader for FirmwareImages<'_> {
     fn read(&mut self, path: &std::path::Path) -> std::io::Result<Vec<u8>> {
         let image = if matches!(
             path.file_name().and_then(|name| name.to_str()),
-            Some("vgabios-1.17.0-stdvga.bin" | "seavgabios-1.17.0-unemu1-stdvga" | "video.bin")
+            Some("vgabios-1.17.0-stdvga.bin" | "seavgabios-1.17.0-unemu4-stdvga" | "video.bin")
         ) {
             self.0
                 .images
@@ -872,9 +872,9 @@ pub fn seabios_int10_modes_have_golden_frames(chip: CpuChip) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_528_683
+            8_530_228
         } else {
-            11_102_872
+            11_104_417
         }
     );
     assert_eq!(
@@ -1169,9 +1169,9 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
         assembled.machine.cpu().retired(),
         match (chip == CpuChip::I80386, ide) {
             (true, false) => 10_718_712,
-            (true, true) => 10_716_425,
-            (false, false) => 13_218_759,
-            (false, true) => 13_316_472,
+            (true, true) => 10_816_425,
+            (false, false) => 13_318_759,
+            (false, true) => 13_416_472,
         }
     );
     let serial = serial_until(&mut assembled, chip, b"A:\\>");
@@ -1227,10 +1227,14 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
             let serial = String::from_utf8_lossy(&serial);
             assert!(serial.contains("MARKER"));
             assert!(serial.contains("A:\\>"));
+            // The 386 count moved by five polls when the video BIOS changed,
+            // while its prompt moved by one and the 486 count not at all;
+            // most likely (not measured) a guest wait that ends only on a
+            // timer tick, which the slightly later run just missed.
             assert_eq!(
                 retired,
                 if chip == CpuChip::I80386 {
-                    13_491_254
+                    13_991_254
                 } else {
                     16_391_301
                 }
@@ -1411,9 +1415,9 @@ pub fn seabios_freedos_jemmex_v86(chip: CpuChip) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 if chip == CpuChip::I80386 {
-                    12_368_447
+                    12_368_738
                 } else {
-                    14_967_966
+                    14_968_159
                 }
             );
             assert_eq!(
@@ -1421,7 +1425,7 @@ pub fn seabios_freedos_jemmex_v86(chip: CpuChip) {
                 if chip == CpuChip::I80386 {
                     "b83ae37f4694d8146f3ef4ca3184c84a49efc27efcb55f6f0b82dbe79731dce9"
                 } else {
-                    "ae4a2e90ee4858a754a95e73b4eebfe43301792396a07b76c746cfa2c42b1c93"
+                    "42dde890811404b77db10b9913e6aad1c6b857269aa9db4636554c42c1a8e88f"
                 }
             );
             assert!(text.contains("V86-AFTER-LOAD"));

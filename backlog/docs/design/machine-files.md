@@ -395,26 +395,31 @@ a RAM marker and checking the 386 reset signature, CS hidden base, A20 source
 combinations and reset-storm report. No IBM 5170 reset wiring is changed.
 
 The firmware is built from `unemu-org/seabios`, pinned at release
-`v1.17.0-unemu3`, commit `0cb9c87165738ca8ec12732c7c143b66c8289f43`: upstream rel-1.17.0 plus the
-fork's documented 80386 compatibility fixes, its Bochs VBE mode fix and its
-serial-console receive fix. The initial fix replaces inline
+`v1.17.0-unemu4`, commit `4f0d5b2dc8a7054847b2c643917f25d3d78e2ee7`: upstream rel-1.17.0 plus the
+fork's documented 80386 compatibility fixes, its Bochs VBE mode fix, its
+serial-console receive fix and its SeaVGABIOS current-mode fix. The initial fix replaces inline
 `BSWAP` in `__swab32` with 386-compatible C. The second fix probes the math
 coprocessor before reporting it in the BDA equipment word and enabling IRQ13.
 The fork is the source of truth;
 fixes go upstream (`upc-o0j.23`). The catalogue ID distinguishes this fix set
 from the former upstream fixture, while its ROM filename stays unchanged.
 All three SeaBIOS catalogue entries pin the verified release source archive
-`vendor/seabios/build/seabios-1.17.0-unemu3-src.tar` (SHA-256
-`874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26`).
+`vendor/seabios/build/seabios-1.17.0-unemu4-src.tar` (SHA-256
+`f89d31da8a7196127164ffe418dec8b9915786af2f01a3915900e15007daa774`).
 It includes the rebuild recipe of all three ROMs. The maintainer once replaced
 the `v1.17.0-unemu1` release and tag under the same name to include both 80386
 fixes, before any external users existed. Release `v1.17.0-unemu2` changed
-only the Bochs VBE ROM. Release `v1.17.0-unemu3` changes only the system
+only the Bochs VBE ROM. Release `v1.17.0-unemu3` changed only the system
 BIOS: its serial-console receive loop, run from the timer interrupt, stops
 when the line status register reads FFh. Its catalogue ID is therefore
-`seabios-1.17.0-unemu3-isa`; the standard-VGA ROM keeps
-`seavgabios-1.17.0-unemu1-stdvga` and the Bochs VBE ROM
-`seavgabios-1.17.0-unemu2-bochs`. ROM filenames stay unchanged.
+`seabios-1.17.0-unemu3-isa`. Release `v1.17.0-unemu4` changes only the two
+SeaVGABIOS ROMs: they take the current video mode from the BIOS data area's
+standard mode byte (0449h) when it names a standard mode that differs from
+the mode they saved in their own data area fields, which a multitasking OS
+such as Windows 95 does not keep per DOS session. Their catalogue IDs are
+therefore `seavgabios-1.17.0-unemu4-stdvga` (was
+`seavgabios-1.17.0-unemu1-stdvga`) and `seavgabios-1.17.0-unemu4-bochs` (was
+`seavgabios-1.17.0-unemu2-bochs`). ROM filenames stay unchanged.
 
 **MEASURED at CPU pin `b7c10b6f` (2026-11-24):** the shipped diskless
 machine completes POST within a 10,000,000-step bound. Port 402h reports
@@ -475,14 +480,14 @@ firmware option-ROM syntax:
 ```toml
 [[firmware.option_roms]]
 image = "../vendor/seabios/build/vgabios-1.17.0-stdvga.bin"
-sha256 = "1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925"
+sha256 = "b4488542de4482bfd722f24ea746aa76e31e6889d787ea26189d16bfd7f72561"
 base = 0xC0000
 ```
 
 The `image` path is relative to the machine file, and `sha256` pins the complete
 video ROM bytes. Build the files with `vendor/seabios/fetch.sh` before loading
 these shipped profiles. Alternatively, replace `image` with the catalogue name
-`seavgabios-1.17.0-unemu1-stdvga`, keep the SHA-256 pin, and supply firmware
+`seavgabios-1.17.0-unemu4-stdvga`, keep the SHA-256 pin, and supply firmware
 discovery roots containing the ROM (for example, `--rom-dir vendor/seabios/build`).
 The name alone does not locate a file: the production frontend resolver searches
 the explicit roots by the pinned bytes. There is one content source:
@@ -652,11 +657,11 @@ SeaVGABIOS Bochs VBE build as its video ROM:
 ```toml
 [[firmware.option_roms]]
 image = "../vendor/seabios/build/vgabios-1.17.0-bochs.bin"
-sha256 = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2"
+sha256 = "080a46fa66f9e8ccfbfd668812a40a4841c9ccf77817081f8a8f677936cfdf32"
 base = 0xC0000
 ```
 
-The catalogue ID is `seavgabios-1.17.0-unemu2-bochs` (39,424 bytes,
+The catalogue ID is `seavgabios-1.17.0-unemu4-bochs` (39,424 bytes,
 LGPL-3.0-only, built by `vendor/seabios/fetch.sh` from the same pinned fork
 commit as the other two ROMs, with our `vgaconfig-bochs`, which matches the
 release recipe's; see

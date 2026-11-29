@@ -163,8 +163,8 @@ pub const MACHINE_KEYS: &[Row] = &[
 /// release that does not list an entry refuses its bytes.
 pub const CATALOGUE: &[Row] = &[
     ("seabios-1.17.0-unemu3-isa", Release(0, 0, 6)),
-    ("seavgabios-1.17.0-unemu1-stdvga", Release(0, 0, 5)),
-    ("seavgabios-1.17.0-unemu2-bochs", Release(0, 0, 6)),
+    ("seavgabios-1.17.0-unemu4-stdvga", Release(0, 0, 6)),
+    ("seavgabios-1.17.0-unemu4-bochs", Release(0, 0, 6)),
     ("kiselev-xi8088-1.0.2", BASELINE),
     ("kiselev-xi8088-1.0.2-atreset", BASELINE),
     ("unemu-at-bios-1.0.2-unemu.3", BASELINE),
@@ -723,11 +723,11 @@ mod tests {
         let entry = assembly::BoardModel::Generic386Isa
             .firmware_catalogue()
             .iter()
-            .find(|entry| entry.id == "seavgabios-1.17.0-unemu1-stdvga")
+            .find(|entry| entry.id == "seavgabios-1.17.0-unemu4-stdvga")
             .unwrap();
         assert_eq!(
             firmware(entry.sha256, entry.size).unwrap(),
-            Release(0, 0, 5)
+            Release(0, 0, 6)
         );
     }
 
@@ -736,7 +736,7 @@ mod tests {
         let entry = assembly::BoardModel::Generic486Isa
             .firmware_catalogue()
             .iter()
-            .find(|entry| entry.id == "seavgabios-1.17.0-unemu2-bochs")
+            .find(|entry| entry.id == "seavgabios-1.17.0-unemu4-bochs")
             .unwrap();
         assert_eq!(
             firmware(entry.sha256, entry.size).unwrap(),

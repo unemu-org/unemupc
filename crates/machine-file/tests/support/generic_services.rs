@@ -195,10 +195,10 @@ pub fn seabios_int13_disk_services(chip: CpuChip) {
         assert_eq!(memory(&mut machine, 0x1000, 512), sector(last));
         assert_eq!(memory(&mut machine, 0x1200, 512), sector(chs_last));
         let expected_retired = match (chip == CpuChip::I80386, cylinders) {
-            (true, 1015) => 8_241_651,
-            (true, _) => 8_241_505,
-            (false, 1015) => 10_816_058,
-            (false, _) => 10_816_205,
+            (true, 1015) => 8_242_490,
+            (true, _) => 8_242_637,
+            (false, 1015) => 10_817_190,
+            (false, _) => 10_817_337,
         };
         assert_eq!(machine.machine.cpu().retired(), expected_retired);
     }
@@ -298,9 +298,9 @@ pub fn seabios_ata_protected_driver(chip: CpuChip) {
     assert_eq!(
         machine.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_248_105
+            8_248_954
         } else {
-            10_826_890
+            10_828_024
         }
     );
     let bus = machine.machine.bus_mut();
@@ -358,9 +358,9 @@ pub fn seabios_apm_protected_power_off(chip: CpuChip) {
     assert_eq!(
         machine.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_239_031
+            8_240_163
         } else {
-            10_813_714
+            10_814_846
         }
     );
 }
@@ -456,9 +456,9 @@ pub fn seabios_mouse_aux_and_bios_handler(chip: CpuChip) {
     assert_eq!(
         machine.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_402_788
+            8_403_922
         } else {
-            11_140_852
+            11_141_972
         }
     );
     let bus = machine.machine.bus_mut();

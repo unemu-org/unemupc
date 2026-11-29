@@ -26,7 +26,7 @@ sha256 = "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789"
 # SeaBIOS receives this video ROM through fw_cfg and copies it to C0000h.
 [[firmware.option_roms]]
 image = "../vendor/seabios/build/vgabios-1.17.0-stdvga.bin"
-sha256 = "1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925"
+sha256 = "b4488542de4482bfd722f24ea746aa76e31e6889d787ea26189d16bfd7f72561"
 base = 0xC0000
 
 [[card]]

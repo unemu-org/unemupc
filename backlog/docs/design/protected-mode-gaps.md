@@ -307,7 +307,13 @@ The VGA transcript SHA-256 and retired count are exact:
 The transcript includes `JemmEx loaded`, `V86-AFTER-LOAD`, directory entries
 for KERNEL.SYS (45,868), COMMAND.COM (87,772), JEMMEX.EXE (32,597),
 AUTOEXEC.BAT (87), 166,324 total file bytes, and 1,290,240 bytes free.
-Both 486 transcripts also reach `A:\>` at the polling boundary. Initial
+Through SeaVGABIOS `v1.17.0-unemu3`, both 486 transcripts also reached
+`A:\>` at the polling boundary. With SeaVGABIOS from fork release
+`v1.17.0-unemu4` the counts are 12,368,738
+(386) and 14,968,159 (486), and the 486 transcript, now captured while its
+last prompt reads `A:\`, hashes to
+`42dde890811404b77db10b9913e6aad1c6b857269aa9db4636554c42c1a8e88f`
+(**MEASURED**, 2026-11-29). Initial
 concurrent debug-profile wall times: 386 4.45 s, 486 8.05–8.06 s.
 This qualifies that monitor configuration and DOS directory command, not
 EMS/VCPI clients, all manager options, or general Windows compatibility.

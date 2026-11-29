@@ -2,10 +2,10 @@
 
 [`fetch.sh`](fetch.sh) builds `bios-1.17.0-isa.bin` from
 [unemu-org/seabios](https://github.com/unemu-org/seabios), pinned at release
-**v1.17.0-unemu3**, commit
-`0cb9c87165738ca8ec12732c7c143b66c8289f43`. The fork is the source of truth:
+**v1.17.0-unemu4**, commit
+`4f0d5b2dc8a7054847b2c643917f25d3d78e2ee7`. The fork is the source of truth:
 upstream **rel-1.17.0** (`b52ca86e`) plus the documented fix set in
-[`README.unemu.md`](https://github.com/unemu-org/seabios/blob/0cb9c87165738ca8ec12732c7c143b66c8289f43/README.unemu.md).
+[`README.unemu.md`](https://github.com/unemu-org/seabios/blob/4f0d5b2dc8a7054847b2c643917f25d3d78e2ee7/README.unemu.md).
 Its initial code fix (`d98685dd`) replaces `__swab32`'s inline `bswapl` with
 C that compiles for `-march=i386`. BSWAP requires a 486, and upstream reaches
 it through fw_cfg, ATA and block commands. The second fix probes the math
@@ -17,7 +17,12 @@ interface refuses; see [4 bpp planar modes](#bochs-vbe-rom). The fourth fix
 interrupt runs, when the line status register reads FFh, and bounds it to
 one 16-byte receive buffer per call: a port that reads FFh (no UART, or one
 a protected-mode OS keeps from a DOS virtual machine) reported data ready
-forever and hung Windows 95's MS-DOS Prompt. Fixes are submitted upstream
+forever and hung Windows 95's MS-DOS Prompt. The fifth fix (`49a62bf3`)
+makes SeaVGABIOS trust the standard video mode byte of the BIOS data area
+(0449h) over the mode it saved in its own BIOS data area fields when the
+two disagree: Windows 95 keeps only the standard byte per DOS virtual
+machine, so a windowed MS-DOS Prompt in text mode was drawn as the
+desktop's VBE mode, into the desktop's framebuffer. Fixes are submitted upstream
 (`upc-o0j.23`); there are no source patches applied by this build recipe.
 Only this README, the build script and our [`config`](config),
 [`vgaconfig`](vgaconfig) and [`vgaconfig-bochs`](vgaconfig-bochs) fragments
@@ -30,8 +35,11 @@ there were no external users yet. Release `v1.17.0-unemu2` adds the third fix
 and the Bochs VBE ROM to the release recipe; the Bochs VBE ROM's bytes changed
 and it is catalogued as `seavgabios-1.17.0-unemu2-bochs`. Release
 `v1.17.0-unemu3` adds the fourth fix and changes only the system BIOS bytes:
-the standard-VGA ROM keeps `seavgabios-1.17.0-unemu1-stdvga` and the Bochs
-VBE ROM keeps `seavgabios-1.17.0-unemu2-bochs`.
+the standard-VGA ROM kept `seavgabios-1.17.0-unemu1-stdvga` and the Bochs
+VBE ROM kept `seavgabios-1.17.0-unemu2-bochs`. Release `v1.17.0-unemu4` adds
+the fifth fix and changes both SeaVGABIOS ROMs, catalogued as
+`seavgabios-1.17.0-unemu4-stdvga` and `seavgabios-1.17.0-unemu4-bochs`; the
+system BIOS keeps its bytes and `seabios-1.17.0-unemu3-isa`.
 
 The catalogue identifies this image as `seabios-1.17.0-unemu3-isa`, separating
 its bytes and provenance from the original upstream fixture. The output
@@ -96,7 +104,7 @@ the pinned commit rebuilds without network. The script never checks out or
 modifies a cached working tree: `git archive --format=tar` exports that exact
 commit into a temporary directory, whose contents are removed on exit.
 The primary source-content check pins that commit's tree object to
-`12ec0f725c2d0825db1bc203080b1a1f550e6401` before exporting. Export uses an
+`087605261af92b84feef14dd04ea930ffaa79037` before exporting. Export uses an
 empty temporary bare repository sharing only the cache's objects, so cached
 `.git/info/attributes` cannot affect it. System/global Git configuration and
 system attributes are disabled; `core.attributesFile=/dev/null`,
@@ -110,18 +118,18 @@ our fragment to `.config`, runs
 resolution, then runs `make`. Options hidden by disabled dependencies count
 as disabled.
 
-The script also writes `build/seabios-1.17.0-unemu3-src.tar`, exactly the
-2,867,200-byte source asset of release `v1.17.0-unemu3`. It archives the same
-commit with prefix `seabios-1.17.0-unemu3/` and checks
+The script also writes `build/seabios-1.17.0-unemu4-src.tar`, exactly the
+2,867,200-byte source asset of release `v1.17.0-unemu4`. It archives the same
+commit with prefix `seabios-1.17.0-unemu4/` and checks
 `SOURCE_ARCHIVE_SHA256` before installing it. This is the byte stream of:
 
 ```sh
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c tar.umask=0002 archive --format=tar --prefix=seabios-1.17.0-unemu3/ 0cb9c871
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c tar.umask=0002 archive --format=tar --prefix=seabios-1.17.0-unemu4/ 4f0d5b2d
 ```
 
 All three catalogue entries pin this archive: the catalogue pins, for each
-fetch script, the one archive that script builds, and the two video BIOS
-ROMs are in it unchanged. It contains `COPYING`,
+fetch script, the one archive that script builds, which holds all three
+ROMs' sources and recipe. It contains `COPYING`,
 `COPYING.LESSER`, the firmware sources and the LGPLv3-noticed `unemu/config`,
 `unemu/vgaconfig`, `unemu/vgaconfig-bochs`, `unemu/build.sh` and
 `unemu/BUILD.md`. Extracting it and running
@@ -165,8 +173,8 @@ pinned `src/Kconfig`. Unspecified settings take that revision's defaults.
 
 | Input / output | SHA-256 |
 |---|---|
-| Pinned commit's `git archive --format=tar` (umask 0002) | `0a0114c36da63b23c7fc927d68d970e825a647a3291b6a3fcf2d1faca560fc6e` |
-| `build/seabios-1.17.0-unemu3-src.tar` (release source asset) | `874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26` |
+| Pinned commit's `git archive --format=tar` (umask 0002) | `205cee09e358d7d4686bd4d3d1e40a3f857b3024992bae54f7e203bf8d8ccb52` |
+| `build/seabios-1.17.0-unemu4-src.tar` (release source asset) | `f89d31da8a7196127164ffe418dec8b9915786af2f01a3915900e15007daa774` |
 | Our `config` fragment | `d1958e10e395c8eb00ea9e99ab1c6fe86cf1acb9a0480d0f7a1b551fa4fe8e2a` |
 | `bios-1.17.0-isa.bin` | `c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789` |
 
@@ -184,6 +192,10 @@ standard-VGA bytes; the third fix touches only the Bochs VBE code.
 every pin and built the new system BIOS above (it was `9aace5de…` through
 `v1.17.0-unemu2`) and the unchanged standard-VGA and Bochs VBE ROMs; two
 independent builds of the fork's release recipe gave the same bytes.
+**MEASURED on 2026-11-29:** the recipe at release `v1.17.0-unemu4` passed
+every pin, reproduced the unchanged system BIOS and built both new
+SeaVGABIOS ROMs below; two clean builds of the fork's release recipe gave
+the same bytes.
 
 **READ:** `scripts/buildversion.py:43–57,114–131` supports release tarballs
 through `.version`; `scripts/tarball.sh:23–38` packages it that way. The
@@ -224,9 +236,12 @@ not as the expected output of this recipe.
 The same command also builds `build/vgabios-1.17.0-stdvga.bin` from the same
 pinned source archive, in a separate temporary export. The stable output lives
 under the already ignored `build/` directory; no ROM binary is committed.
-The catalogue ID is `seavgabios-1.17.0-unemu1-stdvga`, with role video BIOS
-and fits for `generic-386-isa` and `generic-486-isa`; its bytes are unchanged
-through release `v1.17.0-unemu3`.
+The catalogue ID is `seavgabios-1.17.0-unemu4-stdvga`, with role video BIOS
+and fits for `generic-386-isa` and `generic-486-isa`. Releases
+`v1.17.0-unemu1` to `v1.17.0-unemu3` built the same bytes
+(`1adc6c0f…`, catalogued as `seavgabios-1.17.0-unemu1-stdvga`); release
+`v1.17.0-unemu4` changes them with the fifth fix, which is common
+SeaVGABIOS code.
 
 **READ:** `vgasrc/Kconfig` directly offers `CONFIG_VGA_STANDARD_VGA` for the
 original IBM 256 KiB VGA. `vgasrc/vgahw.h` dispatches it to `stdvga_*`.
@@ -239,17 +254,19 @@ probe those ports. The existing extra INT 10h stack remains enabled.
 | Input / output | SHA-256 |
 |---|---|
 | Our `vgaconfig` fragment | `370f78d9c30db41bd155d7b360fbf5cd0d6e26e390e19c106c14d32dbf5b5d40` |
-| `build/vgabios-1.17.0-stdvga.bin` | `1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925` |
+| `build/vgabios-1.17.0-stdvga.bin` | `b4488542de4482bfd722f24ea746aa76e31e6889d787ea26189d16bfd7f72561` |
 
-**MEASURED on 2026-11-24:** two independent builds in different temporary
-exports produced identical images (`cmp`) with the hashes above, using the
+**MEASURED on 2026-11-24**, for the bytes of releases `v1.17.0-unemu1` to
+`v1.17.0-unemu3`: two independent builds in different temporary
+exports produced identical images (`cmp`), using the
 same GCC 15.2.0 / binutils 2.46 firmware toolchain as the system BIOS. Both
 builds also passed the unchanged system BIOS hash. A review of the linked
 16-bit disassembly found no post-386 instructions: in particular no BSWAP,
 WBINVD/INVD/INVLPG, CPUID, timestamp/MSR, XADD/CMPXCHG, CMOV or SIMD
 instructions. This is an instruction audit, not exhaustive execution coverage.
 The previously noted system-BIOS WBINVD in an unreachable PCI path is not
-part of this VGA ROM.
+part of this VGA ROM. **MEASURED on 2026-11-29:** the `v1.17.0-unemu4`
+build's `build/vgabios.disasm` again contains none of those mnemonics.
 
 The expected image size is 32,768 bytes. Its version is fixed at
 `1.17.0-unemupc-stdvga`; its 55AAh header, 40h length byte and checksum
@@ -282,9 +299,11 @@ The same command also builds `build/vgabios-1.17.0-bochs.bin`, SeaVGABIOS's
 Bochs VBE variant, from the same pinned source archive in its own temporary
 export. It is the video BIOS of `machines/generic-486-seabios-vbe.toml`,
 whose `vga` card has `model = "bochs-vbe"`. The catalogue ID is
-`seavgabios-1.17.0-unemu2-bochs`, with role video BIOS and fits for
-`generic-386-isa` and `generic-486-isa`. Releases `v1.17.0-unemu2` and
-`v1.17.0-unemu3` publish it, with the same bytes, as `seavgabios-bochs.bin`, and the release's `unemu/build.sh` rebuilds it
+`seavgabios-1.17.0-unemu4-bochs`, with role video BIOS and fits for
+`generic-386-isa` and `generic-486-isa`. Release `v1.17.0-unemu4` publishes
+it as `seavgabios-bochs.bin` (releases `v1.17.0-unemu2` and `v1.17.0-unemu3`
+published the earlier bytes, `404d99b0…`, catalogued as
+`seavgabios-1.17.0-unemu2-bochs`), and the release's `unemu/build.sh` rebuilds it
 from `unemu/vgaconfig-bochs`; our committed `vgaconfig-bochs` matches that
 file apart from its licence-notice line.
 
@@ -302,13 +321,14 @@ report VBE version 3.0. The serial-debug settings match `vgaconfig`.
 | Input / output | SHA-256 |
 |---|---|
 | Our `vgaconfig-bochs` fragment | `80d550bdb1ff17be47e8a6d2438fb633edd7ceac65b729312b4d93549d35cc50` |
-| `build/vgabios-1.17.0-bochs.bin` | `404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2` |
+| `build/vgabios-1.17.0-bochs.bin` | `080a46fa66f9e8ccfbfd668812a40a4841c9ccf77817081f8a8f677936cfdf32` |
 
 **MEASURED on 2026-11-28:** two builds from release `v1.17.0-unemu2` in
-different temporary exports produced identical 39,424-byte images with the
-hash above, with the same GCC 15.2.0 / binutils 2.46 firmware toolchain;
-both also reproduced the pinned system BIOS and standard-VGA hashes. The
-hash equals the release's `seavgabios-bochs.bin` asset. The version is fixed at
+different temporary exports produced identical 39,424-byte images of that
+release's bytes, with the same GCC 15.2.0 / binutils 2.46 firmware toolchain;
+both also reproduced the pinned system BIOS and standard-VGA hashes.
+**MEASURED on 2026-11-29:** release `v1.17.0-unemu4` builds the hash above,
+equal to the release's `seavgabios-bochs.bin` asset, at the same size. The version is fixed at
 `1.17.0-unemupc-bochs`. The image is 38.5 KiB, longer than the 32 KiB
 standard-VGA build: the mode table and the DISPI and VBE code do not fit
 32 KiB. SeaBIOS deploys it from C0000h, and the next option ROM may start at
@@ -317,8 +337,8 @@ generic boards accept a fw_cfg video ROM up to E0000h, a static bound at the
 system BIOS image; SeaBIOS's runtime limit (`rom_get_max`) may be lower. `fetch.sh` leaves
 `build/vgabios-bochs.disasm`; its mnemonics contain no post-386
 instruction (no BSWAP, CPUID, WBINVD/INVD/INVLPG, timestamp/MSR,
-XADD/CMPXCHG, CMOV or SIMD). This is an instruction audit, not execution
-coverage.
+XADD/CMPXCHG, CMOV or SIMD; checked again for `v1.17.0-unemu4`). This is
+an instruction audit, not execution coverage.
 
 **4 bpp planar modes.** The card refuses BPP 4 (the write is ignored; see
 `crates/devices/src/bochs_vbe.rs`). Upstream `bochsvga_setup` dropped modes

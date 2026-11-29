@@ -104,7 +104,7 @@ fn compose_reviewed_generic_firmware(board: &str, cpu: &str) {
         (
             "vga",
             "video-bios",
-            "seavgabios-1.17.0-unemu1-stdvga",
+            "seavgabios-1.17.0-unemu4-stdvga",
             "seabios/build/vgabios-1.17.0-stdvga.bin",
         ),
     ] {

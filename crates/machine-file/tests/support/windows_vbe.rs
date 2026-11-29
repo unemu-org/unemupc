@@ -85,18 +85,26 @@ const ROUNDS: [Round; 2] = [
 /// The keys the first round types between closing the Welcome window and
 /// opening the Shut Down dialog: Ctrl+Esc opens the Start menu, R is its
 /// Run access key, `command` in the Run dialog starts MS-DOS Prompt in a
-/// window, and `exit` ends that DOS session and closes the window.
-fn dos_prompt_keys() -> [(&'static str, Vec<u8>); 4] {
+/// window, `dir c:\windows` fills the window with text and scrolls it, and
+/// `exit` ends that DOS session and closes the window.
+fn dos_prompt_keys() -> [(&'static str, Vec<u8>); 5] {
     [
         (START_MENU_KEYS.0, START_MENU_KEYS.1.to_vec()),
         ("Run: R", vec![0x13, 0x93]),
         ("MS-DOS Prompt: command ENTER", command_keys("command\n")),
+        (
+            "list a directory: dir c:\\windows ENTER",
+            command_keys("dir c:\\windows\n"),
+        ),
         ("close MS-DOS Prompt: exit ENTER", command_keys("exit\n")),
     ]
 }
 
 /// The step of [`dos_prompt_keys`] that starts the DOS session.
 const DOS_PROMPT_OPEN: usize = 2;
+
+/// The step of [`dos_prompt_keys`] that lists a directory in the session.
+const DOS_PROMPT_LIST: usize = 3;
 
 /// The share of a settled frame's hold, in percent, the CPU must spend
 /// halted once MS-DOS Prompt waits for input. Windows halts through the APM
@@ -482,20 +490,58 @@ fn changed_pixels(before: &[u32], after: &[u32]) -> usize {
     }
 }
 
+/// Rows at the bottom of the screen the taskbar takes at every resolution;
+/// see [`desktop_layout_rgb`]. Its buttons and clock change on their own.
+const TASKBAR_ROWS: usize = 28;
+
+/// The pixels above the taskbar two frames of `width` pixels per row
+/// differ in; frames of another size differ in all of those pixels. A frame
+/// with no row above the taskbar cannot show a clean desktop, so all of its
+/// pixels count as differing.
+fn changed_above_taskbar(width: usize, before: &[u32], after: &[u32]) -> usize {
+    let rows = (after.len() / width.max(1)).saturating_sub(TASKBAR_ROWS);
+    if width == 0 || rows == 0 {
+        return after.len();
+    }
+    let above = &after[..rows * width];
+    if before.len() == after.len() {
+        changed_pixels(&before[..above.len()], above)
+    } else {
+        above.len()
+    }
+}
+
 /// What the MS-DOS Prompt check measured at one settled step: the pixels
 /// changed since the step before (since the desktop for the first), the
-/// pixels that differ from the desktop before the Start menu opened, and the
-/// share of the frame's hold the CPU spent halted, in percent.
+/// pixels that differ from the desktop before the Start menu opened, in all
+/// and above the taskbar, and the share of the frame's hold the CPU spent
+/// halted, in percent.
 struct DosPromptStep {
     what: &'static str,
     changed: usize,
     from_desktop: usize,
+    above_taskbar: usize,
     halted_percent: u64,
 }
 
 /// The pixels a frame must differ from the desktop in to show the DOS
 /// session's window.
 const DOS_WINDOW_PIXELS: usize = 10_000;
+
+/// The pixels the directory listing must change in the window, so a held
+/// frame from before the listing ran or before it scrolled does not count.
+/// A typed command line alone changes a few hundred pixels; the listing of
+/// C:\WINDOWS scrolled the whole window (MEASURED: 12,532 pixels).
+const DOS_LISTING_PIXELS: usize = 4_000;
+
+/// The pixels above the taskbar that may still differ from the desktop once
+/// the DOS session's window has closed. Windows repaints what the window
+/// covered, so only a drawing outside the window can stay: when the video
+/// BIOS drew the session's text output into the desktop's framebuffer, its
+/// characters stayed across the desktop (MEASURED: over 100,000 pixels after
+/// a few `dir` commands, none with the output kept in the session's own
+/// text buffer).
+const DOS_LEFTOVER_PIXELS: usize = 64;
 
 impl DosPromptStep {
     /// Whether the frame shows the DOS session's window while Windows idles.
@@ -508,18 +554,34 @@ impl DosPromptStep {
     fn window_closed(&self, open: &DosPromptStep) -> bool {
         self.from_desktop * 10 < open.from_desktop
     }
+
+    /// Whether the directory listing visibly filled and scrolled the window:
+    /// at least [`DOS_LISTING_PIXELS`] changed since the step before.
+    fn listing_shown(&self) -> bool {
+        self.changed >= DOS_LISTING_PIXELS
+    }
+
+    /// Whether nothing the DOS session drew stayed on the desktop: at most
+    /// [`DOS_LEFTOVER_PIXELS`] above the taskbar differ from it.
+    fn desktop_clean(&self) -> bool {
+        self.above_taskbar <= DOS_LEFTOVER_PIXELS
+    }
 }
 
 /// Whether the MS-DOS Prompt check passed: the DOS session's window came up
-/// while Windows idled waiting for input, and after `exit` the desktop came
-/// back; see [`DosPromptStep::window_up`] and
-/// [`DosPromptStep::window_closed`].
+/// while Windows idled waiting for input, the directory listing scrolled it,
+/// and after `exit` the desktop came back with nothing of the session left
+/// on it; see [`DosPromptStep::window_up`], [`DosPromptStep::listing_shown`],
+/// [`DosPromptStep::window_closed`] and [`DosPromptStep::desktop_clean`].
 fn dos_prompt_passed(steps: &[DosPromptStep]) -> bool {
     if steps.len() != dos_prompt_keys().len() {
         return false;
     }
     let (open, close) = (&steps[DOS_PROMPT_OPEN], &steps[steps.len() - 1]);
-    open.window_up() && close.window_closed(open)
+    open.window_up()
+        && steps[DOS_PROMPT_LIST].listing_shown()
+        && close.window_closed(open)
+        && close.desktop_clean()
 }
 
 /// One settled desktop: the round, the DISPI registers, the frame's kind and
@@ -566,9 +628,11 @@ impl Reading {
 /// desktop must show the round's mode in the DISPI registers and, once ESC
 /// has closed the Welcome window, more than 256 colours in the direct-colour
 /// frame. In the first round the keyboard then opens MS-DOS Prompt from the
-/// Run dialog and closes it with `exit` (see [`dos_prompt_passed`]): the
-/// firmware's timer interrupt handler runs inside each DOS session, so a
-/// handler that never returns there hangs the whole of Windows. The
+/// Run dialog, lists a directory in it and closes it with `exit` (see
+/// [`dos_prompt_passed`]): the firmware's timer interrupt handler runs inside
+/// each DOS session, so a handler that never returns there hangs the whole
+/// of Windows, and the video BIOS serves the session's text output, which
+/// must stay inside the session's window. The
 /// keyboard then opens Shut Down from the Start menu and picks
 /// Restart in the first round and Shut Down in the last. Windows' exit must
 /// end in the board restart or the firmware's APM power-off, or stall in
@@ -755,20 +819,23 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
         // dialog closes at once, but the session's window comes up only
         // after Windows has built the virtual machine, and goes away only
         // after the session has ended: those two steps wait for the frame
-        // they expect, up to the phase's deadline.
+        // they expect, up to the phase's deadline. So does the listing,
+        // which must have changed the window.
         let mut dos_ready = match &rgb {
-            Some((_, _, pixels)) if phase == Phase::DosPrompt && held_for >= INPUT_SETTLE => {
+            Some((width, _, pixels)) if phase == Phase::DosPrompt && held_for >= INPUT_SETTLE => {
                 let index = dos_steps.len();
                 let measured = DosPromptStep {
                     what: dos_keys[index].0,
                     changed: changed_pixels(&step_start, pixels),
                     from_desktop: changed_pixels(&dos_desktop, pixels),
+                    above_taskbar: changed_above_taskbar(*width, &dos_desktop, pixels),
                     halted_percent: held_for.saturating_sub(retired.saturating_sub(hold_retired))
                         * 100
                         / held_for,
                 };
                 let ready = match index {
                     DOS_PROMPT_OPEN => measured.window_up(),
+                    DOS_PROMPT_LIST => measured.listing_shown(),
                     _ if index + 1 == dos_keys.len() => {
                         measured.window_closed(&dos_steps[DOS_PROMPT_OPEN])
                     }
@@ -958,11 +1025,12 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                 let what = measured.what;
                 let (_, _, after) = rgb.as_ref().unwrap();
                 say!(
-                    "{stage:?} round {} MS-DOS Prompt step {} ({what}): retired={retired}; virtual={now}; changed pixels={}; differing from the desktop={}; halted during the hold={}%; wall={:?}",
+                    "{stage:?} round {} MS-DOS Prompt step {} ({what}): retired={retired}; virtual={now}; changed pixels={}; differing from the desktop={}, above the taskbar={}; halted during the hold={}%; wall={:?}",
                     round + 1,
                     index + 1,
                     measured.changed,
                     measured.from_desktop,
+                    measured.above_taskbar,
                     measured.halted_percent,
                     started.elapsed()
                 );
@@ -1085,10 +1153,11 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
     );
     for step in &dos_steps {
         say!(
-            "FINDINGS MS-DOS Prompt {}: changed pixels={}; differing from the desktop={}; halted during the hold={}%",
+            "FINDINGS MS-DOS Prompt {}: changed pixels={}; differing from the desktop={}, above the taskbar={}; halted during the hold={}%",
             step.what,
             step.changed,
             step.from_desktop,
+            step.above_taskbar,
             step.halted_percent
         );
     }
@@ -1189,14 +1258,26 @@ fn install_files_use_dos_line_ends_and_name_every_driver_file() {
 fn dos_prompt_check_needs_the_window_idle_and_closed_again() {
     let keys = dos_prompt_keys();
     assert_eq!(keys[DOS_PROMPT_OPEN].1, command_keys("command\n"));
+    assert_eq!(keys[DOS_PROMPT_LIST].1, command_keys("dir c:\\windows\n"));
     let step = |from_desktop, halted_percent| DosPromptStep {
         what: "synthetic",
         changed: 0,
         from_desktop,
+        above_taskbar: 0,
         halted_percent,
     };
+    let listing = |changed| DosPromptStep {
+        changed,
+        ..step(100_000, 20)
+    };
     let run = |open: DosPromptStep, close: DosPromptStep| {
-        vec![step(30_000, 0), step(40_000, 0), open, close]
+        vec![
+            step(30_000, 0),
+            step(40_000, 0),
+            open,
+            listing(12_532),
+            close,
+        ]
     };
     assert!(dos_prompt_passed(&run(step(100_000, 95), step(500, 90))));
     // A session that keeps the CPU busy is not waiting for input.
@@ -1210,8 +1291,70 @@ fn dos_prompt_check_needs_the_window_idle_and_closed_again() {
     )));
     // A check that stopped early.
     assert!(!dos_prompt_passed(&[step(100_000, 95), step(500, 90)]));
+    // The listing must have changed the window.
+    let with_listing = |changed| {
+        let mut steps = run(step(100_000, 95), step(500, 90));
+        steps[DOS_PROMPT_LIST] = listing(changed);
+        dos_prompt_passed(&steps)
+    };
+    assert!(with_listing(DOS_LISTING_PIXELS));
+    assert!(!with_listing(DOS_LISTING_PIXELS - 1));
+    assert!(!with_listing(300));
     assert_eq!(changed_pixels(&[1, 2, 3], &[1, 0, 3]), 1);
     assert_eq!(changed_pixels(&[1, 2], &[1, 2, 3]), 3);
+}
+
+#[test]
+fn dos_prompt_check_needs_nothing_of_the_session_left_above_the_taskbar() {
+    let step = |from_desktop, above_taskbar, halted_percent| DosPromptStep {
+        what: "synthetic",
+        changed: 0,
+        from_desktop,
+        above_taskbar,
+        halted_percent,
+    };
+    let run = |close: DosPromptStep| {
+        vec![
+            step(30_000, 30_000, 0),
+            step(40_000, 40_000, 0),
+            step(100_000, 100_000, 95),
+            DosPromptStep {
+                changed: DOS_LISTING_PIXELS,
+                ..step(100_000, 100_000, 20)
+            },
+            close,
+        ]
+    };
+    // The clock in the taskbar moved on: the desktop is clean.
+    assert!(dos_prompt_passed(&run(step(25, 0, 98))));
+    assert!(dos_prompt_passed(&run(step(500, DOS_LEFTOVER_PIXELS, 98))));
+    // Text the session's output left outside its window, in fewer pixels
+    // than the closed-window check allows.
+    assert!(!dos_prompt_passed(&run(step(2_000, 1_961, 98))));
+    assert!(!dos_prompt_passed(&run(step(
+        500,
+        DOS_LEFTOVER_PIXELS + 1,
+        98
+    ))));
+    // Only the rows above the bottom 28 count.
+    let (width, height) = (8, 40);
+    let desktop = vec![7u32; width * height];
+    let mut after = desktop.clone();
+    after[(height - TASKBAR_ROWS) * width..].fill(1);
+    assert_eq!(changed_above_taskbar(width, &desktop, &after), 0);
+    after[(height - TASKBAR_ROWS - 1) * width + 3] = 1;
+    after[0] = 1;
+    assert_eq!(changed_above_taskbar(width, &desktop, &after), 2);
+    // A frame of another size differs everywhere above its taskbar.
+    assert_eq!(
+        changed_above_taskbar(width, &desktop[..width * 30], &after),
+        (height - TASKBAR_ROWS) * width
+    );
+    // A frame with no row above the taskbar, or no width, differs in all of
+    // its pixels rather than in none.
+    let short = vec![7u32; width * TASKBAR_ROWS];
+    assert_eq!(changed_above_taskbar(width, &short, &short), short.len());
+    assert_eq!(changed_above_taskbar(0, &desktop, &desktop), desktop.len());
 }
 
 #[test]

@@ -503,7 +503,7 @@ pin `8979fc9`, not a SeaBIOS boot result.
 
 **Firmware source (2026-11-25).** The shipped build now pins the source of
 truth, [unemu-org/seabios](https://github.com/unemu-org/seabios), at release
-`v1.17.0-unemu3`, commit `0cb9c87165738ca8ec12732c7c143b66c8289f43`: upstream rel-1.17.0 plus the
+`v1.17.0-unemu4`, commit `4f0d5b2dc8a7054847b2c643917f25d3d78e2ee7`: upstream rel-1.17.0 plus the
 fix set in the fork's `README.unemu.md`. The initial code fix replaces
 `__swab32`'s inline `bswapl` with C compiled for the 80386 (`byteorder.h:15–20`).
 Upstream's inline instruction requires a 486 despite `-march=i386`; the
@@ -519,7 +519,14 @@ console's receive loop run from the timer interrupt: it stops when the line
 status register reads FFh and reads at most one 16-byte buffer per call,
 so a port a protected-mode OS keeps from a DOS virtual machine no longer
 hangs the handler (Windows 95's MS-DOS Prompt; user-media.md, stage 5).
-Only the system BIOS bytes change. The old fixture shut down
+Only the system BIOS bytes change. Release `v1.17.0-unemu4` adds a fifth
+fix, in SeaVGABIOS: when the BIOS data area's standard video mode byte
+(0449h) names a standard mode that differs from the mode SeaVGABIOS saved
+in its own data area fields, it trusts the standard byte. Windows 95 keeps
+only the standard byte per DOS virtual machine, so a windowed MS-DOS Prompt
+was drawn as the desktop's VBE mode into the desktop's framebuffer
+(user-media.md, stage 5). Both SeaVGABIOS ROMs change; the system BIOS
+bytes do not. The old fixture shut down
 on #UD at `0008:000F510B`, after 3,582 retired instructions. Fixes belong in
 the fork and go upstream (`upc-o0j.23`), rather than in CPU or board workarounds.
 Source citations below retain the spike's upstream revision unless marked fork.
@@ -595,8 +602,8 @@ zero defaults and key 0Eh = 0 (no boot menu); files are `vgaroms/*`,
 description. ROM catalogue placement must distinguish firmware-loaded ROMs
 from pre-mapped ROMs. This distinction is implemented for video ROMs: both
 generic ISA boards use the normal `firmware.option_roms` source at C0000h,
-with catalogue `seavgabios-1.17.0-unemu1-stdvga`, or
-`seavgabios-1.17.0-unemu2-bochs` for the Bochs VBE card
+with catalogue `seavgabios-1.17.0-unemu4-stdvga`, or
+`seavgabios-1.17.0-unemu4-bochs` for the Bochs VBE card
 (machine-files.md §Generic 486 ISA board with Bochs VBE). Assembly freezes its resolved
 bytes as `vgaroms/vga-c0000.bin` and leaves C0000h empty for SeaBIOS to deploy.
 Normal pins, ROM header/checksum, board/CPU/card requirements and catalogue
@@ -605,8 +612,9 @@ No arbitrary extension-ROM delivery is added.
 
 SeaVGABIOS builds from the same pinned fork export with a separate hashed
 `vgaconfig`: standard IBM VGA, no PCI ROM header or VBE. Its 32 KiB image has
-SHA-256 `1adc6c0fa72b93c5d0659575c992b1bf6f64fd451c444b2a735e22f0a3d6e925`
-and LGPL-3.0-only provenance. The normal probes exercise diskless POST, mode 3
+SHA-256 `b4488542de4482bfd722f24ea746aa76e31e6889d787ea26189d16bfd7f72561`
+(release `v1.17.0-unemu4`; through `v1.17.0-unemu3` it was `1adc6c0f…`,
+catalogued as `seavgabios-1.17.0-unemu1-stdvga`) and LGPL-3.0-only provenance. The normal probes exercise diskless POST, mode 3
 with plane-2 font loading, AH=0Eh text and mode 13h through the actual INT 10h
 handler on 386 and both 486 variants. They assert decoded content and indexed
 frame hashes; see machine-files.md §SeaVGABIOS delivery and mode-set
@@ -695,13 +703,14 @@ and [the optional local DOOM sound probe](../user-media.md#sound-variant).
 Tested: a 131,072-byte system BIOS at E0000h, SHA-256
 `c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789`.
 It is open firmware (LGPL-3.0-only), built by `vendor/seabios/fetch.sh`
-from release `v1.17.0-unemu3`, fork commit
-`0cb9c87165738ca8ec12732c7c143b66c8289f43`. Its bytes changed with that
-release's serial-console fix, so the ID carries its name; through
+from release `v1.17.0-unemu4`, fork commit
+`4f0d5b2dc8a7054847b2c643917f25d3d78e2ee7`. Its bytes changed with release
+`v1.17.0-unemu3`'s serial-console fix, so the ID carries that name, and
+are unchanged in `v1.17.0-unemu4`; through
 `v1.17.0-unemu2` the entry was `seabios-1.17.0-unemu1-isa` with SHA-256
 `9aace5de…`. The system BIOS and both
 SeaVGABIOS entries pin the release source archive, SHA-256
-`874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26`,
+`f89d31da8a7196127164ffe418dec8b9915786af2f01a3915900e15007daa774`,
 which includes the rebuild recipe of all three ROMs and documentation as
 well as the fixes. ROM filenames stay unchanged.
 The catalogue declares an 80386 minimum, AT keyboard/PICs and 128-byte CMOS. It belongs to both

@@ -13,7 +13,7 @@ use video::{Frame, PixelFormat};
 
 const CPU_REV: &str = "165a2340545cd63321504dd256d9a55190363639";
 const PROGRAM: &[u8] = include_bytes!("fixtures/seabios-vbe.bin");
-const BOCHS_ROM_SHA256: &str = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2";
+const BOCHS_ROM_SHA256: &str = "080a46fa66f9e8ccfbfd668812a40a4841c9ccf77817081f8a8f677936cfdf32";
 
 fn cranelift() -> JitBackendFactory {
     JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()))
@@ -160,7 +160,7 @@ fn generic486_vbe_shipped_file_has_listed_pinned_firmware_and_assembles() {
         .iter()
         .find(|entry| entry.sha256 == BOCHS_ROM_SHA256)
         .unwrap();
-    assert_eq!(entry.id, "seavgabios-1.17.0-unemu2-bochs");
+    assert_eq!(entry.id, "seavgabios-1.17.0-unemu4-bochs");
     assert_eq!(entry.status, FirmwareStatus::Listed);
     assert_eq!(entry.size, 39424);
     let video = config
