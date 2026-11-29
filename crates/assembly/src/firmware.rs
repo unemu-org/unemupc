@@ -210,7 +210,7 @@ const VGABIOS_0_8A_UNEMU_3_SOURCE_ARCHIVE: &str =
 const XTIDE_SOURCE_ARCHIVE: &str =
     "7bbd5de269f4e1d52ae30b52531fcda842709b9ae49166ac249f9b37187b91e8";
 const SEABIOS_SOURCE_ARCHIVE: &str =
-    "b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e";
+    "874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26";
 
 impl std::fmt::Display for FirmwareDistribution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -468,9 +468,9 @@ impl FirmwareEntry {
 /// SeaBIOS ISA build from the unemu 80386-compatible fork. SeaBIOS rel-1.17.0,
 /// POST shadow RAM and QEMU CMOS memory sizing; see firmware-and-machine-classes.md §3.6.
 pub const SEABIOS_1_17_0_ISA: FirmwareEntry = FirmwareEntry {
-    id: "seabios-1.17.0-unemu1-isa",
+    id: "seabios-1.17.0-unemu3-isa",
     kind: FirmwareKind::SystemBios,
-    sha256: "9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699",
+    sha256: "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789",
     size: 131072,
     base: FirmwareBase::TopOfFirstMib,
     scan_window: None,
@@ -484,7 +484,7 @@ pub const SEABIOS_1_17_0_ISA: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu2 10e5c706ed23237bbad9714095c053d05cc30bb0 (rel-1.17.0 plus 80386 byte swap and coprocessor probe; bytes unchanged since v1.17.0-unemu1), ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu3 0cb9c87165738ca8ec12732c7c143b66c8289f43 (rel-1.17.0 plus 80386 byte swap, coprocessor probe and serial console receive fix), ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -512,7 +512,7 @@ pub const SEAVGABIOS_1_17_0_STDVGA: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu2 10e5c706ed23237bbad9714095c053d05cc30bb0 (bytes unchanged since v1.17.0-unemu1), standard VGA ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu3 0cb9c87165738ca8ec12732c7c143b66c8289f43 (bytes unchanged since v1.17.0-unemu1), standard VGA ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -546,7 +546,7 @@ pub const SEAVGABIOS_1_17_0_BOCHS: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu2 10e5c706ed23237bbad9714095c053d05cc30bb0 (planar 4 bpp VBE modes dropped), Bochs VBE ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu3 0cb9c87165738ca8ec12732c7c143b66c8289f43 (planar 4 bpp VBE modes dropped; bytes unchanged since v1.17.0-unemu2), Bochs VBE ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -2518,12 +2518,12 @@ mod tests {
             };
             assert_eq!(
                 source_archive_sha256,
-                Some("b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e"),
+                Some("874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26"),
                 "{}",
                 entry.id
             );
-            assert!(provenance.contains("v1.17.0-unemu2"));
-            assert!(provenance.contains("10e5c706ed23237bbad9714095c053d05cc30bb0"));
+            assert!(provenance.contains("v1.17.0-unemu3"));
+            assert!(provenance.contains("0cb9c87165738ca8ec12732c7c143b66c8289f43"));
         }
     }
 

@@ -503,7 +503,7 @@ pin `8979fc9`, not a SeaBIOS boot result.
 
 **Firmware source (2026-11-25).** The shipped build now pins the source of
 truth, [unemu-org/seabios](https://github.com/unemu-org/seabios), at release
-`v1.17.0-unemu2`, commit `10e5c706ed23237bbad9714095c053d05cc30bb0`: upstream rel-1.17.0 plus the
+`v1.17.0-unemu3`, commit `0cb9c87165738ca8ec12732c7c143b66c8289f43`: upstream rel-1.17.0 plus the
 fix set in the fork's `README.unemu.md`. The initial code fix replaces
 `__swab32`'s inline `bswapl` with C compiled for the 80386 (`byteorder.h:15–20`).
 Upstream's inline instruction requires a 486 despite `-march=i386`; the
@@ -514,7 +514,12 @@ name to include both fixes, before any external users existed. Release
 `v1.17.0-unemu2` adds a third fix, in SeaVGABIOS's Bochs VBE setup, which
 drops the modes whose depth the DISPI interface refuses, and the Bochs VBE
 ROM to the release recipe; the system BIOS and standard-VGA bytes are
-unchanged. The old fixture shut down
+unchanged. Release `v1.17.0-unemu3` adds a fourth fix, in the serial
+console's receive loop run from the timer interrupt: it stops when the line
+status register reads FFh and reads at most one 16-byte buffer per call,
+so a port a protected-mode OS keeps from a DOS virtual machine no longer
+hangs the handler (Windows 95's MS-DOS Prompt; user-media.md, stage 5).
+Only the system BIOS bytes change. The old fixture shut down
 on #UD at `0008:000F510B`, after 3,582 retired instructions. Fixes belong in
 the fork and go upstream (`upc-o0j.23`), rather than in CPU or board workarounds.
 Source citations below retain the spike's upstream revision unless marked fork.
@@ -636,7 +641,7 @@ hostname suffix, before checking output SHA-256.
 
 | Fixture | Build state (2026-11-24) | Catalogue / board |
 |---|---|---|
-| `vendor/seabios/bios-1.17.0-isa.bin` | Built from the fork; two independent builds matched by `cmp` (MEASURED); output SHA-256 pinned in the fixture | `seabios-1.17.0-unemu1-isa`, Listed, on `generic-386-isa`; diskless POST, INT 15h memory queries and keyboard reset/resume pass at `b7c10b6f` |
+| `vendor/seabios/bios-1.17.0-isa.bin` | Built from the fork; two independent builds matched by `cmp` (MEASURED); output SHA-256 pinned in the fixture | `seabios-1.17.0-unemu3-isa`, Listed, on `generic-386-isa`; diskless POST, INT 15h memory queries and keyboard reset/resume pass at `b7c10b6f` |
 
 The board and catalogue entry assemble and run diskless POST to the boot
 failure message; the FreeDOS profiles below additionally qualify floppy boot.
@@ -686,15 +691,17 @@ IRQ5, and verify completion and EOI without changing firmware or its catalogue
 status. See [the machine-file sound contract](machine-files.md#freedos-floppy-and-ide-profiles)
 and [the optional local DOOM sound probe](../user-media.md#sound-variant).
 
-**Implemented catalogue entry.** `seabios-1.17.0-unemu1-isa` is **Listed**, not
+**Implemented catalogue entry.** `seabios-1.17.0-unemu3-isa` is **Listed**, not
 Tested: a 131,072-byte system BIOS at E0000h, SHA-256
-`9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699`.
+`c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789`.
 It is open firmware (LGPL-3.0-only), built by `vendor/seabios/fetch.sh`
-from release `v1.17.0-unemu2`, fork commit
-`10e5c706ed23237bbad9714095c053d05cc30bb0`; its bytes are unchanged since
-`v1.17.0-unemu1`, so the ID keeps that name. The system BIOS and both
+from release `v1.17.0-unemu3`, fork commit
+`0cb9c87165738ca8ec12732c7c143b66c8289f43`. Its bytes changed with that
+release's serial-console fix, so the ID carries its name; through
+`v1.17.0-unemu2` the entry was `seabios-1.17.0-unemu1-isa` with SHA-256
+`9aace5de…`. The system BIOS and both
 SeaVGABIOS entries pin the release source archive, SHA-256
-`b5e803a7e2bb43aae8c1b04045bc0d39b2ed569b705d41492fd156123680594e`,
+`874c88ba7d963d5b4fedc7cc961dce4d4eb813d90238bdf9f0ebf308833d9c26`,
 which includes the rebuild recipe of all three ROMs and documentation as
 well as the fixes. ROM filenames stay unchanged.
 The catalogue declares an 80386 minimum, AT keyboard/PICs and 128-byte CMOS. It belongs to both

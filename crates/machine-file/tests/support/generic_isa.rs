@@ -69,11 +69,11 @@ pub fn shipped_file_has_listed_pinned_firmware_and_assembles(chip: CpuChip) {
     );
     assert_eq!(config.cpu.chip, chip);
     let entry = config.board.firmware_catalogue()[0];
-    assert_eq!(entry.id, "seabios-1.17.0-unemu1-isa");
+    assert_eq!(entry.id, "seabios-1.17.0-unemu3-isa");
     assert_eq!(entry.status, FirmwareStatus::Listed);
     assert_eq!(
         entry.sha256,
-        "9aace5de21df74ba42243664454d1f2130c143fc04ce5b4e69c0c71e55e9b699"
+        "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789"
     );
     let bios = &config.images[config.system_bios_image.unwrap()];
     assert_eq!(bios.base, 0xE0000);
@@ -872,9 +872,9 @@ pub fn seabios_int10_modes_have_golden_frames(chip: CpuChip) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_528_669
+            8_528_683
         } else {
-            11_102_858
+            11_102_872
         }
     );
     assert_eq!(

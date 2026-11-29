@@ -686,21 +686,28 @@ the DISPI registers, read through the card's host handle without a guest
 access, showing ENABLE bit 0 and the round's XRES, YRES and BPP. **ESC**
 closes the Welcome window over the wallpaper; the settled frame after it
 must show more than 256 distinct colours, in all and inside the wallpaper.
-No frame hash or screen text is kept. Then **Ctrl+Esc** (Start menu),
-**U** (Shut Down), **R** (Restart) or, in the last round, **S** (Shut
-down), and **ENTER**. Each step must change at least 10,000 pixels for the
-Welcome window, the Start menu and the Shut Down dialog.
+No frame hash or screen text is kept. In the first round MS-DOS Prompt
+opens and closes next: **Ctrl+Esc** (Start menu), **R** (Run), `command`
+**ENTER**, then `exit` **ENTER** once the DOS session's window is up. The
+window counts as up when a held frame differs from the desktop before the
+Start menu in at least 10,000 pixels and the CPU spent at least half of
+that frame's hold halted (Windows halts through the APM CPU Idle call only
+when every virtual machine waits; virtual time beyond the retired
+instructions is halted time). It counts as closed when a held frame
+differs from that desktop in fewer than a tenth of the pixels the window
+changed. Each of the two waits ends at the step deadline. Then **Ctrl+Esc**
+(Start menu), **U** (Shut Down), **R** (Restart) or, in the last round,
+**S** (Shut down), and **ENTER**. Each step must change at least 10,000
+pixels for the Welcome window, the Start menu and the Shut Down dialog.
 
-**MEASURED**, x86jit `ca9120b1`, release profile, shared host, with the
-reproducible floppy and the disk's sector rate derived from its geometry
-(one sector time at 3600 rpm between read blocks), starting from a retained
-stage-4 directory that was itself produced at the earlier fixed 17-sector
-rate: identical counts on the interpreter and on the JIT (one run each,
-325 s and 238 s of host time). A fresh chain at the new rate writes a
-different disk, so its counts may differ. Earlier runs at x86jit
-`dd431658`, with the fixed 17-sector disk rate, also agreed across the two
-engines; they reached the first settled desktop at 1,043,554,433 and the
-last stall at 3,323,920,579.
+**MEASURED**, x86jit `c560a856`, release profile, shared host, SeaBIOS
+fork release `v1.17.0-unemu3` (`seabios-1.17.0-unemu3-isa`), ATA read-block
+wait derived from the disk's geometry: identical milestones, retired and
+virtual counts and findings on the interpreter and on the JIT (one run
+each, 275 s and 224 s of host time). The runs started from a retained
+stage-4 directory that was produced at the earlier fixed 17-sector rate; a
+fresh chain at the new rate writes a different disk, so its counts may
+differ.
 
 | Point | Retired instructions |
 | --- | ---: |
@@ -708,22 +715,36 @@ last stall at 3,323,920,579.
 | Startup menu, item 5 | 14,675,610 |
 | `C:\>`: batch file typed | 23,195,303 |
 | Batch marker: Ctrl+Alt+Del | 32,354,573 |
-| Board restart (CF9h) | 32,394,376 |
-| DISPI enabled, 640x480x16 | 288,130,148 |
-| Settled desktop | 806,716,815 |
-| ESC; Ctrl+Esc; U settled | 807,839,463; 811,655,271; 818,320,195 |
-| R settled, ENTER | 819,543,212 |
-| DISPI disabled | 822,167,496 |
-| Exit stalled; runner's board reset | 1,155,129,477 |
-| Round 2: firmware's own restart (CF9h) | 1,155,132,226 |
-| F8 | 1,168,740,034 |
-| Batch marker: Ctrl+Alt+Del; board restart | 1,179,139,864; 1,179,179,536 |
-| DISPI enabled, 800x600x32 | 2,475,811,085 |
-| Settled desktop | 2,569,445,558 |
-| ESC settled | 2,570,640,856 |
-| S settled, ENTER | 2,583,708,088 |
-| DISPI disabled | 2,585,924,713 |
-| Exit stalled: boundary | 2,885,890,951 |
+| Board restart (CF9h) | 32,394,404 |
+| DISPI enabled, 640x480x16 | 288,132,229 |
+| Settled desktop | 806,773,799 |
+| ESC settled | 807,897,589 |
+| MS-DOS Prompt: Ctrl+Esc; R settled | 811,719,524; 817,966,656 |
+| `command` ENTER: window up (96% halted) | 851,650,731 |
+| `exit` ENTER: window closed (1,961 pixels off the desktop) | 855,411,228 |
+| Ctrl+Esc; U settled | 858,921,127; 865,506,560 |
+| R settled, ENTER | 866,729,403 |
+| DISPI disabled | 869,566,659 |
+| Exit stalled; runner's board reset | 1,202,528,640 |
+| Round 2: firmware's own restart (CF9h) | 1,202,531,389 |
+| F8 | 1,216,139,197 |
+| Batch marker: Ctrl+Alt+Del; board restart | 1,226,539,027; 1,226,578,831 |
+| DISPI enabled, 800x600x32 | 2,523,209,445 |
+| Settled desktop | 2,618,451,038 |
+| ESC settled | 2,619,647,178 |
+| S settled, ENTER | 2,632,733,856 |
+| DISPI disabled | 2,635,428,279 |
+| Exit stalled: boundary | 2,935,394,569 |
+
+The DOS session's window differs from the desktop in 132,797 pixels. The
+earlier tables, at x86jit `dd431658` with the `v1.17.0-unemu2` BIOS and
+without MS-DOS Prompt, and at `ca9120b1` with the fixed 17-sector rate,
+agreed between the engines too. Before the geometry-derived ATA wait, at
+`ca9120b1` (one JIT run each), the `v1.17.0-unemu2` and `v1.17.0-unemu3`
+BIOSes agreed up to the first batch file's marker and differed from the
+board restart on: by 1 at the restart, by 51 at the DISPI mode set, and by
+509,760 at the settled desktop, which the runner then saw one screen poll
+(a million units) earlier.
 
 DISPI at the first desktop: XRES 640, YRES 480, BPP 16, ENABLE C1h
 (enabled, linear framebuffer, keep memory), VIRT_WIDTH 640, VIRT_HEIGHT
@@ -761,6 +782,45 @@ ends there. The second round's normal boot therefore runs ScanDisk on the
 volume left in use before Windows starts: paging comes on between 1.07
 and 1.32 billion retired instructions after the board restart
 (**MEASURED**: its log on C: reports the check with no problems found).
+
+**MS-DOS Prompt hang (firmware serial console), fixed.** **MEASURED**,
+x86jit `ca9120b1`, with a local probe that is not kept, on the
+`v1.17.0-unemu2` BIOS: on the first round's desktop, Ctrl+Esc, R and
+`command` ENTER started MS-DOS Prompt, and the desktop stopped reacting.
+The new DOS VM's timer interrupt reaches SeaBIOS's INT 08h handler in V86
+mode, and that handler polls the serial console for input
+(`sercon_check_event`, `src/sercon.c`). The poll's first line-status read
+was not FFh, so the port counted as present. Every read after it returned
+FFh, the value Windows' COM port virtualization gives a VM that does not
+own the port, and the read loop `while (inb(LSR) & 1)` never ended. Each
+`IN` faulted to the VMM: about 3,100 #GP per million instructions, with no
+physical COM1 access, no disk command and no idle. The interpreter and the
+JIT agreed. Controls: with fw_cfg's `etc/sercon-port` left out, so SeaBIOS
+has no serial console, the DOS VM started, Windows went idle and `exit`
+closed the window; on the stage-4 machine (standard VGA card and driver,
+serial console on), MS-DOS Prompt worked too, and the DOS VM read COM1
+from the device (line status 60h). **INFERRED**: with the VESA driver
+loaded, Windows has given COM1 to another VM; the driver's own video BIOS
+calls pass through the serial console's INT 10h hook, which writes to
+COM1. The fork's `v1.17.0-unemu3` stops the read loop when line status
+reads FFh and reads at most one receive buffer (16 bytes) per call, so the
+handler always returns. With it, the stage's MS-DOS Prompt step passes on
+both engines (table above). The same step on the `v1.17.0-unemu2` BIOS
+fails (**MEASURED**, one JIT run at `ca9120b1`, before the
+geometry-derived ATA wait): after `command` ENTER no held frame shows the
+window with the CPU idle, and the step stops at its deadline of a billion
+units, with the whole stage failing.
+
+**The exit stall has another cause.** **MEASURED**: with the serial console
+off, both exits still stall. During the stall, the only interrupt
+delivered is IRQ 0, at the timer's rate. The VMM runs ring-0 code without
+halting. Every fourth tick reaches the BIOS INT 08h handler in V86 mode
+(INT 1Ch, then the EOI), and the System VM runs briefly in ring 3. No port
+is accessed apart from the PIC, the PIT and that EOI. The VGA registers
+are left set up for plane-2 (font) access: sequencer map mask 04h,
+graphics read map 2, and memory map A0000h with odd/even (GR6 06h). The
+switch to text mode never finished it, and the text planes show a blank
+screen. The cause is not known yet.
 
 VGA sanity on the VBE board (**MEASURED**, a local probe not kept): the
 project-owned `seabios-int10` program leaves identical frames on

@@ -82,6 +82,28 @@ const ROUNDS: [Round; 2] = [
     },
 ];
 
+/// The keys the first round types between closing the Welcome window and
+/// opening the Shut Down dialog: Ctrl+Esc opens the Start menu, R is its
+/// Run access key, `command` in the Run dialog starts MS-DOS Prompt in a
+/// window, and `exit` ends that DOS session and closes the window.
+fn dos_prompt_keys() -> [(&'static str, Vec<u8>); 4] {
+    [
+        (START_MENU_KEYS.0, START_MENU_KEYS.1.to_vec()),
+        ("Run: R", vec![0x13, 0x93]),
+        ("MS-DOS Prompt: command ENTER", command_keys("command\n")),
+        ("close MS-DOS Prompt: exit ENTER", command_keys("exit\n")),
+    ]
+}
+
+/// The step of [`dos_prompt_keys`] that starts the DOS session.
+const DOS_PROMPT_OPEN: usize = 2;
+
+/// The share of a settled frame's hold, in percent, the CPU must spend
+/// halted once MS-DOS Prompt waits for input. Windows halts through the APM
+/// CPU Idle call only when every virtual machine is idle; a DOS session
+/// stuck in a loop keeps it busy throughout.
+const DOS_PROMPT_IDLE_PERCENT: u64 = 50;
+
 /// Virtual time a batch file may take. The real-mode registry editor
 /// rewrites the whole registry file at each import; the first import took
 /// close to a billion units.
@@ -121,6 +143,9 @@ enum Phase {
     Windows,
     /// The round's keys on the desktop.
     Script,
+    /// The first round's MS-DOS Prompt check, after the Welcome window has
+    /// closed; see [`dos_prompt_keys`].
+    DosPrompt,
     /// The end of Windows after the last key: the board restart (first
     /// round) or the firmware's power-off (last round), or a stall.
     Exit,
@@ -447,6 +472,56 @@ fn colour_counts(width: usize, height: usize, pixels: &[u32]) -> (usize, usize) 
     (all.len(), wallpaper.len())
 }
 
+/// The pixels two frames differ in; a frame of another size differs in all
+/// of its pixels.
+fn changed_pixels(before: &[u32], after: &[u32]) -> usize {
+    if before.len() == after.len() {
+        before.iter().zip(after).filter(|(a, b)| a != b).count()
+    } else {
+        after.len()
+    }
+}
+
+/// What the MS-DOS Prompt check measured at one settled step: the pixels
+/// changed since the step before (since the desktop for the first), the
+/// pixels that differ from the desktop before the Start menu opened, and the
+/// share of the frame's hold the CPU spent halted, in percent.
+struct DosPromptStep {
+    what: &'static str,
+    changed: usize,
+    from_desktop: usize,
+    halted_percent: u64,
+}
+
+/// The pixels a frame must differ from the desktop in to show the DOS
+/// session's window.
+const DOS_WINDOW_PIXELS: usize = 10_000;
+
+impl DosPromptStep {
+    /// Whether the frame shows the DOS session's window while Windows idles.
+    fn window_up(&self) -> bool {
+        self.from_desktop >= DOS_WINDOW_PIXELS && self.halted_percent >= DOS_PROMPT_IDLE_PERCENT
+    }
+
+    /// Whether the desktop is back after the window `open` showed: fewer
+    /// than a tenth of the window's pixels still differ from it.
+    fn window_closed(&self, open: &DosPromptStep) -> bool {
+        self.from_desktop * 10 < open.from_desktop
+    }
+}
+
+/// Whether the MS-DOS Prompt check passed: the DOS session's window came up
+/// while Windows idled waiting for input, and after `exit` the desktop came
+/// back; see [`DosPromptStep::window_up`] and
+/// [`DosPromptStep::window_closed`].
+fn dos_prompt_passed(steps: &[DosPromptStep]) -> bool {
+    if steps.len() != dos_prompt_keys().len() {
+        return false;
+    }
+    let (open, close) = (&steps[DOS_PROMPT_OPEN], &steps[steps.len() - 1]);
+    open.window_up() && close.window_closed(open)
+}
+
 /// One settled desktop: the round, the DISPI registers, the frame's kind and
 /// size, and the distinct colours, in all and inside the wallpaper, of the
 /// frame after the Welcome window has closed.
@@ -490,7 +565,11 @@ impl Reading {
 /// with WIN from that prompt stalled the same way at its exit.) A settled
 /// desktop must show the round's mode in the DISPI registers and, once ESC
 /// has closed the Welcome window, more than 256 colours in the direct-colour
-/// frame. The keyboard then opens Shut Down from the Start menu and picks
+/// frame. In the first round the keyboard then opens MS-DOS Prompt from the
+/// Run dialog and closes it with `exit` (see [`dos_prompt_passed`]): the
+/// firmware's timer interrupt handler runs inside each DOS session, so a
+/// handler that never returns there hangs the whole of Windows. The
+/// keyboard then opens Shut Down from the Start menu and picks
 /// Restart in the first round and Shut Down in the last. Windows' exit must
 /// end in the board restart or the firmware's APM power-off, or stall in
 /// VGA text mode (see [`EXIT_STALL`]); a stall in the first round is
@@ -529,6 +608,13 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
     let mut step = 0usize;
     let mut step_start: Vec<u32> = Vec::new();
     let mut evidence: Vec<(usize, &str, usize)> = Vec::new();
+    let dos_keys = dos_prompt_keys();
+    let mut dos_steps: Vec<DosPromptStep> = Vec::new();
+    let mut dos_desktop: Vec<u32> = Vec::new();
+    // Retired instructions when the current frame began to hold. Virtual
+    // time runs one unit per instruction while the CPU runs, so the rest of
+    // a hold's virtual time passed halted.
+    let mut hold_retired = 0u64;
     let mut readings: Vec<Reading> = Vec::new();
     let mut last_mode: Option<(bool, u16, u16, u16)> = None;
     let mut reset_signals_seen: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -652,6 +738,9 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
             (_, Some((_, _, pixels))) => Some((now, pixels.clone())),
             (_, None) => None,
         };
+        if held.as_ref().is_some_and(|(since, _)| *since == now) {
+            hold_retired = retired;
+        }
         let held_for = held
             .as_ref()
             .map_or(0, |(since, _)| now.saturating_sub(*since));
@@ -662,6 +751,33 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
             && rgb.is_none()
             && registers.is_some_and(|regs| regs.enable & devices::bochs_vbe::ENABLED == 0);
         text_since = in_text.then(|| text_since.unwrap_or(now));
+        // The MS-DOS Prompt step whose frame has settled, measured. The Run
+        // dialog closes at once, but the session's window comes up only
+        // after Windows has built the virtual machine, and goes away only
+        // after the session has ended: those two steps wait for the frame
+        // they expect, up to the phase's deadline.
+        let mut dos_ready = match &rgb {
+            Some((_, _, pixels)) if phase == Phase::DosPrompt && held_for >= INPUT_SETTLE => {
+                let index = dos_steps.len();
+                let measured = DosPromptStep {
+                    what: dos_keys[index].0,
+                    changed: changed_pixels(&step_start, pixels),
+                    from_desktop: changed_pixels(&dos_desktop, pixels),
+                    halted_percent: held_for.saturating_sub(retired.saturating_sub(hold_retired))
+                        * 100
+                        / held_for,
+                };
+                let ready = match index {
+                    DOS_PROMPT_OPEN => measured.window_up(),
+                    _ if index + 1 == dos_keys.len() => {
+                        measured.window_closed(&dos_steps[DOS_PROMPT_OPEN])
+                    }
+                    _ => true,
+                };
+                ready.then_some(measured)
+            }
+            _ => None,
+        };
         let current = &ROUNDS[round];
         let mut next = None;
         match phase {
@@ -813,16 +929,58 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     }
                 }
                 step_start = after.clone();
-                step += 1;
-                let (what, keys) = current.script[step];
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
-                held = None;
-                if step + 1 == current.script.len() {
-                    // The last key leaves the desktop: nothing settles after it.
+                if step == 0 && round == 0 && dos_steps.is_empty() {
+                    // MS-DOS Prompt opens and closes before the Start menu
+                    // opens for Shut Down.
+                    dos_desktop = after.clone();
+                    let (what, keys) = &dos_keys[0];
+                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
                     milestone(format!("round {} {what}", round + 1), retired, now);
-                    next = Some(Phase::Exit);
+                    held = None;
+                    next = Some(Phase::DosPrompt);
                 } else {
+                    step += 1;
+                    let (what, keys) = current.script[step];
+                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    held = None;
+                    if step + 1 == current.script.len() {
+                        // The last key leaves the desktop: nothing settles after it.
+                        milestone(format!("round {} {what}", round + 1), retired, now);
+                        next = Some(Phase::Exit);
+                    } else {
+                        phase_began = now;
+                    }
+                }
+            }
+            Phase::DosPrompt if dos_ready.is_some() => {
+                let measured = dos_ready.take().unwrap();
+                let index = dos_steps.len();
+                let what = measured.what;
+                let (_, _, after) = rgb.as_ref().unwrap();
+                say!(
+                    "{stage:?} round {} MS-DOS Prompt step {} ({what}): retired={retired}; virtual={now}; changed pixels={}; differing from the desktop={}; halted during the hold={}%; wall={:?}",
+                    round + 1,
+                    index + 1,
+                    measured.changed,
+                    measured.from_desktop,
+                    measured.halted_percent,
+                    started.elapsed()
+                );
+                frames.write(&frame, retired, true);
+                dos_steps.push(measured);
+                step_start = after.clone();
+                held = None;
+                if let Some((what, keys)) = dos_keys.get(index + 1) {
+                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    milestone(format!("round {} {what}", round + 1), retired, now);
                     phase_began = now;
+                } else {
+                    // The window has closed; the round's own keys go on
+                    // with the Start menu.
+                    step = 1;
+                    let (_, keys) = current.script[step];
+                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    next = Some(Phase::Script);
                 }
             }
             Phase::Exit
@@ -919,11 +1077,21 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
             .count()
             == 3
     });
+    let dos_prompt = dos_prompt_passed(&dos_steps);
     say!(
-        "FINDINGS stage={stage:?}; rounds reached={}; phase={phase:?}; board-signalled restarts={restarts:?}; exits stalled in text mode (round index)={stalls:?}; end={ending:?}; halt in the firmware segment={firmware}; protected at the end={}; last delivery before the end={last_delivery:x?}; APM power-off={powered_off}; modes reached={modes_reached}; menus and dialogs opened={dialogs_opened}",
+        "FINDINGS stage={stage:?}; rounds reached={}; phase={phase:?}; board-signalled restarts={restarts:?}; exits stalled in text mode (round index)={stalls:?}; end={ending:?}; halt in the firmware segment={firmware}; protected at the end={}; last delivery before the end={last_delivery:x?}; APM power-off={powered_off}; modes reached={modes_reached}; menus and dialogs opened={dialogs_opened}; MS-DOS Prompt opened, idled and closed={dos_prompt}",
         round + 1,
         system.protected()
     );
+    for step in &dos_steps {
+        say!(
+            "FINDINGS MS-DOS Prompt {}: changed pixels={}; differing from the desktop={}; halted during the hold={}%",
+            step.what,
+            step.changed,
+            step.from_desktop,
+            step.halted_percent
+        );
+    }
     say!("FINDINGS milestones (what, retired, virtual): {milestones:?}");
     say!(
         "FINDINGS DISPI data writes (index, port, size, value) (hex)={:x?}",
@@ -979,6 +1147,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
         !execution_error
             && modes_reached
             && dialogs_opened
+            && dos_prompt
             && round + 1 == ROUNDS.len()
             && (powered_off || stalls.contains(&round))
             && installed
@@ -1014,6 +1183,35 @@ fn install_files_use_dos_line_ends_and_name_every_driver_file() {
     // The batch file names only what command_keys can type.
     command_keys(ROUNDS[0].batch);
     command_keys(ROUNDS[1].batch);
+}
+
+#[test]
+fn dos_prompt_check_needs_the_window_idle_and_closed_again() {
+    let keys = dos_prompt_keys();
+    assert_eq!(keys[DOS_PROMPT_OPEN].1, command_keys("command\n"));
+    let step = |from_desktop, halted_percent| DosPromptStep {
+        what: "synthetic",
+        changed: 0,
+        from_desktop,
+        halted_percent,
+    };
+    let run = |open: DosPromptStep, close: DosPromptStep| {
+        vec![step(30_000, 0), step(40_000, 0), open, close]
+    };
+    assert!(dos_prompt_passed(&run(step(100_000, 95), step(500, 90))));
+    // A session that keeps the CPU busy is not waiting for input.
+    assert!(!dos_prompt_passed(&run(step(100_000, 3), step(500, 90))));
+    // No window came up.
+    assert!(!dos_prompt_passed(&run(step(9_000, 95), step(500, 90))));
+    // The window is still there after exit.
+    assert!(!dos_prompt_passed(&run(
+        step(100_000, 95),
+        step(100_000, 0)
+    )));
+    // A check that stopped early.
+    assert!(!dos_prompt_passed(&[step(100_000, 95), step(500, 90)]));
+    assert_eq!(changed_pixels(&[1, 2, 3], &[1, 0, 3]), 1);
+    assert_eq!(changed_pixels(&[1, 2], &[1, 2, 3]), 3);
 }
 
 #[test]
