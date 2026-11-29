@@ -4,7 +4,7 @@
 //! protocol requirements; PC16550D datasheet §8.1–8.8; Intel 8259A,
 //! Interrupt Sequence. See observation.md § Host input.
 //!
-//! CPU pin: x86jit-core c560a856fa7915c687b1cb2d62a6227ef2f4cab6 (Cargo.lock).
+//! CPU pin: x86jit-core 165a2340545cd63321504dd256d9a55190363639 (Cargo.lock).
 //! The ROM uses no BIOS pointing services. It echoes each received byte through
 //! the UART's independent TX sink; IRQ entry requires the real PIC and CPU path.
 
