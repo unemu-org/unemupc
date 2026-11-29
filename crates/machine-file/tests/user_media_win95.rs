@@ -4,7 +4,7 @@
 
 #[path = "support/windows.rs"]
 mod windows;
-use windows::{resume, run, run_vbe, ResumeCopy, Stage, Staged};
+use windows::{resume, run, run_demos, run_vbe, ResumeCopy, Stage, Staged};
 
 /// Setup's disk after its file copy: a copy of a retained stage-2 directory
 /// when UNEMUPC_USER_WIN95_STAGE2_DIR names one, else a fresh stage 2. The
@@ -57,16 +57,10 @@ fn user_media_win95_stage4() {
     }
 }
 
-#[test]
-#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY, UNEMUPC_USER_WIN95_KEY and UNEMUPC_USER_VMDISP9X_DIR"]
-fn user_media_win95_stage5_vbe() {
-    if std::env::var_os("UNEMUPC_USER_VMDISP9X_DIR").is_none() {
-        eprintln!("skipping: set UNEMUPC_USER_VMDISP9X_DIR");
-        return;
-    }
-    // A copy of a retained stage-4 directory when one is named, else the
-    // earlier stages first.
-    let (desktop, _copy) = match resume("UNEMUPC_USER_WIN95_STAGE4_DIR") {
+/// The system with the VESA driver: stage 5 on a copy of a retained
+/// stage-4 directory when one is named, else on the earlier stages first.
+fn vbe_disk() -> (Option<Staged>, Option<ResumeCopy>) {
+    let (desktop, copy) = match resume("UNEMUPC_USER_WIN95_STAGE4_DIR") {
         Some((disk, copy)) => (Some(disk), Some(copy)),
         None => {
             let (first, copy) = first_boot_disk();
@@ -76,7 +70,39 @@ fn user_media_win95_stage5_vbe() {
             )
         }
     };
-    if let Some(disk) = desktop {
-        run_vbe(disk);
+    (desktop.and_then(run_vbe), copy)
+}
+
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY, UNEMUPC_USER_WIN95_KEY and UNEMUPC_USER_VMDISP9X_DIR"]
+fn user_media_win95_stage5_vbe() {
+    if std::env::var_os("UNEMUPC_USER_VMDISP9X_DIR").is_none() {
+        eprintln!("skipping: set UNEMUPC_USER_VMDISP9X_DIR");
+        return;
+    }
+    let _ = vbe_disk();
+}
+
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY, UNEMUPC_USER_WIN95_KEY, UNEMUPC_USER_VMDISP9X_DIR and UNEMUPC_USER_WIN95_DEMOS_DIR"]
+fn user_media_win95_stage6_demos() {
+    if std::env::var_os("UNEMUPC_USER_WIN95_DEMOS_DIR").is_none() {
+        eprintln!("skipping: set UNEMUPC_USER_WIN95_DEMOS_DIR");
+        return;
+    }
+    // A copy of a retained stage-5 directory when one is named, else stage 5
+    // and what it needs first.
+    let (vbe, _copy) = match resume("UNEMUPC_USER_WIN95_STAGE5_DIR") {
+        Some((disk, copy)) => (Some(disk), Some(copy)),
+        None => {
+            if std::env::var_os("UNEMUPC_USER_VMDISP9X_DIR").is_none() {
+                eprintln!("skipping: set UNEMUPC_USER_VMDISP9X_DIR");
+                return;
+            }
+            vbe_disk()
+        }
+    };
+    if let Some(disk) = vbe {
+        run_demos(disk);
     }
 }

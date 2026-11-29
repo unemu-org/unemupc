@@ -648,7 +648,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
     let image = previous.image;
     let directory = image.parent().unwrap().to_path_buf();
     let floppy = driver_floppy(Path::new(&package), &directory);
-    let mut assembled = assemble_stage(stage, &image, floppy.as_os_str(), &directory);
+    let mut assembled = assemble_stage(stage, &image, floppy.as_os_str(), &directory, None);
     // Windows idles through the APM CPU Idle call; see boot_win95.
     assembled.machine.set_idle_limit(Some(u64::MAX));
     let keyboard = assembled.device_index[&DeviceId::Keyboard];
@@ -1225,6 +1225,11 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
     );
     Some(Staged { image, dos7: true })
 }
+
+/// The demos stage, which continues on the system this stage leaves.
+#[path = "windows_demos.rs"]
+mod demos;
+pub use demos::run_demos;
 
 #[test]
 fn install_files_use_dos_line_ends_and_name_every_driver_file() {

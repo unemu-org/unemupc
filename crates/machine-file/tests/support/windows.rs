@@ -96,6 +96,12 @@ struct Ports {
     dispi_writes: BTreeMap<(u16, u16, u8, u32), u64>,
     /// Accesses to ports no other entry names, by port.
     other_ports: BTreeMap<u16, u64>,
+    /// The primary channel's selected drive: the drive/head register's DRV
+    /// bit (1F6h bit 4), 0 for the master and 1 for the slave. ATA-2,
+    /// Drive/Head Register.
+    ata_drive: u8,
+    /// Primary-channel commands by selected drive and command byte.
+    ata_drive_commands: BTreeMap<(u8, u32), u64>,
     recent: Vec<String>,
 }
 
@@ -147,6 +153,16 @@ impl Ports {
             };
             if let Some(kind) = reset_signal {
                 *self.reset_signals.entry(kind).or_default() += 1;
+            }
+            match *port {
+                0x1f6 => self.ata_drive = ((value >> 4) & 1) as u8,
+                0x1f7 => {
+                    *self
+                        .ata_drive_commands
+                        .entry((self.ata_drive, *value))
+                        .or_default() += 1;
+                }
+                _ => {}
             }
             match *port {
                 // A doubleword at the index port carries the data word in
@@ -337,6 +353,9 @@ pub enum Stage {
     /// A:. The VESA display driver is installed from the command prompt,
     /// then the desktop comes up in two high-colour modes.
     Win95Vbe,
+    /// The system of the VBE stage with a disk of game demos as the IDE
+    /// primary slave (D:): the DirectX runtime, then the demos.
+    Win95Demos,
     /// SYS C: from the DOS floppy, plus our startup files and XMS driver.
     SystemTransfer,
     /// Windows 3.1 SETUP /H from C:, back to DOS with WIN386.EXE installed.
@@ -356,7 +375,7 @@ impl Stage {
         match self {
             Self::Win95 | Self::Win95FileCopy => "c:\\win95\\setup /is /iq c:\\msbatch.inf\n",
             // Windows 95 starts from its own startup files; nothing is typed.
-            Self::Win95FirstBoot | Self::Win95SecondBoot | Self::Win95Vbe => "",
+            Self::Win95FirstBoot | Self::Win95SecondBoot | Self::Win95Vbe | Self::Win95Demos => "",
             Self::SystemTransfer => "c:\\sys31.bat\n",
             Self::Install => "c:\\inst31.bat\n",
             Self::Standard => "c:\\windows\\win /s c:\\windows\\progman.exe\n",
@@ -378,6 +397,7 @@ impl Stage {
                 | Self::Win95FirstBoot
                 | Self::Win95SecondBoot
                 | Self::Win95Vbe
+                | Self::Win95Demos
         )
     }
 
@@ -386,7 +406,10 @@ impl Stage {
     }
 
     fn win95(self) -> bool {
-        matches!(self, Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe) || self.win95_boot()
+        matches!(
+            self,
+            Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe | Self::Win95Demos
+        ) || self.win95_boot()
     }
 
     /// Stages that boot an installed Windows 95 rather than type a command.
@@ -730,13 +753,17 @@ const SCREEN_POLL_SLICES: u64 = 100;
 /// on `image` with its journal in `directory`, and, for the stages that boot
 /// a floppy, the DOS floppy read-only. The VBE stage takes the display card
 /// and its video BIOS from generic-486-seabios-vbe and keeps `floppy` in A:
-/// beside C:. The delivery log is on. With UNEMUPC_PROBE_ENGINE=jit the
+/// beside C:. The demos stage takes the same card, drops the floppy drive,
+/// puts `slave` on the IDE primary slave with its writes kept in memory only,
+/// so the demos' base image never changes, and captures what the firmware
+/// writes to COM1. The delivery log is on. With UNEMUPC_PROBE_ENGINE=jit the
 /// machine runs on the JIT engine instead of the interpreter.
 fn assemble_stage(
     stage: Stage,
     image: &std::path::Path,
     floppy: &std::ffi::OsStr,
     directory: &std::path::Path,
+    slave: Option<&std::path::Path>,
 ) -> assembly::AssembledMachine {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut config = machine_file::load_for_assembly(
@@ -745,7 +772,7 @@ fn assemble_stage(
     )
     .unwrap()
     .config;
-    if stage == Stage::Win95Vbe {
+    if matches!(stage, Stage::Win95Vbe | Stage::Win95Demos) {
         let vbe = machine_file::load_for_assembly(
             root.join("machines/generic-486-seabios-vbe.toml"),
             Default::default(),
@@ -796,6 +823,15 @@ fn assemble_stage(
             (1, 1),
             "one display card and one video BIOS replaced"
         );
+        if let Some(slave) = slave {
+            config
+                .drives
+                .retain(|drive| matches!(drive.kind, DriveKind::HardDisk { .. }));
+            let mut second = config.drives[0].clone();
+            second.unit = 1;
+            second.image = ImageSource::File(slave.to_path_buf());
+            config.drives.push(second);
+        }
     } else if stage.boots_hard_disk() {
         config
             .drives
@@ -812,7 +848,29 @@ fn assemble_stage(
         }
     }
     for drive in &mut config.drives {
-        let path = if matches!(drive.kind, DriveKind::HardDisk { .. }) {
+        let demos = matches!(
+            (&drive.image, slave),
+            (ImageSource::File(path), Some(slave))
+                if drive.controller == DeviceId::Ide && drive.unit == 1 && path == slave
+        );
+        let path = if let (true, ImageSource::File(path)) = (demos, &drive.image) {
+            // The demos disk: a fresh image the stage built, 16 heads and 63
+            // sectors per track like C:.
+            let path = path.clone();
+            let bytes = std::fs::metadata(&path)
+                .unwrap_or_else(|_| panic!("private media open failed"))
+                .len();
+            drive.kind = DriveKind::HardDisk {
+                geometry: assembly::HardDiskGeometry {
+                    cylinders: u32::try_from(bytes / (16 * 63 * 512)).unwrap(),
+                    heads: 16,
+                    sectors_per_track: 63,
+                    bytes_per_sector: 512,
+                },
+            };
+            drive.write = WriteMode::Volatile;
+            path
+        } else if matches!(drive.kind, DriveKind::HardDisk { .. }) {
             drive.kind = DriveKind::HardDisk {
                 geometry: assembly::HardDiskGeometry {
                     cylinders: 1015,
@@ -835,13 +893,22 @@ fn assemble_stage(
         drive.expected_sha256 = Some(hash.finalize().into());
         drive.image = ImageSource::File(path);
     }
+    let mut routes = vec![assembly::ObservationRequest {
+        device: DeviceId::Vga,
+        output: assembly::OutputKind::TextScanout,
+        byte_limit: 0,
+    }];
+    // The demos stage reads the firmware's mode-set log lines from COM1.
+    if stage == Stage::Win95Demos {
+        routes.push(assembly::ObservationRequest {
+            device: DeviceId::Uart,
+            output: assembly::OutputKind::Bytes(device::ByteStreamKind::SerialTx),
+            byte_limit: 64 << 20,
+        });
+    }
     let policy = assembly::ObservationPolicy {
         trace: device::TracePolicy::Ring { capacity: 65_536 },
-        routes: vec![assembly::ObservationRequest {
-            device: DeviceId::Vga,
-            output: assembly::OutputKind::TextScanout,
-            byte_limit: 0,
-        }],
+        routes,
         ..Default::default()
     };
     let backend = assembly::JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()));
@@ -956,7 +1023,10 @@ fn report_stage_end(
 /// a freshly built one, and assert that it reached its boundary. Returns
 /// `None` without running when the private-media variables are unset.
 pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
-    assert_ne!(stage, Stage::Win95Vbe, "the VBE stage runs through run_vbe");
+    assert!(
+        !matches!(stage, Stage::Win95Vbe | Stage::Win95Demos),
+        "the VBE stages run through their own runners"
+    );
     let source = if stage.win95() {
         "UNEMUPC_USER_WIN95_DIR"
     } else {
@@ -994,7 +1064,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
         PathBuf::from(String::from_utf8(built.stdout).unwrap().trim())
     });
     let directory = image.parent().unwrap().to_path_buf();
-    let mut assembled = assemble_stage(stage, &image, &floppy, &directory);
+    let mut assembled = assemble_stage(stage, &image, &floppy, &directory, None);
     if stage.win95_boot() {
         return boot_win95(stage, assembled, image, &directory);
     }
@@ -1287,7 +1357,10 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 // Only the refusal itself, handled above, completes this stage.
                 Stage::EnhancedRefusedByDos7 => false,
                 // The boot stages run in boot_win95.
-                Stage::Win95FirstBoot | Stage::Win95SecondBoot | Stage::Win95Vbe => false,
+                Stage::Win95FirstBoot
+                | Stage::Win95SecondBoot
+                | Stage::Win95Vbe
+                | Stage::Win95Demos => false,
             }
         {
             success = true;
@@ -2384,6 +2457,30 @@ fn port_summary_keeps_aux_routing_across_poll_boundaries() {
 }
 
 #[test]
+fn port_summary_counts_ata_commands_by_selected_drive() {
+    let event = |port, value| TraceEvent::Port {
+        at: device::VClock(0),
+        port,
+        size: 1,
+        dir: AccessDir::Write,
+        value,
+    };
+    let mut ports = Ports::default();
+    ports.observe(vec![
+        event(0x1f7, 0x20),
+        event(0x1f6, 0xb0),
+        event(0x1f7, 0xc4),
+        event(0x1f7, 0xc4),
+        event(0x1f6, 0xe0),
+        event(0x1f7, 0x30),
+    ]);
+    assert_eq!(
+        ports.ata_drive_commands,
+        [((0, 0x20), 1), ((0, 0x30), 1), ((1, 0xc4), 2)].into()
+    );
+}
+
+#[test]
 fn port_summary_counts_board_reset_signals_only() {
     let event = |port, value| TraceEvent::Port {
         at: device::VClock(0),
@@ -2637,6 +2734,7 @@ fn commands_release_shift_and_keys_before_the_next_character() {
         Stage::Win95FirstBoot,
         Stage::Win95SecondBoot,
         Stage::Win95Vbe,
+        Stage::Win95Demos,
         Stage::SystemTransfer,
         Stage::Install,
         Stage::Standard,
@@ -2848,4 +2946,4 @@ mod vbe;
     unused_imports,
     reason = "only the Windows 95 stages install the VESA driver"
 )]
-pub use vbe::run_vbe;
+pub use vbe::{run_demos, run_vbe};

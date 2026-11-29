@@ -228,7 +228,9 @@ the restart setup requests after its file copy (§Windows 95 stage 2);
 `user_media_win95_stage3` and `user_media_win95_stage4` boot the installed
 system to the desktop, use the mouse and shut it down (§Windows 95 stages 3
 and 4); `user_media_win95_stage5_vbe` moves the installed system onto the
-Bochs VBE card with a VESA display driver (§Windows 95 stage 5).
+Bochs VBE card with a VESA display driver (§Windows 95 stage 5);
+`user_media_win95_stage6_demos` runs two game demos and the DirectX runtime's
+setup on that desktop (§Windows 95 stage 6).
 
 The stop report prints mode, CPL, CR0, CS:EIP, linear address, retired count,
 a payload-free error category, per-device access counts, the last port access
@@ -894,6 +896,207 @@ machine file for the viewer can extend
 `machines/generic-486-seabios-vbe.toml` with `board.mouse = true`, an
 `fdc-765` card and the IDE master on a copy of that pair (under
 `machines/local/`, which is ignored).
+
+### Windows 95 stage 6: DirectX game demos
+
+`user_media_win95_stage6_demos` runs two game demos and the DirectX
+runtime's setup on the stage-5 system: Earthworm Jim's Windows 95 demo
+(1996, a DOS self-extracting archive) and the Doom95 shareware release with
+the DirectX runtime it ships. It needs the stage-5 variables plus
+`UNEMUPC_USER_WIN95_DEMOS_DIR`, a directory holding `DOOM95/` (with
+`DIRECTX/DXSETUP.EXE`) and `EWJDEMO.EXE`, read only. Without that variable
+the test skips. It starts from a copy of `UNEMUPC_USER_WIN95_STAGE5_DIR`
+(stage 5's result) when that is set, else it runs stage 5 first, the same
+way stage 5 resumes from the earlier stages.
+
+```sh
+cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_stage6_demos -- --ignored --nocapture
+UNEMUPC_PROBE_ENGINE=jit cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_stage6_demos -- --ignored --nocapture
+```
+
+The machine is stage 5's with the floppy drive removed and a demos disk as
+the IDE primary slave (D:). The runner builds that disk in the stage
+directory with `scripts/user-media-disk.sh --source <dir> --target DEMOS
+--size-mib 64 --heads 16 --sectors 63` plus four files of its own in the
+root (two batch files that start each game from its directory, the
+desktop-mode registry file and the unpacking batch file). The builder runs
+mtools on a fixed clock, so the disk is the same from run to run (a unit
+test builds it twice, 2.1 s apart, from a synthetic directory and compares
+the bytes). The disk's guest writes stay in memory; the image is
+deleted when the stage ends, whether it passed or failed. The runner also reads COM1, where SeaVGABIOS logs its
+mode sets, and keeps only those lines' modes as milestones (`VBE mode set`,
+`set VGA mode`); the rest of the serial stream, which mirrors the text
+screen, is dropped.
+
+First boot: **F8** at "Starting Windows 95", the startup menu's
+command-prompt item and `D:\UMDEMO`, which imports `Display\Settings` at
+16 bits, 640,480 with the real-mode registry editor (stage 5 left the
+system at 800x600 in 32-bit colour), then unpacks the archive into `D:\EWJ`
+and the archive it holds there, and prints a marker when the game's
+executable is there. **Ctrl+Alt+Del** restarts the board and Windows starts
+normally. The desktop must settle in 640x480x16 through DISPI, as in stage
+5. The steps on it, each started when the one before has ended:
+
+| Step | Keys | Ends when |
+| --- | --- | --- |
+| Close the Welcome window | ESC | the frame holds 10 million units, the disk idle |
+| Earthworm Jim | Ctrl+Esc, R, `d:\umewj` ENTER | the frame holds 40 million units, the disk idle |
+| Its message box | ENTER | 300 million units measured (the title screen animates) |
+| Start the game | ENTER | 1,000 million units measured |
+| Close it | Alt+F4 | held 40 million units |
+| DirectX setup | Ctrl+Esc, R, `d:\demos\doom95\directx\dxsetup` ENTER | held 40 million units |
+| The setup window's first button | ENTER | held 40 million units |
+| Its result box | ENTER | held 10 million units |
+| Close the setup window | Alt+F4 | held 10 million units |
+| Doom95 | Ctrl+Esc, R, `d:\umdoom` ENTER (`doom95 -nosound -nomusic -timedemo demo1`) | held 40 million units |
+| The launcher's default button | ENTER | 1,000 million units measured |
+
+Every step reports the pixels changed since it began, the screen polls (one
+per million units) whose graphics frame changed, the halted share of its
+virtual time, the retired instructions by regime (real, V86, ring 0, ring
+3; sampled per run slice of ten thousand units, each slice counting for the
+regime the CPU is in when it ends), the device accesses, the primary
+channel's read commands to the demos disk and write commands to C: (by the
+drive/head register's drive bit), and the interrupt and exception
+deliveries; a measured step
+also reports the host rate every 250 million retired, the non-zero bytes of
+the four VGA planes and of the visible DISPI framebuffer, and at its end the
+eight code addresses most run slices ended at. DISPI mode changes, the VGA
+layout registers (miscellaneous output, sequencer 1, 2 and 4, graphics 5 and
+6, CRTC 1, 12h, 9, 13h, 14h, 17h, attribute 10h) and the firmware's mode
+sets are milestones. A game is judged on the later half of its measured
+step, after its start key's own transition and any mode switch: it counts
+as running when at least one graphics poll per guest second changed there,
+as stalled when fewer did while the CPU never halted (a text frame never
+counts as a change), and as idle otherwise. The stage passes when every
+step ended without a CPU stop; DirectX setup ran, which takes all of: its
+start read the demos disk and ended on a frame that differs from the
+desktop before the Start menu in at least 10,000 pixels, its first button
+read the demos disk and changed the frame by at least 10,000 pixels, and C:
+was written from that step to the setup window's closing; the DISPI
+registers still showed the desktop mode once the setup window had closed;
+and the registry still names `vesamini.drv`. Each game's outcome is
+recorded, not required; a failed run names the criteria it missed.
+Guest time is the board's nominal rate: 33 MHz at an assumed two clocks per
+instruction, 16.5 million units a second; "guest speed" is guest seconds
+per host second.
+
+**MEASURED**, x86jit `165a2340`, release profile, shared host, from a fresh
+stage-5 result: identical milestones and retired counts on the interpreter
+and the JIT (268 s and 215 s of host time for the whole test).
+
+| Point | Retired instructions |
+| --- | ---: |
+| F8 at the boot message | 12,696,402 |
+| `D:\UMDEMO` typed | 20,210,123 |
+| Batch marker (both archives unpacked): Ctrl+Alt+Del | 569,100,365 |
+| VBE mode set C111h, DISPI enabled 640x480x16 | 1,852,729,861 |
+| Settled desktop | 1,983,735,854 |
+| Earthworm Jim started from the Run dialog | 1,994,782,212 |
+| Message box held: ENTER | 2,040,383,703 |
+| Title screen measured: ENTER | 2,336,939,975 |
+| Game measured: Alt+F4 | 3,330,612,110 |
+| DirectX setup started | 3,348,956,885 |
+| First button: ENTER; result box: ENTER | 3,379,134,441; 3,451,280,758 |
+| Doom95 started | 3,470,405,084 |
+| Held without the launcher: ENTER | 3,562,409,953 |
+| End of the measured step | 4,562,328,631 |
+
+The unpacking batch file ran 548,890,242 instructions in real mode (34.1
+guest seconds). Outcomes, the same on both engines: Earthworm Jim running
+(406 changed polls in the later 30.3 guest seconds), Doom95 stalled (none,
+0% halted). DirectX setup ran: starting it read the demos disk 17 times,
+its first button 34 times with 41 writes to C: up to the window's
+closing. DISPI stayed at 640x480x16 from the desktop to the end; no
+CPU fault or stop occurred.
+
+| Measured step | Interpreter | JIT | Regimes, halted | Frames |
+| --- | --- | --- | --- | --- |
+| Earthworm Jim title screen, 300 M units | 21.7 M instr/s, 133% of real time | 21.3 M instr/s, 131% | ring 3 82%, ring 0 16%; 1% halted | 11.8 changed polls per guest s |
+| Earthworm Jim game, 1,000 M units | 24.2 M instr/s, 148% | 22.5 M instr/s, 137% | ring 3 90%, ring 0 9%; 0% halted | 13.2 changed polls per guest s (16.5 at most) |
+| Doom95 after the launcher's default button (stalled), 1,000 M units | 17.0 M instr/s, 103% | 101.1 M instr/s, 613% | ring 0 99%; 0% halted | none |
+
+**Earthworm Jim runs.** It runs in a window on the 16-bit desktop, through
+GDI: DISPI keeps the desktop mode, and the visible framebuffer changes at
+every poll. At its start the guest writes the VGA sequencer and graphics
+controller once (map mask 0Fh, memory mode 0Ah, graphics miscellaneous 05h)
+while DISPI is enabled, which changes nothing on the screen. The game is
+CPU-bound: no halted time, 90% of the instructions in ring 3, and the run
+slices end mostly in one 16-bit code segment (selector 3D7h, linear
+80141EFEh–80141F84h). PIT accesses run at about 3,700 per guest second
+(224 thousand in the game's measured step), the guest reading the timer.
+On this code the JIT is no faster than the interpreter (22.5 against 24.2
+M instr/s), while in the 32-bit ring-0 loop of the Doom95 stall it runs six
+times faster (101 against 17 M instr/s). INFERRED: the time goes to 16-bit
+protected-mode code in the display path (a 16-bit selector in the shared
+arena), which the JIT does not compile. Unthrottled, both engines run the
+game faster than its own clock (137–148%). About 85% of real time and 12
+frames a second were observed by the maintainer in the viewer on the JIT,
+which paces to the host clock and presents every frame; that figure is not
+measured here.
+
+**DirectX setup.** The setup window showed the runtime as already present
+on the Windows 95 OSR2 system and offered to install it again; its
+display-driver row differed with the standard VGA driver on the same card.
+Installing again reads the demos disk, writes C: and completes without a
+restart; the desktop stays in its DISPI mode, and the registry still names
+`vesamini.drv`: DirectX keeps the VESA driver.
+
+**Doom95 stalls.** Doom95 always opens its own launcher first, whatever
+switches it is given, so `-timedemo` never runs; there is no timedemo
+number. Three behaviours were seen, each deterministic for a given script.
+The runs on both engines (the table above, and the Earthworm Jim stall
+below) gave identical counts on the interpreter and the JIT; the runs of
+behaviours 2 and 3 were interpreter probes that are not kept.
+
+1. *Stall before the launcher* (the run in the table above, one earlier
+   probe run, and the control with the standard VGA driver below): the CPU
+   spins in ring 0 without halting, in the VMM at
+   C0008BF8h–C0008FA4h and C000316Dh–C000317Bh, for as long as the run
+   lasts. The deliveries repeat four timer interrupts (vector 50h, taken at
+   C0008FA2h) and one INT 30h from a ring-3 stub at 003Bh:0206h, plus
+   keyboard interrupts for keys; the only device accesses are the PIC, the
+   PIT, the RTC and the keyboard controller; no frame changes; keys do not
+   release it.
+2. *The launcher appears* (six runs of earlier scripts, which left the
+   DirectX setup window open; five of them pressed its default button):
+   it spins in ring 3 (96%) without halting, but answers keys. After the
+   default button the firmware logs two VBE mode sets to 101h
+   (640x480 at 8 bits, DISPI enabled 640x480x8 for about 7 million
+   instructions), then a VGA mode 3 set through INT 10h. After it, ring-0
+   code reads back every VGA register and the DAC twice and then sets the
+   card up for writes to plane 2 (graphics miscellaneous 06h, read map 2,
+   map mask 04h, the font plane) and never sets it back. The screen is 80x25
+   text, 2,000 spaces in grey on black, but the space glyph's font rows
+   alternate 40h and 00h: one dot on every other scan line in the same
+   column of each 9-dot cell, which shows as thin vertical dotted lines
+   every 9 pixels on black, the screen an interactive viewer run showed.
+   The CPU then spins in ring 0 at C0003180h–C000324Fh and
+   C0001300h–C000131Ah with the same signature as above; a key press does
+   not release it.
+3. *Control: the standard VGA driver* (the stage-4 system on the same
+   card): Doom95 stalled before its launcher, in the same
+   VMM loop (C0008xxxh and C000316Dh–C000317Bh).
+
+The same stall before a program's window happened once to Earthworm Jim,
+in a script that started it after the DirectX setup window had been closed
+(identical on both engines); started first, as above, it runs.
+
+Diagnosis so far (**MEASURED** with a local probe that is not kept: a
+temporary CR3 accessor, a page walk and a dump of the VMM's code for a
+local disassembly): C0008DA6h is a VMM blocking loop on the current thread
+(the thread handle at C0010698h). In the stall before the launcher its test
+routine at C0008BF8h checks a 16-bit count that never drops, and the routine
+at C000316Dh checks two VMM state words; the loop neither switches to
+another thread nor idles through the APM CPU Idle call. **INFERRED**: a
+thread waits for something another thread or an interrupt was to release,
+and the emulated machine never delivers that release. The cause is not the
+VESA driver (the control stalls too) and not the CPU engine's translation
+alone (the interpreter and the JIT agree); whether it is a device's timing,
+an interrupt that never comes, or an instruction's semantics, and which
+thread holds the count, is open. Stage 5's exit stall (the VMM spinning
+after the driver's INT 10h mode 3 set, with the card left in the same
+plane-2 state) has the same shape as behaviour 2.
 
 ### Windows 95 findings (2026-11-25)
 
