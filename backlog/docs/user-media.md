@@ -510,21 +510,28 @@ request never passes.
 **MEASURED**, x86jit `75ef58a2`, same machine and media as stage 2,
 `cargo test --release`, shared host (load average about 20 in the slower
 runs); the counts were identical in every run that reached them (seven
-stage-3 runs, three stage-4 runs):
+stage-3 runs, three stage-4 runs). The stage 4 column was measured again
+at x86jit `ca9120b1` with the disk's sector rate derived from its geometry
+(1015/16/63, one sector time at 3600 rpm between read blocks): one
+interpreter and one JIT run, identical counts. Those runs started from a
+retained stage-3 disk that was produced at the earlier fixed 17-sector rate;
+a fresh chain at the new rate writes a different disk, so its counts may
+differ. The stage 3 column predates that change and still reflects the
+earlier fixed 17-sector rate:
 
 | Point | Stage 3 retired | Stage 4 retired |
 | --- | ---: | ---: |
-| Paging on (the VMM) | 390,994,536 | 155,655,227 |
-| First V86 exit delivery | 394,766,773 | 158,574,397 |
-| First ring-3 protected delivery | 482,056,827 | 238,811,276 |
-| First 640x480 frame | 530,331,118 | — |
+| Paging on (the VMM) | 390,994,536 | 91,752,172 |
+| First V86 exit delivery | 394,766,773 | 95,542,837 |
+| First ring-3 protected delivery | 482,056,827 | 154,792,536 |
+| First 640x480 frame | 530,331,118 | 174,207,093 |
 | "Setting up hardware" (frames) | about 0.6–1.2 billion | — |
 | Setup's first-boot items (frames) | about 1.8–2.0 billion | — |
 | Add Printer Wizard held; ESC | 2,090,490,562 | — |
-| Settled desktop | 2,204,930,207 | 421,966,371 |
-| Shut Down's ENTER | 2,210,809,695 | 427,303,581 |
-| APM power-off halt: boundary | 2,227,119,752 | 441,824,004 |
-| Host time to the boundary | 568–922 s | 124–166 s |
+| Settled desktop | 2,204,930,207 | 266,696,226 |
+| Shut Down's ENTER | 2,210,809,695 | 270,893,979 |
+| APM power-off halt: boundary | 2,227,119,752 | 278,659,108 |
+| Host time to the boundary | 568–922 s | 29 s (JIT), 40 s (interpreter) |
 
 Stage 3's step changes: pointer 105 pixels in the centre box and 1 in the
 corner (the hot spot alone at 0,479), then 541 in the corner box as the arrow
@@ -684,36 +691,39 @@ No frame hash or screen text is kept. Then **Ctrl+Esc** (Start menu),
 down), and **ENTER**. Each step must change at least 10,000 pixels for the
 Welcome window, the Start menu and the Shut Down dialog.
 
-**MEASURED**, x86jit `dd431658`, release profile, shared host, with the
-reproducible floppy: identical counts on the interpreter and on the JIT
-(one run each, 305 s and 254 s of host time). Five earlier runs (three
-interpreter, two JIT), with the floppy's clock-dependent fields, also agreed
-with each other; they differed from these from the first batch file on:
-by 86 instructions at its marker, by up to about 4 million at the last
-stall.
+**MEASURED**, x86jit `ca9120b1`, release profile, shared host, with the
+reproducible floppy and the disk's sector rate derived from its geometry
+(one sector time at 3600 rpm between read blocks), starting from a retained
+stage-4 directory that was itself produced at the earlier fixed 17-sector
+rate: identical counts on the interpreter and on the JIT (one run each,
+325 s and 238 s of host time). A fresh chain at the new rate writes a
+different disk, so its counts may differ. Earlier runs at x86jit
+`dd431658`, with the fixed 17-sector disk rate, also agreed across the two
+engines; they reached the first settled desktop at 1,043,554,433 and the
+last stall at 3,323,920,579.
 
 | Point | Retired instructions |
 | --- | ---: |
-| Round 1: F8 at the boot message | 17,697,808 |
-| Startup menu, item 5 | 18,675,610 |
-| `C:\>`: batch file typed | 38,195,323 |
-| Batch marker: Ctrl+Alt+Del | 54,354,401 |
-| Board restart (CF9h) | 54,394,250 |
-| DISPI enabled, 640x480x16 | 423,126,322 |
-| Settled desktop | 1,043,554,433 |
-| ESC; Ctrl+Esc; U settled | 1,044,676,539; 1,049,183,948; 1,056,803,993 |
-| R settled, ENTER | 1,058,026,614 |
-| DISPI disabled | 1,062,271,119 |
-| Exit stalled; runner's board reset | 1,394,233,202 |
-| Round 2: firmware's own restart (CF9h) | 1,394,235,951 |
-| F8 | 1,411,843,759 |
-| Batch marker: Ctrl+Alt+Del; board restart | 1,436,243,440; 1,436,283,262 |
-| DISPI enabled, 800x600x32 | 2,865,910,634 |
-| Settled desktop | 3,006,055,687 |
-| ESC settled | 3,007,253,195 |
-| S settled, ENTER | 3,021,535,617 |
-| DISPI disabled | 3,023,964,120 |
-| Exit stalled: boundary | 3,323,920,579 |
+| Round 1: F8 at the boot message | 13,697,808 |
+| Startup menu, item 5 | 14,675,610 |
+| `C:\>`: batch file typed | 23,195,303 |
+| Batch marker: Ctrl+Alt+Del | 32,354,573 |
+| Board restart (CF9h) | 32,394,376 |
+| DISPI enabled, 640x480x16 | 288,130,148 |
+| Settled desktop | 806,716,815 |
+| ESC; Ctrl+Esc; U settled | 807,839,463; 811,655,271; 818,320,195 |
+| R settled, ENTER | 819,543,212 |
+| DISPI disabled | 822,167,496 |
+| Exit stalled; runner's board reset | 1,155,129,477 |
+| Round 2: firmware's own restart (CF9h) | 1,155,132,226 |
+| F8 | 1,168,740,034 |
+| Batch marker: Ctrl+Alt+Del; board restart | 1,179,139,864; 1,179,179,536 |
+| DISPI enabled, 800x600x32 | 2,475,811,085 |
+| Settled desktop | 2,569,445,558 |
+| ESC settled | 2,570,640,856 |
+| S settled, ENTER | 2,583,708,088 |
+| DISPI disabled | 2,585,924,713 |
+| Exit stalled: boundary | 2,885,890,951 |
 
 DISPI at the first desktop: XRES 640, YRES 480, BPP 16, ENABLE C1h
 (enabled, linear framebuffer, keep memory), VIRT_WIDTH 640, VIRT_HEIGHT
@@ -748,8 +758,8 @@ counted from the first such poll or the last disk command, whichever is
 later: after the first round it resets the board itself
 (SeaBIOS then restarts it once more through CF9h), after the last the stage
 ends there. The second round's normal boot therefore runs ScanDisk on the
-volume left in use before Windows starts: paging comes on between 1.06
-and 1.31 billion retired instructions after the board restart
+volume left in use before Windows starts: paging comes on between 1.07
+and 1.32 billion retired instructions after the board restart
 (**MEASURED**: its log on C: reports the check with no problems found).
 
 VGA sanity on the VBE board (**MEASURED**, a local probe not kept): the

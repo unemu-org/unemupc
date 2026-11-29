@@ -298,9 +298,9 @@ pub fn seabios_ata_protected_driver(chip: CpuChip) {
     assert_eq!(
         machine.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_259_907
+            8_248_105
         } else {
-            10_850_496
+            10_826_864
         }
     );
     let bus = machine.machine.bus_mut();

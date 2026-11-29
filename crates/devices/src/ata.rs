@@ -43,7 +43,7 @@
 //! | §§6.1, 7.2 addressing | CHS translation, LBA28, 512-byte sectors; a lone disk must be device 0 | Default and translated geometry bounded to XUB limits: 16383 cylinders, 16 heads, 63 sectors per track |
 //! | §7.18 parameters | Default parameters select default CHS; rejected translation blocks media access with IDNF until valid parameters or reset | No physical geometry or mechanical faults |
 //! | §7 command descriptions | IDENTIFY, sector/retry and multiple reads/writes, READ VERIFY (40h/41h, §7.26), multiple mode, parameters, features, seek | Other commands ABRT; no DMA, packet, power management or cache |
-//! | §§8.3–8.5 protocols | DRQ blocks, inter-block read BSY, interrupt acknowledgement, errors | Immediate first read block and writes; nominal sector service latency between read blocks, no IORDY/bus timing |
+//! | §§8.3–8.5 protocols | DRQ blocks, inter-block read BSY, interrupt acknowledgement, errors | Immediate first read block and writes; one sector time of the configured geometry at a nominal 3600 rpm between read blocks, no IORDY/bus timing |
 //! | §7 SET FEATURES | 03h: default PIO (00h/01h), PIO modes 0–4 (08h–0Ch), accepted without timing effects | Other features and DMA modes ABRT |
 //! | §7.13 diagnostics | Command-block signature and success; translation and multiple mode retained | No physical diagnostic failures |
 //! | §7.27 RECALIBRATE | Cylinder/head zero; sector 1 in CHS, 0 in LBA | No mechanical movement |
@@ -65,8 +65,9 @@
 //! defines aborted commands; this model aborts writes on protected media.
 //!
 //! ATA-2 §8.3 (PIO data in, steps g–j) separates successive read blocks with
-//! BSY set and DRQ clear, then raises INTRQ when the next block is ready. A nominal
-//! 3600 rpm, 17-sector service clock provides an inter-block wait of about 1 ms.
+//! BSY set and DRQ clear, then raises INTRQ when the next block is ready. The
+//! wait is one sector time of the disk's configured geometry at a nominal
+//! 3600 rpm: about 1 ms on a 17-sector disk and 0.26 ms on a 63-sector one.
 //! Status reads acknowledge INTRQ but never advance this phase. READ MULTIPLE
 //! waits between blocks, not between sectors within a block; writes stay immediate.
 //!
@@ -104,9 +105,20 @@ const AT_ADAPTER_SNAPSHOT_VERSION: u8 = 4;
 const AT_ADAPTER_SNAPSHOT_MODEL: u8 = 1;
 const SNAPSHOT_TASK_LEN: usize = 46 + SECTOR;
 
-/// Nominal sector service clock for a 3600 rpm, 17-sector track. ATA-2 §8.3
-/// requires a busy interval between read blocks; its duration is a model choice.
-const READ_BLOCK_CLOCK: ClockDomain = ClockDomain::from_hz(Ratio::new(3600 * 17, 60));
+/// Nominal spindle speed the model assumes for every disk. Seagate ST 506/412
+/// OEM Manual, §1.2.4 Functional Specifications, gives a rotational speed of
+/// 3600 rpm for the ST506 and ST412 drives.
+const NOMINAL_RPM: u64 = 3600;
+
+/// Sector service clock of a track with `sectors_per_track` sectors: one
+/// sector passes the head every 60 / (rpm × sectors) seconds. ATA-2 §8.3
+/// requires a busy interval between read blocks; its duration is a model
+/// choice. Deriving it from the configured geometry gives a 17-sector disk
+/// about 1 ms per sector, while a 63-sector disk, which carries more sectors
+/// per revolution, delivers them proportionally faster.
+const fn read_block_clock(sectors_per_track: u8) -> ClockDomain {
+    ClockDomain::from_hz(Ratio::new(NOMINAL_RPM * sectors_per_track as u64, 60))
+}
 
 /// Location of the task file: on an ATA device or on the AT adapter.
 ///
@@ -196,6 +208,8 @@ pub enum AtaConfigError {
 pub struct AtaDrive {
     geometry: AtaGeometry,
     capacity: u32,
+    /// Virtual ticks between read blocks, from the configured geometry.
+    read_block_ticks: u64,
     media: Box<dyn SectorMedia>,
     committed: Vec<SectorWrite>,
 }
@@ -249,6 +263,7 @@ impl AtaDrive {
         Ok(Self {
             geometry,
             capacity,
+            read_block_ticks: read_block_clock(geometry.sectors_per_track).ticks(1),
             media,
             committed: Vec::new(),
         })
@@ -882,7 +897,7 @@ impl Ata {
             }
             if task.phase == 1 {
                 task.status = READY | BSY;
-                task.ready_at = Some(VClock(self.now.0.saturating_add(READ_BLOCK_CLOCK.ticks(1))));
+                task.ready_at = Some(VClock(self.now.0.saturating_add(drive.read_block_ticks)));
                 return result;
             }
             task.irq = true;
@@ -1320,6 +1335,9 @@ mod tests {
         sectors_per_track: 4,
     };
 
+    /// Virtual ticks between read blocks on the test disk's 4-sector track.
+    const BLOCK: u64 = read_block_clock(GEOMETRY.sectors_per_track).ticks(1);
+
     fn disk(fill: u8) -> AtaDrive {
         AtaDrive::new(GEOMETRY, vec![fill; 64 * SECTOR]).unwrap()
     }
@@ -1434,7 +1452,7 @@ mod tests {
             [true, false, false],
             "BSY between blocks"
         );
-        bus.tick(READ_BLOCK_CLOCK.ticks(1));
+        bus.tick(BLOCK);
         assert_eq!(
             activity(&mut bus),
             [true, false, false],
@@ -1742,13 +1760,35 @@ mod tests {
             assert_eq!(read_sector(&mut bus), payload);
             assert!(!bus.device().irq_pending());
             assert_eq!(status(&mut bus), READY | BSY);
-            bus.tick(READ_BLOCK_CLOCK.ticks(1));
+            bus.tick(BLOCK);
             assert!(bus.device().irq_pending());
             assert_eq!(status(&mut bus), READY | DRQ);
             assert_eq!(read_sector(&mut bus), vec![0x69; SECTOR]);
             assert_eq!(get(&mut bus, 2), 0);
             assert_eq!(status(&mut bus), READY);
             assert!(!bus.device().irq_pending());
+        }
+    }
+
+    #[test]
+    fn read_block_wait_is_one_sector_time_of_the_configured_track() {
+        // PIT ticks per sector at 3600 rpm, rounded up: about 1,193,182 Hz over
+        // 1020 sectors/s for 17 sectors per track and 3780 for 63.
+        for (sectors_per_track, ticks) in [(17, 1170), (63, 316)] {
+            let geometry = AtaGeometry::new(2, 2, sectors_per_track).unwrap();
+            let image = vec![0x3C; usize::from(sectors_per_track) * 4 * SECTOR];
+            let mut bus = MockBus::new(Box::new(
+                Ata::with_drives([Some(AtaDrive::new(geometry, image).unwrap()), None]).unwrap(),
+            ));
+            lba(&mut bus, 0, 2, false);
+            command(&mut bus, 0x20);
+            assert_eq!(status(&mut bus), READY | DRQ, "first block is immediate");
+            read_sector(&mut bus);
+            bus.tick(ticks - 1);
+            assert_eq!(status(&mut bus), READY | BSY, "{sectors_per_track} sectors");
+            bus.tick(1);
+            assert_eq!(status(&mut bus), READY | DRQ, "{sectors_per_track} sectors");
+            assert_eq!(read_sector(&mut bus), vec![0x3C; SECTOR]);
         }
     }
 
@@ -1766,7 +1806,7 @@ mod tests {
         lba(&mut bus, 7, 2, false);
         command(&mut bus, 0x20);
         assert_eq!(read_sector(&mut bus), vec![0x12; SECTOR]);
-        bus.tick(READ_BLOCK_CLOCK.ticks(1));
+        bus.tick(BLOCK);
         assert_eq!(read_sector(&mut bus), vec![0x34; SECTOR]);
     }
 
@@ -1787,7 +1827,7 @@ mod tests {
         lba(&mut bus, 256, 0, false);
         command(&mut bus, 0x20);
         for i in 0..256 {
-            bus.tick(READ_BLOCK_CLOCK.ticks(1));
+            bus.tick(read_block_clock(1).ticks(1));
             assert_eq!(status(&mut bus), READY | DRQ);
             assert_eq!(read_sector(&mut bus), vec![i as u8; SECTOR]);
         }
@@ -1899,7 +1939,7 @@ mod tests {
                 assert!(!bus.device().irq_pending());
                 if interrupt {
                     assert_eq!(status(&mut bus), READY | BSY);
-                    bus.tick(READ_BLOCK_CLOCK.ticks(1));
+                    bus.tick(BLOCK);
                 }
                 assert_eq!(
                     bus.device().irq_pending(),
@@ -2005,7 +2045,7 @@ mod tests {
         command(&mut bus, 0x20);
         status(&mut bus);
         assert_eq!(read_sector(&mut bus), vec![0x5A; SECTOR]);
-        bus.tick(READ_BLOCK_CLOCK.ticks(1));
+        bus.tick(BLOCK);
         status(&mut bus);
         assert_eq!(read_sector(&mut bus), vec![0xA5; SECTOR]);
     }
@@ -2230,7 +2270,7 @@ mod tests {
                 let write = matches!(opcode, 0x30 | 0x31 | 0xC5);
                 for i in 0..prefix {
                     if !write && i != 0 && i % 256 == 0 {
-                        source.tick(READ_BLOCK_CLOCK.ticks(1));
+                        source.tick(BLOCK);
                     }
                     if write {
                         source.port_write(0x1F0, 2, i).unwrap();
@@ -2256,8 +2296,8 @@ mod tests {
                 let end = if opcode == 0xEC { 256 } else { 768 };
                 for i in prefix..end {
                     if !write && i != 0 && i % 256 == 0 {
-                        source.tick(READ_BLOCK_CLOCK.ticks(1));
-                        restored.tick(READ_BLOCK_CLOCK.ticks(1));
+                        source.tick(BLOCK);
+                        restored.tick(BLOCK);
                     }
                     if write {
                         source.port_write(0x1F0, 2, i).unwrap();
@@ -2278,8 +2318,8 @@ mod tests {
                     }
                     for i in 0..768 {
                         if i != 0 && i % 256 == 0 {
-                            source.tick(READ_BLOCK_CLOCK.ticks(1));
-                            restored.tick(READ_BLOCK_CLOCK.ticks(1));
+                            source.tick(BLOCK);
+                            restored.tick(BLOCK);
                         }
                         let expected = i;
                         assert_eq!(source.port_read(0x1F0, 2).unwrap(), expected);
@@ -2559,7 +2599,7 @@ mod tests {
         assert_eq!(read_sector(&mut bus), vec![0xA5; SECTOR]);
         assert!(!bus.device().irq_pending());
         assert_eq!(status(&mut bus), READY | BSY);
-        bus.tick(READ_BLOCK_CLOCK.ticks(1));
+        bus.tick(BLOCK);
         assert!(bus.device().irq_pending());
         status(&mut bus);
         assert_eq!(read_sector(&mut bus), vec![0xA5; SECTOR]);
@@ -2887,7 +2927,7 @@ mod tests {
             for device in [&mut source, &mut restored] {
                 if opcode == 0x20 {
                     assert_eq!(read_sector(device), vec![0x70; SECTOR]);
-                    device.tick(READ_BLOCK_CLOCK.ticks(1));
+                    device.tick(BLOCK);
                     assert_eq!(read_sector(device), vec![0x71; SECTOR]);
                 } else {
                     write_sector(device, &vec![0x42; SECTOR]);
@@ -2896,7 +2936,7 @@ mod tests {
                     lba(device, 70, 2, false);
                     command(device, 0x20);
                     assert_eq!(read_sector(device), vec![0x42; SECTOR]);
-                    device.tick(READ_BLOCK_CLOCK.ticks(1));
+                    device.tick(BLOCK);
                     assert_eq!(read_sector(device), vec![0x69; SECTOR]);
                 }
                 assert_eq!(status(device), READY);
@@ -2970,7 +3010,7 @@ mod tests {
                     assert_eq!(get(&mut bus, 6), if lba_mode { 0xF0 } else { 0xB1 });
                     assert_eq!(get(&mut bus, 3), if lba_mode { 4 } else { 1 });
                     for _ in 0..2 {
-                        bus.tick(READ_BLOCK_CLOCK.ticks(1));
+                        bus.tick(BLOCK);
                         if write {
                             write_sector(&mut bus, &vec![0x5A; SECTOR]);
                         } else {
@@ -3106,7 +3146,7 @@ mod tests {
                 lba(&mut bus, 5, count, false);
                 command(&mut bus, 0x20);
                 for sector in 0..count {
-                    bus.tick(READ_BLOCK_CLOCK.ticks(1));
+                    bus.tick(BLOCK);
                     assert_eq!(read_sector(&mut bus), [0x40 + sector; SECTOR]);
                 }
             }
@@ -3145,7 +3185,7 @@ mod tests {
             lba(&mut bus, 2, 2, false);
             command(&mut bus, 0x20);
             assert_eq!(read_sector(&mut bus), [0x55; SECTOR]);
-            bus.tick(READ_BLOCK_CLOCK.ticks(1));
+            bus.tick(BLOCK);
             assert_eq!(read_sector(&mut bus), [0xA5; SECTOR]);
             assert_eq!(batches.borrow().len(), 1);
         }
@@ -3345,7 +3385,7 @@ mod tests {
                 assert_eq!(after, READY);
             } else {
                 assert_eq!(after & (BSY | DRQ), BSY);
-                bus.tick(READ_BLOCK_CLOCK.ticks(1));
+                bus.tick(BLOCK);
             }
         }
     }
@@ -3365,7 +3405,7 @@ mod tests {
                 }
                 assert_eq!(status(&mut source), READY | BSY);
                 assert!(!source.device().irq_pending());
-                let at = VClock(source.clock().0 + READ_BLOCK_CLOCK.ticks(1));
+                let at = VClock(source.clock().0 + BLOCK);
                 assert_eq!(
                     source.device().next_event(source.clock()),
                     NextEvent::At(at)
@@ -3381,7 +3421,7 @@ mod tests {
                 restored.tick(source.clock().0);
                 restored.device_mut().restore(&saved).unwrap();
                 for bus in [&mut source, &mut restored] {
-                    bus.tick(READ_BLOCK_CLOCK.ticks(1) - 1);
+                    bus.tick(BLOCK - 1);
                     assert_eq!(status(bus), READY | BSY);
                     assert!(!bus.device().irq_pending());
                     assert_eq!(bus.port_read(0x1F0, 2).unwrap(), 0xFFFF);
@@ -3421,7 +3461,7 @@ mod tests {
                 _ => READY,
             };
             assert_eq!(status(&mut bus), expected);
-            bus.tick(READ_BLOCK_CLOCK.ticks(1));
+            bus.tick(BLOCK);
             assert_eq!(status(&mut bus), expected);
             assert!(!bus.device().irq_pending());
         }
