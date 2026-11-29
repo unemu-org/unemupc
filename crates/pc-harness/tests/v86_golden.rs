@@ -13,7 +13,7 @@ use machine::{DeliveryEntry, RunOutcome, SchedulerEngine};
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-const CPU_REV: &str = "ac33c6b8e85dad2983c0dad2784518ee0b452afd";
+const CPU_REV: &str = "ca9120b1edc2d78a2b6b638799d9f6a818ae1cc0";
 const CAP: u64 = 50_000;
 const EXPECTED: &str = "i386-v86-test\n\
 v86 real code ok\n\

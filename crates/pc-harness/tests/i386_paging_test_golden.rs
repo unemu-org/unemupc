@@ -66,7 +66,7 @@ supervisor wp=0 write ok\n";
 
 fn run(chip: CpuChip) {
     assert!(
-        include_str!("../../../Cargo.lock").contains("ac33c6b8e85dad2983c0dad2784518ee0b452afd")
+        include_str!("../../../Cargo.lock").contains("ca9120b1edc2d78a2b6b638799d9f6a818ae1cc0")
     );
     let Some(rom) = fixtures::fixture("i386-paging-test/i386-paging-test.bin") else {
         return;
