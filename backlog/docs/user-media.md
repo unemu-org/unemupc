@@ -227,7 +227,8 @@ base plus journal. `user_media_win95_stage2` continues the same setup run to
 the restart setup requests after its file copy (§Windows 95 stage 2);
 `user_media_win95_stage3` and `user_media_win95_stage4` boot the installed
 system to the desktop, use the mouse and shut it down (§Windows 95 stages 3
-and 4).
+and 4); `user_media_win95_stage5_vbe` moves the installed system onto the
+Bochs VBE card with a VESA display driver (§Windows 95 stage 5).
 
 The stop report prints mode, CPL, CR0, CS:EIP, linear address, retired count,
 a payload-free error category, per-device access counts, the last port access
@@ -592,8 +593,8 @@ and memory copies (12%) its paged path makes; screen capture and devices
 under 1%. Paged guest code is decoded and lifted again at each execution
 instead of running from a cached block: a CPU-side cost, for x86jit.
 
-`UNEMUPC_PRIVATE_FRAMES=1` makes each boot stage write its 640x480 frames as
-BMP files into `frames/` inside its private stage directory (created with
+`UNEMUPC_PRIVATE_FRAMES=1` makes each boot stage write its graphics frames
+(indexed or direct-colour) as BMP files into `frames/` inside its private stage directory (created with
 mode 0700), every 200 million retired instructions and at each runner event
 (a held dialog, the desktop, each script step). A failed write is logged
 and the stage goes on. The pictures show the commercial screens: they are a
@@ -607,6 +608,163 @@ volume is mounted, and mtools refuses a FAT whose second entry is not all
 ones. The boot stages print both flags as booleans from the snapshot:
 **MEASURED**, after the power-off of stages 3 and 4 both are set; the earlier
 snapshots that mtools refused were taken with Windows still running.
+
+### Windows 95 stage 5: the VESA driver on the Bochs VBE card
+
+`user_media_win95_stage5_vbe` starts from the installed system of stage 4,
+swaps the display card for the Bochs VBE card of
+`machines/generic-486-seabios-vbe.toml` (16 MiB, with its SeaVGABIOS Bochs
+build, `seavgabios-1.17.0-unemu2-bochs`), installs the VMDisp9x VESA display
+driver and brings the desktop up at 640x480 in 16-bit colour, then, after a
+restart, at 800x600 in 32-bit colour. It needs the stage-4 variables plus
+`UNEMUPC_USER_VMDISP9X_DIR`, the directory of the driver's unpacked 2D
+package (MIT; VMDisp9x 1.2025.0.119b was used). Without that variable the
+test skips. It starts from a copy of the first retained directory it is
+given: `UNEMUPC_USER_WIN95_STAGE4_DIR` (stage 4's result); else
+`UNEMUPC_USER_WIN95_STAGE3_DIR`, after which it runs stage 4; else
+`UNEMUPC_USER_WIN95_STAGE2_DIR`, after which it runs stages 3 and 4; else
+it builds the disk and runs stages 2 to 4 from scratch.
+
+```sh
+cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_stage5_vbe -- --ignored --nocapture
+UNEMUPC_PROBE_ENGINE=jit cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_stage5_vbe -- --ignored --nocapture
+```
+
+`UNEMUPC_PROBE_ENGINE=jit` runs the stages assembled by
+`tests/support/windows.rs` (the Windows 95 and Windows 3.1 stages) on the
+x86jit Cranelift JIT instead of the interpreter; the other user-media tests
+ignore it.
+
+The machine is stage 4's with the VBE card and its video BIOS in place of
+the standard VGA, and with a floppy drive. The runner builds a 1.44 MB FAT12
+floppy in the stage directory with mtools: the driver files the package's
+INF copies for its VESA section (`vesamini.drv`, `vesamini.vxd`,
+`vmhal9x.dll`, `vmdisp9x.dll`, `vmhal486.dll`), the INF itself, and the
+runner's own batch files, registry files, a WIN.INI `[Desktop]` section and
+a 256x192 24-bit gradient bitmap as a centred wallpaper. The floppy's boot
+signature is cleared, so SeaBIOS (which boots a floppy only with one) goes
+on to C:; DOS reads the volume regardless. The image depends only on the
+files: mtools runs with a fixed volume serial number (`mformat -N`), every
+file is copied with its modification time set to 1 January 1980 00:00 UTC
+(`mcopy -m`), and the child's environment drops the product key and every
+`MTOOLS*` variable and sets `SOURCE_DATE_EPOCH`, `TZ=UTC` and `LC_ALL`; a
+unit test builds it twice from a synthetic package and compares the
+bytes. The release's own floppy image is not used.
+
+Install method: no Windows dialog is involved. Each round presses **F8** at
+"Starting Windows 95", takes the startup menu's "Command prompt only" item
+and types a batch file at `C:\>`:
+
+1. `A:\UMVBE16`: copies the driver files to `C:\WINDOWS\SYSTEM` and the INF
+   to `C:\WINDOWS\INF\OEM0.INF`, puts the wallpaper section in front of
+   WIN.INI, and imports with the real-mode `REGEDIT /L: /R:` what the
+   display class installer would write for the INF's VESA section on the
+   one display adapter (driver key `Display\0000`): the driver description
+   and source, `DEFAULT\drv=vesamini.drv`, `DEFAULT\minivdd=vesamini.vxd`,
+   the 4-bit mode kept on `vga.drv`, mode keys for 8/16/24/32 bits at
+   640x480, 800x600 and 1024x768, and the hardware profile's
+   `Display\Settings` at 16 bits, 640,480. `SYSTEM.INI` already names
+   `pnpdrvr.drv`, so it is left alone. The batch file prints a marker only
+   when every copied file is there.
+2. `A:\UMVBE32`: imports `Display\Settings` at 32 bits, 800,600.
+
+The driver's mode list is the INF's wired one; `vesamode.exe` was not
+needed. **Ctrl+Alt+Del** then restarts the board (SeaBIOS's keyboard
+handler, through CF9h) and Windows starts normally.
+
+A desktop counts as in Windows 95 stage 4 (a held frame of the taskbar's
+shape at any resolution, 40 million units without a disk command, under
+paging), and must then be a direct-colour frame of the round's size with
+the DISPI registers, read through the card's host handle without a guest
+access, showing ENABLE bit 0 and the round's XRES, YRES and BPP. **ESC**
+closes the Welcome window over the wallpaper; the settled frame after it
+must show more than 256 distinct colours, in all and inside the wallpaper.
+No frame hash or screen text is kept. Then **Ctrl+Esc** (Start menu),
+**U** (Shut Down), **R** (Restart) or, in the last round, **S** (Shut
+down), and **ENTER**. Each step must change at least 10,000 pixels for the
+Welcome window, the Start menu and the Shut Down dialog.
+
+**MEASURED**, x86jit `dd431658`, release profile, shared host, with the
+reproducible floppy: identical counts on the interpreter and on the JIT
+(one run each, 305 s and 254 s of host time). Five earlier runs (three
+interpreter, two JIT), with the floppy's clock-dependent fields, also agreed
+with each other; they differed from these from the first batch file on:
+by 86 instructions at its marker, by up to about 4 million at the last
+stall.
+
+| Point | Retired instructions |
+| --- | ---: |
+| Round 1: F8 at the boot message | 17,697,808 |
+| Startup menu, item 5 | 18,675,610 |
+| `C:\>`: batch file typed | 38,195,323 |
+| Batch marker: Ctrl+Alt+Del | 54,354,401 |
+| Board restart (CF9h) | 54,394,250 |
+| DISPI enabled, 640x480x16 | 423,126,322 |
+| Settled desktop | 1,043,554,433 |
+| ESC; Ctrl+Esc; U settled | 1,044,676,539; 1,049,183,948; 1,056,803,993 |
+| R settled, ENTER | 1,058,026,614 |
+| DISPI disabled | 1,062,271,119 |
+| Exit stalled; runner's board reset | 1,394,233,202 |
+| Round 2: firmware's own restart (CF9h) | 1,394,235,951 |
+| F8 | 1,411,843,759 |
+| Batch marker: Ctrl+Alt+Del; board restart | 1,436,243,440; 1,436,283,262 |
+| DISPI enabled, 800x600x32 | 2,865,910,634 |
+| Settled desktop | 3,006,055,687 |
+| ESC settled | 3,007,253,195 |
+| S settled, ENTER | 3,021,535,617 |
+| DISPI disabled | 3,023,964,120 |
+| Exit stalled: boundary | 3,323,920,579 |
+
+DISPI at the first desktop: XRES 640, YRES 480, BPP 16, ENABLE C1h
+(enabled, linear framebuffer, keep memory), VIRT_WIDTH 640, VIRT_HEIGHT
+13107, offsets 0; the frame without the Welcome window shows 3,372 distinct
+colours, 3,360 of them inside the wallpaper. At the second: 800, 600, 32,
+ENABLE C1h, VIRT_WIDTH 800, VIRT_HEIGHT 5242, offsets 0; 49,061 colours,
+49,047 inside the wallpaper. The driver sets its modes through the video
+BIOS's VBE function 4F02h (SeaVGABIOS logs `VBE mode set: c111` on COM1 for
+the first: mode 111h with the linear framebuffer and memory kept). Every
+DISPI data write was a byte cycle at 1CFh with its high byte at the 1D0h
+alias, to indices 0–5, 8 and 9 only; the depths written were 8, 15, 16, 24
+and 32, plus 4 at each POST (SeaVGABIOS's probe of the planar depth, which
+the card refuses by design). No index past Y_OFFSET was written, and no
+access reached a port of a display adapter outside 3B0h–3DFh and
+1CEh–1D0h. No CPU fault or stop occurred.
+
+**Exit stall (driver).** With the VESA driver, Shut Down and Restart both
+stop after Windows has switched the card back to VGA text mode through INT
+10h AH=00h (SeaVGABIOS logs `set VGA mode 3`, DISPI is disabled): the VMM
+then spins in protected mode, no disk command follows and the volume stays
+marked as in use. The framebuffer still holds the dimmed desktop with the
+hourglass. One keypress during the stall moves Windows on to its normal
+APM idle, still in protected mode and without restarting. With the
+standard VGA driver on the same card and video BIOS, Restart (board
+restart through CF9h) and Shut Down (APM power-off) both complete; nor did
+it matter whether Windows had been started with WIN from the command
+prompt or by a normal boot, or whether `HKLM\Software\vmdisp9x\vesa
+DosWindowSetMode` was 1. The upstream tracker has no report of it. So the
+runner treats Windows' exit as stalled once, after the last key, every
+poll has shown a text frame with DISPI disabled for 300 million units,
+counted from the first such poll or the last disk command, whichever is
+later: after the first round it resets the board itself
+(SeaBIOS then restarts it once more through CF9h), after the last the stage
+ends there. The second round's normal boot therefore runs ScanDisk on the
+volume left in use before Windows starts: paging comes on between 1.06
+and 1.31 billion retired instructions after the board restart
+(**MEASURED**: its log on C: reports the check with no problems found).
+
+VGA sanity on the VBE board (**MEASURED**, a local probe not kept): the
+project-owned `seabios-int10` program leaves identical frames on
+`generic-486-seabios.toml` and `generic-486-seabios-vbe.toml` with DISPI
+disabled: the mode 3 text screen and the mode 13h pattern hash to the
+generic 486 golden values (`31c39840…` and `825d409a…`); only the retired
+count differs with the video BIOS build (11,102,858 against 11,154,276).
+
+The stage's result (`data.img` and `ide.journal`, journal generation 4
+added to stage 4's three) holds the product key like the earlier ones. A local
+machine file for the viewer can extend
+`machines/generic-486-seabios-vbe.toml` with `board.mouse = true`, an
+`fdc-765` card and the IDE master on a copy of that pair (under
+`machines/local/`, which is ignored).
 
 ### Windows 95 findings (2026-11-25)
 

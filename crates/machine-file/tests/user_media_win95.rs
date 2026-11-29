@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Local Windows 95 setup and first boots; user-media.md §Windows 95.
+//! Local Windows 95 setup, first boots and the VESA display driver on the
+//! Bochs VBE card; user-media.md §Windows 95.
 
 #[path = "support/windows.rs"]
 mod windows;
-use windows::{resume, run, ResumeCopy, Stage, Staged};
+use windows::{resume, run, run_vbe, ResumeCopy, Stage, Staged};
 
 /// Setup's disk after its file copy: a copy of a retained stage-2 directory
 /// when UNEMUPC_USER_WIN95_STAGE2_DIR names one, else a fresh stage 2. The
@@ -35,17 +36,47 @@ fn user_media_win95_stage3() {
     }
 }
 
-#[test]
-#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY and UNEMUPC_USER_WIN95_KEY"]
-fn user_media_win95_stage4() {
-    let (first, _copy) = match resume("UNEMUPC_USER_WIN95_STAGE3_DIR") {
+/// The disk after the first boot: a copy of a retained stage-3 directory
+/// when UNEMUPC_USER_WIN95_STAGE3_DIR names one, else stages 2 and 3.
+fn first_boot_disk() -> (Option<Staged>, Option<ResumeCopy>) {
+    match resume("UNEMUPC_USER_WIN95_STAGE3_DIR") {
         Some((disk, copy)) => (Some(disk), Some(copy)),
         None => match installed_disk() {
             Some((disk, copy)) => (run(Stage::Win95FirstBoot, Some(disk)), copy),
             None => (None, None),
         },
-    };
+    }
+}
+
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY and UNEMUPC_USER_WIN95_KEY"]
+fn user_media_win95_stage4() {
+    let (first, _copy) = first_boot_disk();
     if let Some(disk) = first {
         run(Stage::Win95SecondBoot, Some(disk));
+    }
+}
+
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY, UNEMUPC_USER_WIN95_KEY and UNEMUPC_USER_VMDISP9X_DIR"]
+fn user_media_win95_stage5_vbe() {
+    if std::env::var_os("UNEMUPC_USER_VMDISP9X_DIR").is_none() {
+        eprintln!("skipping: set UNEMUPC_USER_VMDISP9X_DIR");
+        return;
+    }
+    // A copy of a retained stage-4 directory when one is named, else the
+    // earlier stages first.
+    let (desktop, _copy) = match resume("UNEMUPC_USER_WIN95_STAGE4_DIR") {
+        Some((disk, copy)) => (Some(disk), Some(copy)),
+        None => {
+            let (first, copy) = first_boot_disk();
+            (
+                first.and_then(|disk| run(Stage::Win95SecondBoot, Some(disk))),
+                copy,
+            )
+        }
+    };
+    if let Some(disk) = desktop {
+        run_vbe(disk);
     }
 }

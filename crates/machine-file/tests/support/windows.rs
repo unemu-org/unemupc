@@ -89,6 +89,13 @@ struct Ports {
     /// reset bit (CF9h bit 2). A processor shutdown asks for a reset without
     /// any of them.
     reset_signals: BTreeMap<&'static str, u64>,
+    /// The Bochs VBE DISPI index last written to 1CEh.
+    dispi_index: u16,
+    /// DISPI data writes by register index, data port (1CFh or its 1D0h
+    /// alias), access size and value. Bochs VBE DISPI interface (`vbe.h`).
+    dispi_writes: BTreeMap<(u16, u16, u8, u32), u64>,
+    /// Accesses to ports no other entry names, by port.
+    other_ports: BTreeMap<u16, u64>,
     recent: Vec<String>,
 }
 
@@ -119,9 +126,13 @@ impl Ports {
                 0x3b0..=0x3df => "VGA",
                 0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xde => "DMA",
                 0x3f0..=0x3f5 | 0x3f7 => "FDC",
+                0x1ce..=0x1d0 => "DISPI",
                 _ => "other",
             };
             *self.accesses.entry(device).or_default() += 1;
+            if device == "other" {
+                *self.other_ports.entry(*port).or_default() += 1;
+            }
             if matches!(port, 0x3ba | 0x3da) && *dir == AccessDir::Read {
                 self.attribute_data = false;
             }
@@ -136,6 +147,25 @@ impl Ports {
             };
             if let Some(kind) = reset_signal {
                 *self.reset_signals.entry(kind).or_default() += 1;
+            }
+            match *port {
+                // A doubleword at the index port carries the data word in
+                // its upper half.
+                0x1ce if *size == 4 => {
+                    self.dispi_index = *value as u16;
+                    *self
+                        .dispi_writes
+                        .entry((self.dispi_index, *port, *size, value >> 16))
+                        .or_default() += 1;
+                }
+                0x1ce => self.dispi_index = *value as u16,
+                0x1cf | 0x1d0 => {
+                    *self
+                        .dispi_writes
+                        .entry((self.dispi_index, *port, *size, *value))
+                        .or_default() += 1;
+                }
+                _ => {}
             }
             if matches!(port, 0x20 | 0xa0) && self.pic_special_mask_ports.contains(port) {
                 *self
@@ -303,6 +333,10 @@ pub enum Stage {
     /// A second boot from the generation the first boot closed: the desktop
     /// again, then the same pointer, Start menu and Shut Down script.
     Win95SecondBoot,
+    /// The installed system on the Bochs VBE card with a driver floppy in
+    /// A:. The VESA display driver is installed from the command prompt,
+    /// then the desktop comes up in two high-colour modes.
+    Win95Vbe,
     /// SYS C: from the DOS floppy, plus our startup files and XMS driver.
     SystemTransfer,
     /// Windows 3.1 SETUP /H from C:, back to DOS with WIN386.EXE installed.
@@ -322,7 +356,7 @@ impl Stage {
         match self {
             Self::Win95 | Self::Win95FileCopy => "c:\\win95\\setup /is /iq c:\\msbatch.inf\n",
             // Windows 95 starts from its own startup files; nothing is typed.
-            Self::Win95FirstBoot | Self::Win95SecondBoot => "",
+            Self::Win95FirstBoot | Self::Win95SecondBoot | Self::Win95Vbe => "",
             Self::SystemTransfer => "c:\\sys31.bat\n",
             Self::Install => "c:\\inst31.bat\n",
             Self::Standard => "c:\\windows\\win /s c:\\windows\\progman.exe\n",
@@ -343,6 +377,7 @@ impl Stage {
                 | Self::EnhancedRefusedByDos7
                 | Self::Win95FirstBoot
                 | Self::Win95SecondBoot
+                | Self::Win95Vbe
         )
     }
 
@@ -351,7 +386,7 @@ impl Stage {
     }
 
     fn win95(self) -> bool {
-        matches!(self, Self::Win95 | Self::Win95FileCopy) || self.win95_boot()
+        matches!(self, Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe) || self.win95_boot()
     }
 
     /// Stages that boot an installed Windows 95 rather than type a command.
@@ -693,7 +728,10 @@ const SCREEN_POLL_SLICES: u64 = 100;
 
 /// The stage's machine: generic-486-ide with the PS/2 mouse, the IDE master
 /// on `image` with its journal in `directory`, and, for the stages that boot
-/// a floppy, the DOS floppy read-only. The delivery log is on.
+/// a floppy, the DOS floppy read-only. The VBE stage takes the display card
+/// and its video BIOS from generic-486-seabios-vbe and keeps `floppy` in A:
+/// beside C:. The delivery log is on. With UNEMUPC_PROBE_ENGINE=jit the
+/// machine runs on the JIT engine instead of the interpreter.
 fn assemble_stage(
     stage: Stage,
     image: &std::path::Path,
@@ -707,11 +745,67 @@ fn assemble_stage(
     )
     .unwrap()
     .config;
-    if stage.boots_hard_disk() {
+    if stage == Stage::Win95Vbe {
+        let vbe = machine_file::load_for_assembly(
+            root.join("machines/generic-486-seabios-vbe.toml"),
+            Default::default(),
+        )
+        .unwrap()
+        .config;
+        // The two files describe the same generic 486 board (the IDE file
+        // through generic-486-seabios.toml, the VBE file on its own): the
+        // board, CPU, memory and every image but the video BIOS must agree,
+        // so swapping the display card and its video BIOS is the only change.
+        let video_rom = |image: &&assembly::LoadImage| image.base == 0xc0000;
+        let other_images = |config: &assembly::MachineConfig| -> Vec<assembly::LoadImage> {
+            config
+                .images
+                .iter()
+                .filter(|image| !video_rom(image))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(vbe.board, config.board, "the two boards");
+        assert_eq!(vbe.cpu, config.cpu, "the two CPUs");
+        assert_eq!(vbe.memory, config.memory, "the two boards' memory maps");
+        assert_eq!(other_images(&vbe), other_images(&config), "the system BIOS");
+        let cards: Vec<_> = vbe
+            .devices
+            .iter()
+            .filter(|device| device.id == DeviceId::Vga)
+            .collect();
+        let roms: Vec<_> = vbe.images.iter().filter(video_rom).collect();
+        let ([card], [rom]) = (cards.as_slice(), roms.as_slice()) else {
+            panic!("the VBE machine file names one display card and one video BIOS");
+        };
+        let mut replaced = (0, 0);
+        for device in &mut config.devices {
+            if device.id == DeviceId::Vga {
+                *device = (*card).clone();
+                replaced.0 += 1;
+            }
+        }
+        for image in &mut config.images {
+            if image.base == 0xc0000 {
+                *image = (*rom).clone();
+                replaced.1 += 1;
+            }
+        }
+        assert_eq!(
+            replaced,
+            (1, 1),
+            "one display card and one video BIOS replaced"
+        );
+    } else if stage.boots_hard_disk() {
         config
             .drives
             .retain(|drive| matches!(drive.kind, DriveKind::HardDisk { .. }));
     }
+    let jit = std::env::var_os("UNEMUPC_PROBE_ENGINE").is_some_and(|value| value == "jit");
+    if jit {
+        config.cpu.engine = assembly::CpuEngine::Jit;
+    }
+    say!("{stage:?} CPU engine: {:?}", config.cpu.engine);
     for device in &mut config.devices {
         if let DeviceKind::Keyboard(kbc) = &mut device.kind {
             kbc.mouse = true;
@@ -750,8 +844,16 @@ fn assemble_stage(
         }],
         ..Default::default()
     };
-    let mut assembled = machine_file::assemble_with_observation(&config, &policy)
-        .unwrap_or_else(|_| panic!("private media assembly failed"));
+    let backend = assembly::JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()));
+    let mut assembled = assembly::assemble_mounted_with_jit(
+        &config,
+        &policy,
+        Default::default(),
+        std::rc::Rc::new(machine_file::FileMount::new()),
+        jit.then_some(backend),
+    )
+    .unwrap_or_else(|_| panic!("private media assembly failed"));
+    assert_eq!(assembled.machine.cpu().engine(), config.cpu.engine);
     for handle in &assembled.persistence {
         let generation = handle.mount_report().last_closed_generation;
         say!("{stage:?} mounted journal generation={generation:?}");
@@ -854,6 +956,7 @@ fn report_stage_end(
 /// a freshly built one, and assert that it reached its boundary. Returns
 /// `None` without running when the private-media variables are unset.
 pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
+    assert_ne!(stage, Stage::Win95Vbe, "the VBE stage runs through run_vbe");
     let source = if stage.win95() {
         "UNEMUPC_USER_WIN95_DIR"
     } else {
@@ -1184,7 +1287,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 // Only the refusal itself, handled above, completes this stage.
                 Stage::EnhancedRefusedByDos7 => false,
                 // The boot stages run in boot_win95.
-                Stage::Win95FirstBoot | Stage::Win95SecondBoot => false,
+                Stage::Win95FirstBoot | Stage::Win95SecondBoot | Stage::Win95Vbe => false,
             }
         {
             success = true;
@@ -1328,38 +1431,77 @@ fn changed_in(before: &[u8], after: &[u8], (left, top, right, bottom): Region) -
 /// it. Setup's first-boot screens and dialogs leave the bottom rows to their
 /// background picture.
 fn desktop_layout(pixels: &video::IndexedPixels) -> bool {
-    if (pixels.width, pixels.height) != (640, 480) || pixels.indices.len() != 640 * 480 {
+    (pixels.width, pixels.height) == (640, 480)
+        && pixels.indices.len() == 640 * 480
+        && desktop_layout_rgb(640, 480, &indexed_rgb(pixels))
+}
+
+/// An indexed frame as 0RGB words, one per pixel, through its palette.
+fn indexed_rgb(pixels: &video::IndexedPixels) -> Vec<u32> {
+    pixels
+        .indices
+        .iter()
+        .map(|index| {
+            let [r, g, b] = pixels
+                .palette
+                .get(*index as usize)
+                .copied()
+                .unwrap_or_default();
+            u32::from_be_bytes([0, r, g, b])
+        })
+        .collect()
+}
+
+/// A graphics frame of either kind as its width, height and 0RGB words.
+/// `None` for text and for a direct-colour layout that does not decode.
+fn frame_rgb(frame: &video::Frame) -> Option<(usize, usize, Vec<u32>)> {
+    match frame {
+        video::Frame::Pixels(pixels) => Some((
+            pixels.width.into(),
+            pixels.height.into(),
+            indexed_rgb(pixels),
+        )),
+        video::Frame::Direct(pixels) => Some((
+            pixels.width.into(),
+            pixels.height.into(),
+            pixels.to_xrgb8888().ok()?,
+        )),
+        video::Frame::Text(_) => None,
+    }
+}
+
+/// [`desktop_layout`] for a frame of any size in 0RGB words: the taskbar's
+/// highlight row lies 20 to 36 rows above the bottom and its face in the 16
+/// rows above the last four, as Windows 95 draws its 28-row bar at every
+/// resolution; the background is judged above the bottom 40 rows.
+fn desktop_layout_rgb(width: usize, height: usize, pixels: &[u32]) -> bool {
+    if height < 64 || width == 0 || pixels.len() != width * height {
         return false;
     }
-    let colour = |index: u8| {
-        pixels
-            .palette
-            .get(index as usize)
-            .copied()
-            .unwrap_or_default()
-    };
-    let white = |index: u8| colour(index).iter().all(|level| *level >= 0xf0);
+    let levels = |pixel: u32| [(pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8];
+    let white = |pixel: u32| levels(pixel).iter().all(|level| *level >= 0xf0);
     // The Windows 95 VGA driver's button face is a slightly blue grey.
-    let light_grey = |index: u8| {
-        let levels = colour(index);
+    let light_grey = |pixel: u32| {
+        let levels = levels(pixel);
         let (low, high) = (*levels.iter().min().unwrap(), *levels.iter().max().unwrap());
         low >= 0x90 && high <= 0xd8 && high - low <= 0x10
     };
-    let row = |y: usize| &pixels.indices[y * 640..(y + 1) * 640];
-    let edge =
-        (444..460).any(|y| row(y).iter().filter(|index| white(**index)).count() * 10 >= 640 * 9);
-    let band = &pixels.indices[460 * 640..476 * 640];
-    let face = band.iter().filter(|index| light_grey(**index)).count() * 10 >= band.len() * 7;
-    let mut counts = [0usize; 256];
-    for index in &pixels.indices[..440 * 640] {
-        counts[*index as usize] += 1;
+    let row = |y: usize| &pixels[y * width..(y + 1) * width];
+    let edge = (height - 36..height - 20)
+        .any(|y| row(y).iter().filter(|pixel| white(**pixel)).count() * 10 >= width * 9);
+    let band = &pixels[(height - 20) * width..(height - 4) * width];
+    let face = band.iter().filter(|pixel| light_grey(**pixel)).count() * 10 >= band.len() * 7;
+    let above = &pixels[..(height - 40) * width];
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for pixel in above {
+        *counts.entry(*pixel).or_default() += 1;
     }
     let (back, back_count) = counts
         .iter()
-        .enumerate()
         .max_by_key(|(_, count)| **count)
-        .unwrap();
-    edge && face && !light_grey(back as u8) && back_count * 10 >= 440 * 640 * 3
+        .map(|(pixel, count)| (*pixel, *count))
+        .unwrap_or_default();
+    edge && face && !light_grey(back) && back_count * 10 >= above.len() * 3
 }
 
 /// Virtual time the desktop must hold, apart from a caret's pixels and with
@@ -2078,9 +2220,10 @@ fn registry_enum_lists_enumerator_and_device_names_only() {
 }
 
 /// Local debugging aid for one stage: with UNEMUPC_PRIVATE_FRAMES=1, the
-/// stage's 640x480 frames go as BMP files into `frames/` inside its private
-/// stage directory, every 200 million retired instructions and at each
-/// runner event. They show commercial screens and stay with the directory.
+/// stage's graphics frames, indexed or direct-colour, go as BMP files into
+/// `frames/` inside its private stage directory, every 200 million retired
+/// instructions and at each runner event. They show commercial screens and
+/// stay with the directory.
 struct FrameDump {
     directory: Option<PathBuf>,
     next: u64,
@@ -2124,10 +2267,9 @@ impl FrameDump {
             }
             self.next = retired + 200_000_000;
         }
-        let video::Frame::Pixels(pixels) = frame else {
+        let Some((w, h, pixels)) = frame_rgb(frame) else {
             return;
         };
-        let (w, h) = (pixels.width as usize, pixels.height as usize);
         let row = (w * 3).div_ceil(4) * 4;
         let mut bmp = Vec::with_capacity(54 + row * h);
         bmp.extend(b"BM");
@@ -2143,12 +2285,7 @@ impl FrameDump {
         for y in (0..h).rev() {
             let start = bmp.len();
             for x in 0..w {
-                let index = pixels.indices.get(y * w + x).copied().unwrap_or(0);
-                let [r, g, b] = pixels
-                    .palette
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or_default();
+                let [_, r, g, b] = pixels.get(y * w + x).copied().unwrap_or(0).to_be_bytes();
                 bmp.extend([b, g, r]);
             }
             bmp.resize(start + row, 0);
@@ -2499,6 +2636,7 @@ fn commands_release_shift_and_keys_before_the_next_character() {
         Stage::Win95FileCopy,
         Stage::Win95FirstBoot,
         Stage::Win95SecondBoot,
+        Stage::Win95Vbe,
         Stage::SystemTransfer,
         Stage::Install,
         Stage::Standard,
@@ -2698,3 +2836,16 @@ fn desktop_script_balances_keys_and_buttons() {
         }
     }
 }
+
+/// The Windows 95 stage on the Bochs VBE card.
+#[allow(
+    dead_code,
+    reason = "only the Windows 95 stages install the VESA driver"
+)]
+#[path = "windows_vbe.rs"]
+mod vbe;
+#[allow(
+    unused_imports,
+    reason = "only the Windows 95 stages install the VESA driver"
+)]
+pub use vbe::run_vbe;
