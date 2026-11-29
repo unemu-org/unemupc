@@ -11,7 +11,7 @@ use cpu::Cpu;
 use std::path::{Path, PathBuf};
 use video::{Frame, PixelFormat};
 
-const CPU_REV: &str = "ca9120b1edc2d78a2b6b638799d9f6a818ae1cc0";
+const CPU_REV: &str = "c560a856fa7915c687b1cb2d62a6227ef2f4cab6";
 const PROGRAM: &[u8] = include_bytes!("fixtures/seabios-vbe.bin");
 const BOCHS_ROM_SHA256: &str = "404d99b010bdf2ba09ef3caaccba7c7578bdec73456fb333e4f7408704d762c2";
 
