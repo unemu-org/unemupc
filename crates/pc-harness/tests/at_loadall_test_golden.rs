@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-const CPU_REV: &str = "165a2340545cd63321504dd256d9a55190363639";
+const CPU_REV: &str = "7e571aed6e5046ac385f89c8b400b97a9045dc92";
 const IMAGE: &str = "at-loadall-test/at-loadall-test-1200.img";
 const OPEN_BIOS: &str = "unemu-at-bios/bios-unemu-at.bin";
 // The BIOS image of machines/at-games-open.toml, as in the at-pm-test golden.

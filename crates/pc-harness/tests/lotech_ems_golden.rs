@@ -5,7 +5,7 @@
 //! Intel 80286 Programmer's Reference Manual, Appendix A, Jcc and JMP, and
 //! Appendix B, CALL (far, indirect) and PUSH (immediate).
 //! See machines/README.md §Playing DOS games. CPU revision:
-//! 165a2340545cd63321504dd256d9a55190363639.
+//! 7e571aed6e5046ac385f89c8b400b97a9045dc92.
 
 use assembly::{
     ConsoleProbe, DeviceConfig, DeviceId, DeviceKind, ImageSource, LotechEmsCfg, MmioWindow,
@@ -203,7 +203,7 @@ fn freedos_mem_reports_lotech_expanded_memory() {
         return;
     };
     assert!(
-        include_str!("../../../Cargo.lock").contains("#165a2340545cd63321504dd256d9a55190363639")
+        include_str!("../../../Cargo.lock").contains("#7e571aed6e5046ac385f89c8b400b97a9045dc92")
     );
     for path in [
         "unemu-at-bios/bios-unemu-at.bin",
