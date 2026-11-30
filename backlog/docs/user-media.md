@@ -1038,6 +1038,22 @@ frames a second were observed by the maintainer in the viewer on the JIT,
 which paces to the host clock and presents every frame; that figure is not
 measured here.
 
+Since x86jit `86501c97` the JIT compiles segmented protected-mode code, and
+the same differenced census of the gameplay step finds 79.4% of it compiled
+(70.5% compiled ring-3 code; 12.6% of the whole run before, 78.3% now). Most
+of the remainder, 17.9% of the step, is code still waiting for its first
+compilation. An A/B on one tree with the census off, two interleaved runs per
+engine and pin, each run retiring exactly 993,672,135 instructions in the
+step:
+
+| Engine | x86jit `74858160` | x86jit `86501c97` |
+| --- | --- | --- |
+| JIT | 23.8 / 26.9 M instr/s | 49.3 / 45.8 M instr/s, 280–301% of real time |
+| Interpreter | 22.4 / 25.9 M instr/s | 22.4 / 25.7 M instr/s |
+
+The stage-5 system built on the JIT reaches every milestone at the same
+retired count as on the interpreter. MEASURED.
+
 **DirectX setup.** The setup window showed the runtime as already present
 on the Windows 95 OSR2 system and offered to install it again; its
 display-driver row differed with the standard VGA driver on the same card.
