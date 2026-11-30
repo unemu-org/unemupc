@@ -226,6 +226,48 @@ focused device investigation, temporarily override just that crate:
 cargo --config 'profile.dev.package.devices.opt-level=0' test -p devices
 ```
 
+## Profiling the host with samply
+
+The release profile carries line tables (`debug = "line-tables-only"`), so a
+sampling profiler shows Rust functions with source lines and inlined frames in
+the normal release binaries. The devShell provides
+[samply](https://github.com/mstange/samply), which writes Firefox Profiler
+files. Record by launching the program under samply, with a fixed step count so
+runs compare:
+
+```sh
+cargo build --offline --release -p unemupc
+samply record --save-only -o "${TMPDIR:-/tmp}"/unemupc.json.gz \
+  target/release/unemupc run --machine machines/generic-486-freedos.toml --max-steps 100000000
+samply record --save-only -o "${TMPDIR:-/tmp}"/unemupc-jit.json.gz \
+  target/release/unemupc run --machine machines/generic-486-freedos.toml --max-steps 100000000 --cpu-engine jit
+samply load "${TMPDIR:-/tmp}"/unemupc.json.gz # local server, opens the Firefox Profiler in a browser
+```
+
+Without `--save-only`, `samply record` opens the profile itself when the run
+ends. `unemupc-view` is profiled the same way, for a session in the viewer.
+
+- **Symbols come from the build tree.** The saved file holds addresses only;
+  `samply load` resolves them against the binary at load time. On macOS Cargo
+  leaves the line tables in the object files under `target/release/deps/`
+  and the binary points at them by absolute path, so load the profile on the
+  machine that built the binary, before rebuilding or cleaning; after either,
+  frames lose their lines or names. `samply record --unstable-presymbolicate`
+  also writes a `.syms.json` file beside the profile, which `samply load` uses
+  instead of the binary.
+- **Compiled guest code is anonymous.** With `--cpu-engine jit`, frames in
+  code the JIT compiled show as bare hexadecimal addresses outside any library
+  until the JIT writes a jitdump file. Interpreted guest code never gets guest
+  names in samply; the guest-aware profiler covers that
+  ([design/profiler.md](design/profiler.md)).
+- **macOS permissions.** Launching a program under `samply record` needs no
+  setup. Attaching to a running process (`samply record -p PID`) fails with
+  `task_for_pid ... error code 5` until `samply setup` has signed samply with
+  the debugging entitlement.
+- **Commercial guests.** A raw profile of commercial guest software stays on
+  the machine that recorded it. Beads, docs and other repositories get
+  summaries only: numbers, addresses and region names.
+
 ## Affected tests and the bead gate
 
 Run only what a change can affect (in the devShell, from any directory):

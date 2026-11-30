@@ -74,6 +74,9 @@
             # Runs every test in its own process and test binaries side by
             # side; scripts/affected-tests.sh uses it when present.
             pkgs.cargo-nextest
+            # Sampling host profiler for release builds; writes Firefox
+            # Profiler files (backlog/docs/commands.md, profiling section).
+            pkgs.samply
 
             # --- guest test-ROM build (hand-assembled real-mode / long-mode programs) ---
             pkgs.nasm

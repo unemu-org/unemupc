@@ -47,7 +47,8 @@ The `flake.nix` devShell provides the Rust toolchain (`rustc`, `cargo`, `clippy`
 `rustfmt`, `rust-analyzer`, `rust-src`) as the latest stable release from the
 `rust-overlay` input — upstream binaries, so a Rust update never rebuilds the
 rest of nixpkgs — plus `nasm` + `binutils` (guest test-ROM builds),
-`cargo-deny`, `cargo-nextest`, `qemu` (optional differential oracle), and `jq` (fetching the SingleStepTests
+`cargo-deny`, `cargo-nextest`, `samply` (host profiler, see
+[commands.md](commands.md#profiling-the-host-with-samply)), `qemu` (optional differential oracle), and `jq` (fetching the SingleStepTests
 corpus). Enter with `nix develop` or let direnv auto-load it.
 
 The fixture scripts under `vendor/` take their tools from the same devShell:

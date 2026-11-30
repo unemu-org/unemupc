@@ -137,6 +137,10 @@ jobs:
           UNEMUPC_SOURCE_COMMIT=$(git rev-parse HEAD)
           export UNEMUPC_SOURCE_COMMIT
           export CFLAGS="-ffile-prefix-map=$GITHUB_WORKSPACE=/build/unemupc -ffile-prefix-map=$cargo_home/registry/src=/cargo/registry/src -ffile-prefix-map=$cargo_home/git/checkouts=/cargo/git/checkouts"
+          # Published binaries ship without debug info. The line tables that
+          # local release builds keep for profilers would name build paths, and
+          # on macOS the linker writes those object paths beyond any remapping.
+          export CARGO_PROFILE_RELEASE_STRIP=debuginfo
           cargo build --locked --release --target "$TARGET" \
             -p unemupc --bin unemupc -p unemupc-view --bin unemupc-view
 

@@ -113,13 +113,29 @@ What to build on top of what x86jit exposes:
 
 Limit: samply names compiled frames only. Interpreted guest code stays anonymous there.
 
-**Release profile.** Add `debug = "line-tables-only"` to `[profile.release]`. Line tables
+**Release profile.** `[profile.release]` sets `debug = "line-tables-only"`. Line tables
 are not loaded at run time, so the cost is build time and artefact size, not speed; inlined
-frames and source lines become visible. Consider `-C symbol-mangling-version=v0` for
-readable generic names. Frame pointers: Apple arm64 targets keep them by default, so
-`force-frame-pointers` changes nothing on the maintainer's Mac *(to verify on the build)*;
-on x86-64 Linux it costs roughly 1–2 % and one register. Putting this in the normal release
-profile avoids a second binary flavour.
+frames and source lines become visible. Measured on an ARM64 macOS host (2026-11-30):
+the machine code is not byte-identical (the `unemupc` text section differs in size by 64
+bytes), and speed stayed within run-to-run noise on both engines; the binaries grew by 15 %
+(`unemupc` 34.6 to 39.7 MB), the release target directory from 0.8 to 1.5 GB. The
+toolchain already emits v0-mangled symbols, so generic names come out readable without
+`-C symbol-mangling-version=v0`. Frame pointers: the
+`aarch64-apple-darwin` target spec keeps them in non-leaf functions, and samply recorded
+whole stacks without `force-frame-pointers`; on x86-64 Linux it costs roughly 1–2 % and one
+register. Putting this in the normal release profile avoids a second binary flavour.
+
+`split-debuginfo` stays at Cargo's macOS default, `unpacked`: the line tables stay in the
+object files under `target/release/deps/`, and the binary's debug map (`N_OSO` entries)
+names them by absolute path; samply follows it. `atos` gives lines only from a dSYM
+(`dsymutil target/release/unemupc`, about 3 s). `packed` would run `dsymutil` on every
+release link and write a dSYM of about 110 MB per binary, and the binary still carries the
+same debug map. The debug map puts the build directory's and the Rust sysroot's paths
+into the macOS binary; `strip -S` removes them and returns the binary to its old size.
+
+samply 0.13.1 needs no `samply setup` to launch a program; attaching to a running one
+(`--pid`) fails until `samply setup` has signed it. Profiles carry thread names (the main
+thread, `x86jit-tier`), and JIT-compiled frames are bare addresses outside any library.
 
 **Allocations.** For the churn seen in the tier threads (BTreeMap in register allocation,
 `Vec<Weak>` retain in reclamation) use dhat-rs: a global allocator behind a Cargo feature in

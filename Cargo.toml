@@ -87,6 +87,12 @@ audio = { path = "crates/audio", version = "0.0.5" }
 testkit = { path = "crates/testkit", version = "0.0.5" }
 unemu-pc-core = { path = "crates/pc-core", version = "0.0.5" }
 
+# Line tables let a host profiler (samply) show source lines and inlined frames in
+# release binaries. They are not loaded at run time, so they cost build time and
+# file size, not speed.
+[profile.release]
+debug = "line-tables-only"
+
 # Keep hardware preconditions and arithmetic checked even in optimized dev/test code.
 [profile.dev]
 debug-assertions = true
