@@ -14,7 +14,7 @@ use machine::{RunOutcome, SchedulerEngine};
 
 #[path = "support/fixtures.rs"]
 mod fixtures;
-const CPU_REV: &str = "7e571aed6e5046ac385f89c8b400b97a9045dc92";
+const CPU_REV: &str = "026918b6c1a198cb79b490c8930720d90b444068";
 const CAP: u64 = 50_000;
 const COMMON: &str = "i486-pm-test\n\
 reset signature ok\n\
