@@ -255,9 +255,9 @@ ends. `unemupc-view` is profiled the same way, for a session in the viewer.
   frames lose their lines or names. `samply record --unstable-presymbolicate`
   also writes a `.syms.json` file beside the profile, which `samply load` uses
   instead of the binary.
-- **Compiled guest code is anonymous.** With `--cpu-engine jit`, frames in
-  code the JIT compiled show as bare hexadecimal addresses outside any library
-  until the JIT writes a jitdump file. Interpreted guest code never gets guest
+- **Compiled guest code needs `--jitdump`.** With `--cpu-engine jit`, frames
+  in code the JIT compiled show as bare hexadecimal addresses outside any
+  library unless the run writes a jitdump file (below). Interpreted guest code never gets guest
   names in samply; the guest-aware profiler covers that
   ([design/profiler.md](design/profiler.md)).
 - **macOS permissions.** Launching a program under `samply record` needs no
@@ -267,6 +267,47 @@ ends. `unemupc-view` is profiled the same way, for a session in the viewer.
 - **Commercial guests.** A raw profile of commercial guest software stays on
   the machine that recorded it. Beads, docs and other repositories get
   summaries only: numbers, addresses and region names.
+
+### Naming compiled guest code (jitdump)
+
+```sh
+cargo build --release -p unemupc
+samply record --save-only -o freedos-jit.json.gz -- \
+  target/release/unemupc run --machine machines/generic-486-freedos.toml \
+  --cpu-engine jit --jitdump --max-steps 200000000
+```
+
+`--jitdump [DIR]` on `unemupc run` and `unemupc-view` writes `jit-<pid>.dump`
+in `DIR` (default the current directory) and names the file on stderr. Each
+unit the JIT publishes gets one `JIT_CODE_LOAD` record (Linux perf's jitdump
+format), named `x86 block eip 0x0000e05b` or `x86 region eip 0x00403146`, so
+samply shows these names instead of anonymous addresses. The address is the
+guest instruction pointer the CPU core reports, which in segmented code is
+an offset in the code segment, not a linear address; the core reports no
+segment, regime or privilege level with a unit yet. The record's code bytes
+are zeros, always: a translation of commercial guest code never leaves the
+machine. With `--cpu-engine interpreter` the flag only warns: the
+interpreter compiles nothing, and its guest code stays anonymous in a host
+profile.
+
+- samply on macOS finds the file when the profiled process opens it, so the
+  program must be started by `samply record` (not attached with `-p`). The
+  path is passed in full and must be UTF-8 and at most 244 bytes; the run
+  warns otherwise.
+- Retired and released units get no record; the format has none. samply
+  applies each load from its timestamp on, so a unit that reuses a released
+  host range takes over the name from then on. The timestamps are the host's
+  monotonic clock (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux),
+  read on the thread that compiles, which may be the run thread; they never
+  reach the guest, so guest results are the same with the file or without it.
+- The file grows by the total size of the host code the JIT compiles, since
+  every record carries that many zero bytes, so long sessions can make it
+  large. samply numbers the units by their running total of code size in 32
+  bits and mis-names samples once that total passes 4 GiB.
+- Linux perf, and samply on Linux, find a jitdump file only through the
+  process mapping it into memory; the writer does not map it yet, so on Linux
+  the names do not appear, and the run warns that no profiler finds the file
+  on this host.
 
 ## Affected tests and the bead gate
 

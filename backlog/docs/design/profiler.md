@@ -2,9 +2,10 @@
 
 A guest-aware profiler for unemupc (upc-obn).
 
-Status: **direction accepted** by the maintainer on 2026-11-30 (decisions in § 15); nothing
-implemented yet. Grounded in unemupc `67270e9f` and x86jit `86501c97`. Items marked
-*(to verify)* are claims not yet confirmed from code or documentation.
+Status: **direction accepted** by the maintainer on 2026-11-30 (decisions in § 15); the
+jitdump writer of slice 0 is implemented (§ 5). Grounded in unemupc `67270e9f` and x86jit
+`86501c97`. Items marked *(to verify)* are claims not yet confirmed from code or
+documentation.
 
 ## 1. Recommendation in short
 
@@ -36,8 +37,8 @@ Jim measurement that blind spot is the 51 % of time in interpreted paged executi
 | `Vm::time_stats` / `set_time_accounting` (interpreter, compiled, foreground and background compile nanoseconds) | x86jit-core `time_stats.rs` | Public; unemupc does not call it |
 | `MachineJitCounters`, cold, class, segment and SMC censuses | x86jit-core `vm/legacy/compiled.rs` | `_for_test`, behind `test-hooks`; printed today by the throwaway probe patch |
 | `Vm::relift_diagnostics` | x86jit-core `vm/legacy/diag.rs` | Public |
-| Perf-map writer `PerfMap`, `set_compiled_code_observer` | x86jit-cranelift `perfmap.rs`, `lib.rs` | Public, but this observer pins code storage, so reclamation stops. Symbols are `jit_0x<guest_rip>`: no regime, no linear address. unemupc installs no observer |
-| `set_code_lifecycle_observer` (Publish, Retire, Release per unit) | x86jit-cranelift `reclamation.rs` | Public; does not pin storage |
+| Perf-map writer `PerfMap`, `set_compiled_code_observer` | x86jit-cranelift `perfmap.rs`, `lib.rs` | Public, but this observer pins code storage, so reclamation stops. Symbols are `jit_0x<guest_rip>`: no regime, no linear address. This is the pinning compiled-code observer; unemupc does not install it |
+| `set_code_lifecycle_observer` (Publish, Retire, Release per unit) | x86jit-cranelift `reclamation.rs` | Public; does not pin storage. unemupc `--jitdump` installs it |
 | `preserve_frame_pointers=true` in generated code; worker thread named `x86jit-tier` | x86jit-cranelift `lib.rs` | Shipped |
 | Release profile | unemupc `Cargo.toml` | No `[profile.release]` section: no line tables |
 
@@ -102,12 +103,25 @@ is the one to use.
 
 What to build on top of what x86jit exposes:
 
-- A jitdump writer fed by the lifecycle observer, so reclamation keeps running.
+- A jitdump writer fed by the lifecycle observer, so reclamation keeps running. Done:
+  `--jitdump [DIR]` on `unemupc run` and `unemupc-view`; the encoder, file, clock and
+  observer are in `unemupc`'s `jitdump` module (`commands.md` § Naming compiled guest code),
+  an interim until x86jit has its own writer.
+  Names are `x86 block eip 0x…` and `x86 region eip 0x…`.
 - Unit metadata extended with linear address, regime, CPL and paging, giving names such as
-  `pm32 r3 0x00412f40`. Today's `guest_rip` alone is ambiguous under segmentation.
-- **Code bodies zero-filled by default.** A jitdump record carries the host code, which is a
-  translation of guest code. Names and sizes are enough for samply *(to verify that it
-  accepts zeroed bodies)*.
+  `pm32 r3 0x00412f40`. Today's `guest_rip` alone is ambiguous under segmentation: for
+  legacy modes it is the offset in CS (x86jit `lift/legacy.rs`, `guest_start: ip`).
+- **Code bodies always zero-filled**, with no option for real bytes. A jitdump record
+  carries the host code, which is a translation of guest code. Verified in samply's source
+  (`shared/jitdump_manager.rs`, 0.13.1): it takes the code size from the body's
+  length and does not read the bytes, so zeroed bodies name samples as real ones do.
+- Checked in samply's source: it reads `JIT_CODE_LOAD`, `JIT_CODE_MOVE`, `JIT_CODE_CLOSE`
+  and unwinding records and skips the rest; the format has no unload record. Loads apply
+  from their timestamps, which on macOS must be `mach_absolute_time` in nanoseconds
+  (`CLOCK_UPTIME_RAW`), so a later load at a reused range supersedes the old name.
+  On macOS the file need not be mapped: the preload library reports its `open`. On Linux,
+  samply and perf find it only through an executable mapping of the file, which the writer
+  does not make (std has no `mmap`, and the crates forbid `unsafe`).
 - A marker file with our JIT and device events, so they appear on samply's timeline
   *(format and clock to verify)*.
 
@@ -205,6 +219,7 @@ are the same format.
 | --- | --- |
 | x86jit (its own session and workflow) | Activity cell; public counters and event ring behind a `profile` feature; richer unit metadata; jitdump writer next to `PerfMap`; thread names and worker cells; experiment knobs. Append-only, outside `CpuState` and `jit_abi`, generated code and other modes unchanged |
 | unemupc `cpu` | `Cpu` trait methods with no-op defaults, as the delivery log has |
+| unemupc `unemupc` (interim) | Jitdump writer fed by the code lifecycle observer (`--jitdump`), until an x86jit-side writer replaces it (x86jit epic xj-jgp.5 (x86jit)) |
 | unemupc `machine`, `device` | A profile tap drained between slices; device events through `HostProfiler`. No host clock in these crates |
 | unemupc new `profile` crate, `pc` layer | Sampler, interval table, symboliser, Firefox writer, summary |
 | unemupc `unemupc`, `unemupc-view` | `--profile FILE`, a headless window on the step clock, a capture chord. Both hold the concrete `PcMachine`, so no contract change is needed |

@@ -4,8 +4,9 @@
 use machine_view::pacing::Speed;
 use std::{ffi::OsString, path::PathBuf};
 
-pub const USAGE: &str = "usage: unemupc-view --machine FILE [--rom-dir DIR]... [--allow-unlisted-firmware] [--speed 1|2|4|unlimited] [--cpu-engine interpreter|jit]\n\
+pub const USAGE: &str = "usage: unemupc-view --machine FILE [--rom-dir DIR]... [--allow-unlisted-firmware] [--speed 1|2|4|unlimited] [--cpu-engine interpreter|jit] [--jitdump [DIR]]\n\
 --cpu-engine replaces the machine file's cpu.engine (default interpreter)\n\
+--jitdump [DIR] writes jit-<pid>.dump in DIR (default the current directory) so a host profiler such as samply names the jit's compiled guest code; code bytes are written as zeros; no effect on the interpreter engine\n\
 controls: ctrl+alt+r reset, ctrl+alt+p pause/resume, ctrl+alt+q quit\n\
 pointer: click to capture; ctrl+alt+g releases (command+g on macOS)\n";
 
@@ -17,6 +18,9 @@ pub struct Args {
     pub speed: Speed,
     /// Replaces the machine file's `cpu.engine`; `None` keeps the file's.
     pub cpu_engine: Option<assembly::CpuEngine>,
+    /// The jitdump file's directory (`.` when the flag has none); `None`
+    /// writes no file.
+    pub jitdump: Option<PathBuf>,
 }
 
 impl Args {
@@ -27,7 +31,8 @@ impl Args {
         let mut speed = Speed::Normal;
         let mut speed_seen = false;
         let mut cpu_engine = None;
-        let mut words = words.iter();
+        let mut jitdump = None;
+        let mut words = words.iter().peekable();
         while let Some(word) = words.next() {
             match word.to_str() {
                 Some("--machine") if machine.is_none() => {
@@ -60,6 +65,12 @@ impl Args {
                             .ok_or("cpu engine must be interpreter or jit")?,
                     );
                 }
+                Some("--jitdump") if jitdump.is_none() => {
+                    let dir = words.next_if(|word| {
+                        !word.is_empty() && !word.as_encoded_bytes().starts_with(b"--")
+                    });
+                    jitdump = Some(dir.map_or_else(|| PathBuf::from("."), PathBuf::from));
+                }
                 _ => return Err("unknown or repeated argument"),
             }
         }
@@ -69,6 +80,7 @@ impl Args {
             allow_unlisted_firmware,
             speed,
             cpu_engine,
+            jitdump,
         })
     }
 }
@@ -153,6 +165,26 @@ mod tests {
             assert!(parse(&words).is_err(), "{words:?}");
         }
         assert!(USAGE.contains("[--cpu-engine interpreter|jit]"));
+    }
+
+    #[test]
+    fn jitdump_takes_an_optional_directory_once() {
+        assert_eq!(parse(&["--machine", "pc.toml"]).unwrap().jitdump, None);
+        for (words, dir) in [
+            (vec!["--machine", "pc.toml", "--jitdump"], "."),
+            (vec!["--jitdump", "--machine", "pc.toml"], "."),
+            (vec!["--machine", "pc.toml", "--jitdump", "out"], "out"),
+            (vec!["--jitdump", "out", "--machine", "pc.toml"], "out"),
+        ] {
+            assert_eq!(
+                parse(&words).unwrap().jitdump,
+                Some(PathBuf::from(dir)),
+                "{words:?}"
+            );
+        }
+        assert!(parse(&["--machine", "pc.toml", "--jitdump", "--jitdump"]).is_err());
+        assert!(USAGE.contains("[--jitdump [DIR]]"));
+        assert!(USAGE.contains("no effect on the interpreter engine"));
     }
 
     #[test]

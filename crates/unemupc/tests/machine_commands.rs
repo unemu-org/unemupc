@@ -200,6 +200,94 @@ fn cpu_engine_flag_replaces_the_machine_file_choice() {
     }
 }
 
+/// `--jitdump DIR` on the JIT creates `jit-<pid>.dump` there, headed by the
+/// jitdump magic, and names it on stderr; on the interpreter it only warns.
+#[test]
+fn jitdump_flag_writes_a_file_on_the_jit_and_nothing_on_the_interpreter() {
+    let (Some(_), Some(_)) = (
+        fixtures::fixture("seabios/bios-1.17.0-isa.bin"),
+        fixtures::fixture("seabios/build/vgabios-1.17.0-stdvga.bin"),
+    ) else {
+        return;
+    };
+    let files = Files::new(&[0xF4]);
+    let machine =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../machines/generic-486-seabios.toml");
+    for engine in ["jit", "interpreter"] {
+        let dir = files.0.join(engine);
+        std::fs::create_dir(&dir).unwrap();
+        let run = command(
+            &["run", "--machine"],
+            &machine,
+            &[
+                "--max-steps",
+                "100000",
+                "--cpu-engine",
+                engine,
+                "--jitdump",
+                dir.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(run.status.code(), Some(0), "{run:?}");
+        let written: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        if engine == "jit" {
+            assert_eq!(written.len(), 1, "{written:?}");
+            let name = written[0].file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with("jit-") && name.ends_with(".dump"),
+                "{name}"
+            );
+            assert_eq!(&std::fs::read(&written[0]).unwrap()[..4], b"DTiJ");
+            assert!(
+                stderr(&run).contains(&format!("jitdump {}\n", written[0].display())),
+                "{run:?}"
+            );
+        } else {
+            assert!(written.is_empty(), "{written:?}");
+            assert!(
+                stderr(&run).contains("warning: --jitdump has no effect on the interpreter engine"),
+                "{run:?}"
+            );
+        }
+    }
+}
+
+/// A jitdump directory that cannot be written fails the run before it starts.
+#[test]
+fn jitdump_flag_with_a_missing_directory_fails_the_run() {
+    let (Some(_), Some(_)) = (
+        fixtures::fixture("seabios/bios-1.17.0-isa.bin"),
+        fixtures::fixture("seabios/build/vgabios-1.17.0-stdvga.bin"),
+    ) else {
+        return;
+    };
+    let files = Files::new(&[0xF4]);
+    let machine =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../machines/generic-486-seabios.toml");
+    let missing = files.0.join("missing");
+    let run = command(
+        &["run", "--machine"],
+        &machine,
+        &[
+            "--max-steps",
+            "100000",
+            "--cpu-engine",
+            "jit",
+            "--jitdump",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(run.status.code(), Some(0), "{run:?}");
+    assert!(
+        stderr(&run).contains(&format!("--jitdump: cannot write in {}", missing.display())),
+        "{run:?}"
+    );
+    assert!(!missing.exists());
+}
+
 #[test]
 fn machine_check_accepts_the_shipped_machine() {
     let (Some(_rom), Some(_)) = (

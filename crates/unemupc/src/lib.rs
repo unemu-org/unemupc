@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod jitdump;
 pub mod journal;
 pub mod run;
 
@@ -44,6 +45,9 @@ pub enum Command {
         /// `--cpu-engine`: the CPU engine, replacing the machine file's
         /// `cpu.engine`; `None` keeps the file's choice.
         cpu_engine: Option<assembly::CpuEngine>,
+        /// `--jitdump [DIR]`: the directory of the jitdump file for host
+        /// profilers (`.` when no directory follows the flag).
+        jitdump: Option<PathBuf>,
         options: assembly::AssemblyOptions,
     },
 }
@@ -127,8 +131,20 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
         let mut trace_exceptions = false;
         let mut turbo = false;
         let mut store = None;
-        let mut args = frontend[1..].iter();
+        let mut jitdump = None;
+        let mut args = frontend[1..].iter().peekable();
         while let Some(arg) = args.next() {
+            if *arg == "--jitdump" {
+                let dir = args
+                    .next_if(|value| {
+                        !value.is_empty() && !value.as_encoded_bytes().starts_with(b"--")
+                    })
+                    .map_or_else(|| PathBuf::from("."), PathBuf::from);
+                if jitdump.replace(dir).is_some() {
+                    return Err("unknown or duplicate run option");
+                }
+                continue;
+            }
             if *arg == "--turbo" {
                 if std::mem::replace(&mut turbo, true) {
                     return Err("unknown or duplicate run option");
@@ -184,6 +200,7 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
             turbo,
             print,
             cpu_engine,
+            jitdump,
             options,
         }));
     }
@@ -238,6 +255,7 @@ pub fn execute_with_loader(
             turbo,
             print,
             cpu_engine,
+            jitdump,
             options,
         } => {
             let mut loaded = load(&path, options, &rom_dirs, errors).map_err(|e| line(&e))?;
@@ -247,6 +265,7 @@ pub fn execute_with_loader(
                 writeln!(errors, "{error}").map_err(|e| line(&e))?;
                 return Ok(2);
             }
+            run::enable_jitdump(&loaded, jitdump.as_deref(), errors).map_err(|e| line(&e))?;
             run::run_machine_with_turbo(
                 loaded,
                 (max_steps, idle_limit, diag_at, trace_exceptions),
@@ -331,9 +350,10 @@ fn commit_line(commit: Option<&str>) -> String {
 macro_rules! machine_usage {
     ($($tail:literal),* $(,)?) => {
         concat!(
-            "       unemu run --machine FILE [--store DIR | --no-store] [--rom-dir DIR]... [--max-steps N] [--idle-limit N] [--diag-at N] [--trace-exceptions] [--turbo] [--print CARD] [--cpu-engine interpreter|jit] [--allow-unlisted-firmware]\n",
+            "       unemu run --machine FILE [--store DIR | --no-store] [--rom-dir DIR]... [--max-steps N] [--idle-limit N] [--diag-at N] [--trace-exceptions] [--turbo] [--print CARD] [--cpu-engine interpreter|jit] [--jitdump [DIR]] [--allow-unlisted-firmware]\n",
             "         --diag-at N writes the machine's diagnostic report to stderr when the run reaches step N (the unit of --max-steps), then runs on\n",
             "         --cpu-engine interpreter|jit runs the CPU on that engine instead of the machine file's cpu.engine (default interpreter); both give the same guest results, the jit is faster on 32-bit code and refuses an 80286\n",
+            "         --jitdump [DIR] writes jit-<pid>.dump in DIR (default the current directory) so a host profiler such as samply names the jit's compiled guest code; code bytes are written as zeros; no effect on the interpreter engine\n",
             "         --trace-exceptions writes the exceptions and interrupts the guest takes to stderr when the run ends: the last 10000 entries, each with the registers of the interrupted code (the bytes at CS:IP as at the end of each run slice), consecutive identical deliveries folded into one with a count and the last one's registers, and a summary per vector\n", $($tail),*)
     };
 }
@@ -441,6 +461,7 @@ mod tests {
                 turbo: false,
                 print: None,
                 cpu_engine: None,
+                jitdump: None,
                 options: assembly::AssemblyOptions::default(),
             }
         );
@@ -471,6 +492,7 @@ mod tests {
                 turbo: false,
                 print: Some("screen".into()),
                 cpu_engine: None,
+                jitdump: None,
                 options: assembly::AssemblyOptions {
                     allow_unlisted_firmware: true
                 },
@@ -515,6 +537,52 @@ mod tests {
             assert!(parse(&args(&words)).unwrap().is_err(), "{words:?}");
         }
         assert!(usage().contains("[--cpu-engine interpreter|jit]"));
+    }
+
+    #[test]
+    fn jitdump_flag_takes_an_optional_directory_once_and_only_for_run() {
+        let args = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
+        for (words, dir) in [
+            (vec!["run", "--machine", "pc.toml", "--jitdump"], "."),
+            (vec!["run", "--jitdump", "--machine", "pc.toml"], "."),
+            (
+                vec!["run", "--machine", "pc.toml", "--jitdump", "out"],
+                "out",
+            ),
+            (
+                vec!["run", "--jitdump", "out", "--machine", "pc.toml"],
+                "out",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    pc(&args(&words)),
+                    Command::Run { jitdump: Some(found), .. } if found == std::path::Path::new(dir)
+                ),
+                "{words:?}"
+            );
+        }
+        assert!(matches!(
+            pc(&args(&["run", "--machine", "pc.toml"])),
+            Command::Run { jitdump: None, .. }
+        ));
+        for words in [
+            vec!["run", "--machine", "pc.toml", "--jitdump", "--jitdump"],
+            vec![
+                "run",
+                "--machine",
+                "pc.toml",
+                "--jitdump",
+                "a",
+                "--jitdump",
+                "b",
+            ],
+            vec!["machine", "check", "pc.toml", "--jitdump"],
+        ] {
+            assert!(parse(&args(&words)).unwrap().is_err(), "{words:?}");
+        }
+        assert!(usage().contains("[--jitdump [DIR]]"));
+        assert!(usage().contains("no effect on the interpreter engine"));
     }
 
     #[test]

@@ -49,9 +49,56 @@ pub(super) fn check_machine(
 
 /// The JIT backend this program hands the core for `cpu.engine = "jit"`:
 /// x86jit-cranelift's, whose compile thread does background tier-up. The
-/// core links no code generator itself (core-contract.md §12.7).
+/// core links no code generator itself (core-contract.md §12.7). After
+/// [`enable_jitdump`] each backend it builds also reports its compiled code
+/// to the jitdump file.
 pub fn jit_backend() -> assembly::JitBackendFactory {
-    assembly::JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()))
+    assembly::JitBackendFactory(|| {
+        let backend = x86jit_cranelift::JitBackend::new();
+        crate::jitdump::attach(&backend);
+        Box::new(backend)
+    })
+}
+
+/// Apply `--jitdump [DIR]` to a machine whose engine is chosen: on the JIT,
+/// write `jit-<pid>.dump` in `dir` for host profilers and name the file on
+/// stderr; on the interpreter, which compiles nothing, only warn. Call it
+/// before the machine is assembled, since the backend is built then.
+pub fn enable_jitdump(
+    loaded: &machine_file::LoadedMachine,
+    dir: Option<&std::path::Path>,
+    errors: &mut (impl Write + ?Sized),
+) -> anyhow::Result<()> {
+    let Some(dir) = dir else {
+        return Ok(());
+    };
+    if loaded.config.cpu.engine != assembly::CpuEngine::Jit {
+        writeln!(
+            errors,
+            "warning: --jitdump has no effect on the interpreter engine"
+        )?;
+        return Ok(());
+    }
+    let path = crate::jitdump::enable(dir)
+        .with_context(|| format!("--jitdump: cannot write in {}", dir.display()))?;
+    writeln!(errors, "jitdump {}", path.display())?;
+    let samply_sees = path
+        .to_str()
+        .is_some_and(|text| text.len() <= crate::jitdump::SAMPLY_PATH_LIMIT);
+    if !samply_sees {
+        writeln!(
+            errors,
+            "warning: samply does not find a jitdump path that is not UTF-8 or longer than {} bytes",
+            crate::jitdump::SAMPLY_PATH_LIMIT
+        )?;
+    }
+    if !cfg!(target_os = "macos") {
+        writeln!(
+            errors,
+            "warning: no profiler finds the jitdump file on this host yet: it is found only on macOS, by samply"
+        )?;
+    }
+    Ok(())
 }
 
 /// Apply a `--cpu-engine` choice to a loaded machine. The flag is a local

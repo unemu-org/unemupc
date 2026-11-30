@@ -300,6 +300,7 @@ fn run(args: Args) -> anyhow::Result<()> {
         &mut std::io::stderr(),
     )?;
     unemupc::run::select_cpu_engine(&mut loaded, args.cpu_engine).map_err(anyhow::Error::msg)?;
+    unemupc::run::enable_jitdump(&loaded, args.jitdump.as_deref(), &mut std::io::stderr())?;
     let display = loaded
         .cards
         .iter()
