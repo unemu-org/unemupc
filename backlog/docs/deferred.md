@@ -76,6 +76,9 @@ address bit 20 and survives CPU-only reset. See
   would pre-empt work with no current consumer.
 - **Revisit when:** A replay/debug or golden-snapshot workflow needs to freeze
   and restore a running machine.
+- **Partly lifted 2026-11-30:** in-memory checkpoints for the guest debugger's
+  reverse execution ([`design/debugger.md`](design/debugger.md) § 13). Save
+  states on disk stay deferred.
 - **Tracked in:** decision-7, [`design/machine-config.md`](design/machine-config.md).
 
 ### Retired Long64 machine skeleton
