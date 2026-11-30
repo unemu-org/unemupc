@@ -3,6 +3,8 @@
 # Keep emulation libraries independent of PC host tools. Every workspace
 # package declares its layer in package.metadata.unemu. The emulation layer
 # may reach only itself and the contract, across every dependency kind.
+# The debug command interpreter declares the pc layer beside the host adapters;
+# emulation crates must never depend on it.
 # Source includes must stay inside this repository.
 #
 # One copy of the contract. Two revisions of unemu-core-api in one build are

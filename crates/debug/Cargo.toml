@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "debug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Host-free read-only PC guest debugger and text commands."
+
+[package.metadata.unemu]
+layer = "pc"
+side = "core"
+
+[dependencies]
+cpu.workspace = true
+machine.workspace = true
+iced-x86.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+assembly = { workspace = true, features = ["test-support"] }
+machine-file = { workspace = true, features = ["test-support"] }
+x86jit-cranelift.workspace = true

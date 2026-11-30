@@ -1,0 +1,97 @@
+> pos
+step=12000 retired=7865
+> regs
+mode=protected32 bits=32 cpl=0 paging=true a20=true
+eax=0000000a ecx=00000000 edx=00000402 ebx=00000000
+esp=00087fa0 ebp=00000403 esi=000f081d edi=00006068
+eip=000f066c eflags=00000006
+cs=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
+ds=0023 base=00000000 limit=ffffffff attr=c0f3 unusable=false
+es=0023 base=00000000 limit=ffffffff attr=c0f3 unusable=false
+ss=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+fs=0000 base=00000000 limit=00000000 attr=0000 unusable=true
+gs=0000 base=00000000 limit=00000000 attr=0000 unusable=true
+cr0=e0000011 cr2=00c00000 cr3=00012000 cr4=unavailable
+gdtr base=000f06a0 limit=002f
+idtr base=00001000 limit=07ff
+ldtr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
+tr=0028 base=00006000 limit=00000067 attr=008b unusable=false
+> gdt
+gdt base=000f06a0 limit=0000002f entries=6
+selector=0000 type=reserved base=00000000 limit=00000000 dpl=0 present=false
+selector=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
+selector=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+selector=0018 base=00000000 limit=ffffffff attr=c0fb unusable=false
+selector=0020 base=00000000 limit=ffffffff attr=c0f3 unusable=false
+selector=0028 type=tss32-busy base=00006000 limit=00000067 dpl=0 present=true
+> ldt
+ldt unavailable
+> tss
+tr=0028 base=00006000 limit=00000067 attr=008b unusable=false
+tss bits=32 backlink=0000
+esp0=00088000
+esp1=00000000
+esp2=00000000
+cr3=00000000
+eip=00000000
+eflags=00000000
+eax=00000000
+ecx=00000000
+edx=00000000
+ebx=00000000
+esp=00000000
+ebp=00000000
+esi=00000000
+edi=00000000
+ss0=0010
+ss1=0000
+ss2=0000
+es=0000
+cs=0000
+ss=0000
+ds=0000
+fs=0000
+gs=0000
+ldt=0000
+trap=0000
+iomap=0068
+> pt 400000
+linear=00400000 paging=true
+pde physical=00012004 value=00013027
+pte physical=00013000 value=00020027
+physical=00020000 page_bytes=4096 rw=true user=true
+> xlat 0008:f0000
+0008:000f0000 linear=000f0000 physical=000f0000
+> xlat cs:f0000
+0008:000f0000 linear=000f0000 physical=000f0000
+> xp 20000 8
+physical=00020000: dd cc bb aa 00 00 00 00
+> x 400000 8
+linear=00400000 physical=00020000: dd cc bb aa 00 00 00 00
+> u
+0008:000f066c linear=000f066c physical=000f066c bytes=ac lodsb [esi]
+0008:000f066d linear=000f066d physical=000f066d bytes=84c0 test al,al
+0008:000f066f linear=000f066f physical=000f066f bytes=7407 je short 000f0678h
+0008:000f0671 linear=000f0671 physical=000f0671 bytes=66ba0204 mov dx,402h
+0008:000f0675 linear=000f0675 physical=000f0675 bytes=ee out dx,al
+0008:000f0676 linear=000f0676 physical=000f0676 bytes=ebf4 jmp short 000f066ch
+0008:000f0678 linear=000f0678 physical=000f0678 bytes=61 popad
+0008:000f0679 linear=000f0679 physical=000f0679 bytes=9d popfd
+> dev
+halted=false device_tick=867
+device register views deferred
+> help
+pos                    step and retired counts
+regs                   full CPU view [guest content]
+gdt | idt | ldt         descriptor tables
+tss                    task state [guest content]
+pt <linear>            page-table walk
+xlat <address>         selector/linear to physical
+xp <physical> [len]    physical hex dump [guest content]
+x <linear> [len]       linear hex dump [guest content]
+u [address] [n]        Intel disassembly [guest content]
+dev                    clock and halt summary
+step [n]               interpreter steps (REP iterations count separately)
+help                   this command list
+addresses: hex; p:hex physical, cs:hex cached, 0028:hex descriptor
+counts: decimal; dump <=4096 bytes, u <=256 instructions, step <=1000000

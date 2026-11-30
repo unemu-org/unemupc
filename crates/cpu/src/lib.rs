@@ -55,12 +55,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod debug;
 pub mod delivery;
 pub mod device_access;
 pub mod diagnostic;
 pub mod stop_report;
 pub mod x86jit_backend;
 
+pub use debug::{DebugMode, DebugRegisters};
 pub use delivery::{
     Delivery, DeliveryCounts, DeliveryKind, DeliveryLogError, DeliveryName, DeliveryRegisters,
 };
@@ -415,6 +417,27 @@ pub enum DmaAccess<T> {
 /// access, port/MMIO completion handshakes, the IRQ-injection contract (§5.2),
 /// and completed-step accounting for virtual time (§6).
 pub trait Cpu {
+    /// Read the complete legacy debug view without touching guest state.
+    /// Intel 80386 PRM §§2, 5, 6; see debugger.md §4. Unsupported backends
+    /// return `None`, rather than inventing descriptor or control state.
+    fn debug_registers(&self) -> Option<DebugRegisters> {
+        None
+    }
+
+    /// Peek physical RAM or ROM without A20 translation or device access.
+    /// `None` includes unmapped memory and MMIO; no bus read is performed.
+    /// See debugger.md §4 and Intel 80386 PRM §5.2 Page Translation.
+    fn debug_read_physical(&self, _address: u32) -> Option<u8> {
+        None
+    }
+
+    /// Whether exact debug steps can use the interpreter on this backend.
+    /// The caller must refuse stepping when false. No engine switch or
+    /// execution occurs here; see debugger.md §6.
+    fn debug_can_step(&self) -> bool {
+        false
+    }
+
     /// Raw x87 error level, independent of the board IRQ latch (Intel 80286
     /// and 80287 PRM, Part II, NPX Status Word, ES). See machine-config.md
     /// §Coprocessor controls. Backends without a coprocessor report false.

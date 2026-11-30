@@ -1,0 +1,34 @@
+> pos
+step=20000000 retired=18800473
+> regs
+mode=real bits=16 cpl=0 paging=false a20=true
+eax=00000000 ecx=0000054a edx=0000054a ebx=000020ee
+esp=00000890 ebp=00000896 esi=000008a0 edi=00000001
+eip=000021c1 eflags=00000246
+cs=05e3 base=00005e30 limit=0000ffff attr=009b unusable=false
+ds=00d9 base=00000d90 limit=0000ffff attr=0093 unusable=false
+es=1db7 base=0001db70 limit=0000ffff attr=0093 unusable=false
+ss=00d9 base=00000d90 limit=0000ffff attr=0093 unusable=false
+fs=0000 base=00000000 limit=0000ffff attr=0093 unusable=false
+gs=0000 base=00000000 limit=0000ffff attr=0093 unusable=false
+cr0=0000fff0 cr2=00000000 cr3=00000000 cr4=unavailable
+gdtr base=00000000 limit=0000
+idtr base=00000000 limit=03ff
+ldtr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
+tr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
+> gdt
+gdt base=00000000 limit=00000000 entries=0
+> pt 7c00
+linear=00007c00 paging=false
+physical=00007c00 page_bytes=0 rw=true user=true
+> xlat cs:0
+05e3:00000000 linear=00005e30 physical=00005e30
+> u
+05e3:000021c1 linear=00007ff1 physical=00007ff1 bytes=7407 je short 21cah
+05e3:000021c3 linear=00007ff3 physical=00007ff3 bytes=c746fa0300 mov word ptr [bp-6],3
+05e3:000021c8 linear=00007ff8 physical=00007ff8 bytes=eb58 jmp short 2222h
+05e3:000021ca linear=00007ffa physical=00007ffa bytes=89f0 mov ax,si
+05e3:000021cc linear=00007ffc physical=00007ffc bytes=e804fd call 1ed3h
+05e3:000021cf linear=00007fff physical=00007fff bytes=85c0 test ax,ax
+05e3:000021d1 linear=00008001 physical=00008001 bytes=750f jne short 21e2h
+05e3:000021d3 linear=00008003 physical=00008003 bytes=bb0400 mov bx,4

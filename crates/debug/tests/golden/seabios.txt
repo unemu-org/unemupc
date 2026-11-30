@@ -1,0 +1,41 @@
+> pos
+step=10000 retired=8570
+> regs
+mode=protected32 bits=32 cpl=0 paging=false a20=true
+eax=000f7b0a ecx=00006eb6 edx=00000000 ebx=00fb8bc0
+esp=00006f5c ebp=000073a0 esi=000edfaa edi=00fb90aa
+eip=000f18f1 eflags=00000016
+cs=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
+ds=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+es=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+ss=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+fs=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+gs=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+cr0=00000011 cr2=00000000 cr3=00000000 cr4=unavailable
+gdtr base=000f8b40 limit=0037
+idtr base=000f8b7e limit=0000
+ldtr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
+tr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
+> gdt
+gdt base=000f8b40 limit=00000037 entries=7
+selector=0000 type=reserved base=00000000 limit=00000000 dpl=0 present=false
+selector=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
+selector=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
+selector=0018 base=000f0000 limit=0000ffff attr=009b unusable=false
+selector=0020 base=00000000 limit=0000ffff attr=0093 unusable=false
+selector=0028 base=000f0000 limit=ffffffff attr=809b unusable=false
+selector=0030 base=00000000 limit=ffffffff attr=8093 unusable=false
+> pt f0000
+linear=000f0000 paging=false
+physical=000f0000 page_bytes=0 rw=true user=true
+> xlat cs:0
+0008:00000000 linear=00000000 physical=00000000
+> u
+0008:000f18f1 linear=000f18f1 physical=000f18f1 bytes=f3a4 rep movsb [edi],[esi]
+0008:000f18f3 linear=000f18f3 physical=000f18f3 bytes=89d8 mov eax,ebx
+0008:000f18f5 linear=000f18f5 physical=000f18f5 bytes=2dc0da0e00 sub eax,0edac0h
+0008:000f18fa linear=000f18fa physical=000f18fa bytes=83c410 add esp,10h
+0008:000f18fd linear=000f18fd physical=000f18fd bytes=bae0c90e00 mov edx,0ec9e0h
+0008:000f1902 linear=000f1902 physical=000f1902 bytes=81fa84ce0e00 cmp edx,0ece84h
+0008:000f1908 linear=000f1908 physical=000f1908 bytes=730b jae short 000f1915h
+0008:000f190a linear=000f190a physical=000f190a bytes=8b0a mov ecx,[edx]

@@ -1281,6 +1281,77 @@ fn reset_legacy_image() -> x86jit_core::legacy::LegacyCpuState {
 }
 
 impl Cpu for X86JitCpu {
+    fn debug_registers(&self) -> Option<crate::DebugRegisters> {
+        use crate::stop_report::{SegmentView, TableView};
+        use crate::DebugMode;
+        if self.vm.execution_profile() != ExecutionProfile::Machine {
+            return None;
+        }
+        let state = &self.cpu.cpu;
+        let legacy = &state.legacy;
+        let view = |selector, cache: x86jit_core::legacy::SegmentCache| SegmentView {
+            selector,
+            base: cache.base,
+            limit: cache.limit,
+            attributes: cache.attributes,
+            unusable: cache.unusable != 0,
+        };
+        let mode = if legacy.cr0 & 1 == 0 {
+            DebugMode::Real
+        } else if state.rflags() & (1 << 17) != 0 {
+            DebugMode::V86
+        } else if legacy.segments[0].attributes & 0x4000 != 0 {
+            DebugMode::Protected32
+        } else {
+            DebugMode::Protected16
+        };
+        Some(crate::DebugRegisters {
+            gpr: std::array::from_fn(|at| state.gpr[at] as u32),
+            eip: state.rip as u32,
+            eflags: state.rflags() as u32,
+            segments: std::array::from_fn(|index| {
+                let selectors = [state.cs, state.ds, state.es, state.ss, state.fs, state.gs];
+                view(selectors[index], legacy.segments[index])
+            }),
+            cr0: legacy.cr0,
+            cr2: legacy.cr2,
+            cr3: legacy.cr3,
+            cr4: None,
+            gdtr: TableView {
+                base: legacy.gdtr.base,
+                limit: legacy.gdtr.limit,
+            },
+            idtr: TableView {
+                base: legacy.idtr.base,
+                limit: legacy.idtr.limit,
+            },
+            ldtr: view(legacy.ldtr.selector, legacy.ldtr.cache),
+            tr: view(legacy.tr.selector, legacy.tr.cache),
+            cpl: legacy.cpl,
+            mode,
+            paging: legacy.cr0 & 0x8000_0000 != 0,
+            a20: self.cpu.a20_enabled(),
+            physical_bits: self.vm.cpu_model()?.profile().physical_bits,
+            descriptor_386: self.vm.cpu_model()? != CpuModel::I80286,
+        })
+    }
+
+    fn debug_read_physical(&self, address: u32) -> Option<u8> {
+        match self.dma_region_kind(address) {
+            Some(RegionKind::Ram | RegionKind::Rom) => {
+                let mut byte = [0];
+                self.vm.read_bytes(u64::from(address), &mut byte).ok()?;
+                Some(byte[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn debug_can_step(&self) -> bool {
+        self.vm.execution_profile() == ExecutionProfile::Machine
+            && self.engine() == CpuEngine::Interpreter
+    }
+
     fn numeric_error_pending(&self) -> bool {
         self.cpu.numeric_error_pending()
     }
@@ -3875,3 +3946,7 @@ mod engine_tests {
         assert_eq!(CpuEngine::from_name("JIT"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "debug_tests.rs"]
+mod debug_tests;

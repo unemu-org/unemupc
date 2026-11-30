@@ -6,6 +6,7 @@ members = [
     "crates/bus",
     "crates/chipset",
     "crates/cpu",
+    "crates/debug",
     "crates/machine",
     "crates/devices",
     "crates/video",
@@ -33,6 +34,7 @@ repository = "https://github.com/unemu-org/unemupc"
 publish = false
 
 [workspace.dependencies]
+iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "intel"] }
 unemupc = { path = "crates/unemupc", version = "0.0.5" }
 machine-view = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "de86256cfd9d88aeb48c0d5480fa2838f0c152b8" }
 unemu-test-core = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "de86256cfd9d88aeb48c0d5480fa2838f0c152b8" }

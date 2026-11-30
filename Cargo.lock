@@ -626,6 +626,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "debug"
+version = "0.0.5"
+dependencies = [
+ "assembly",
+ "cpu",
+ "iced-x86",
+ "machine",
+ "machine-file",
+ "thiserror 1.0.69",
+ "x86jit-cranelift",
+]
+
+[[package]]
 name = "device"
 version = "0.0.5"
 dependencies = [

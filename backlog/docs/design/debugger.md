@@ -1,7 +1,8 @@
 # Guest debugger
 
 A guest debugger for unemupc (upc-6q9). Status: **direction accepted** by the maintainer on
-2026-11-30 (decisions in § 13); nothing implemented yet. Grounded in unemupc `e08f19af` and x86jit `be1157ee`. Items marked *(to verify)*
+2026-11-30 (decisions in § 13); the read-only debug core and command interpreter
+are implemented (see § 2 and § 11). Grounded in unemupc `e08f19af` and x86jit `be1157ee`. Items marked *(to verify)*
 or *(to measure)* are not confirmed from code. Prior-art notes are from the tools'
 documentation as recalled, not re-read for this note.
 
@@ -23,10 +24,61 @@ documentation as recalled, not re-read for this note.
 
 ## 2. What exists today
 
+The `debug` crate (`pc` layer) is host-free: a `Debugger` accepts a line and a
+borrowed `Machine<C: Cpu>`, and returns a `Reply` with text, output class,
+success flag and `Position { steps, retired }`. It has no CLI or gdb adapter.
+`Cpu::debug_registers` exposes full 32-bit registers, EFLAGS, six loaded
+segment caches, control registers, descriptor-table registers, LDTR/TR,
+CPL, regime, paging, the physical address width and the descriptor format. Unsupported backends
+return `None`. The pinned CPU has **no CR4 state**; `regs` reports
+`cr4=unavailable`, never a fabricated value.
+
+`step [n]` runs `Machine::run_bounded(Some(now + 1))` repeatedly, keeping the
+normal scheduler, IRQ delivery and device completions. As with `--max-steps`,
+a REP iteration is a step and halted time counts separately from retirement.
+Stepping **requires `cpu.engine = "interpreter"`**: JIT-configured machines
+are refused before execution because the pin exposes no production engine
+switch. Read-only views work with either engine. Ordinary execution calls
+none of the new seam methods.
+
+The command set is `pos`, `regs`, `gdt`, `idt`, `ldt`, `tss`, `pt`, `xlat`,
+`xp`, `x`, `u`, `dev`, `step`, `help` (`help` gives syntax and bounds).
+Addresses are hexadecimal; lengths and counts are decimal. `u` defaults to
+cached CS:EIP, uses Intel syntax and obtains bitness from the mode or the
+selected descriptor's D bit. Numeric selectors walk the GDT/LDT; named
+segments use the loaded cache, retaining the real-mode reset/unreal base.
+Real mode retains the cached CS.D decoding width after PE clears; V86
+always decodes 16-bit code and uses paragraphs, but its IDT still contains
+protected-mode gates. Segmented disassembly wraps the next IP at the code
+width while checking each instruction's bytes against the segment limit.
+`dev` reports halt state and the device tick; detailed device registers are
+deferred.
+
+Physical inspection bypasses paging/A20 and refuses MMIO and holes. Linear
+inspection walks page tables without setting accessed/dirty bits or raising
+a guest exception, then applies physical bus width and A20 (also to page-table
+fetches). Page permissions are displayed, not enforced for debugger reads.
+The walker supports 4 KiB pages and, with an explicitly supplied CR4.PSE,
+4 MiB pages; the pinned 486 implements no CR4/PSE, so large-page entries on
+that backend yield a textual error. GDT/LDT limits, presence, expand-down
+bounds and segment D/B bits are checked. On an 80286, reserved descriptor
+bytes 6–7 do not contribute base/limit bits or G/D flags. GDT/LDT entries
+distinguish code/data segments, gates (target, parameter count, DPL and
+presence), and named LDT/TSS system descriptors. Task views decode 16/32-bit TSSes.
+
+Guest content is disabled by default. Execution failures show typed error
+kinds, CS:EIP and linear addresses without guest bytes; full error text is
+available only with the guest-content gate enabled. `regs`, `tss`, `xp`, `x`, `u` are
+classified as `GuestContent` and refused before reading unless
+`Debugger::set_guest_content(true)` was called. Structural commands remain
+available; failed dumps never return partial bytes. Tests and text goldens
+use only open firmware and project-owned programs.
+
+
 | Piece | Use for the debugger |
 | --- | --- |
 | Exact step caps: `Machine::run_bounded(cap)`, `--max-steps`, `--diag-at N` | Run to a position; a cap of now + 1 is a single step. A report at a cap changes nothing the guest sees (`assembly::diagnostic` tests) |
-| `MachineDiagnostic` (CPU, code trail, PIC, 8042, PIT, A20, CMOS, VGA, read without guest access) and the delivery log with retired stamps (`--trace-exceptions`) | Device views as they are; catching a vector. The CPU part has 16-bit register fields; the debugger needs full width |
+| `MachineDiagnostic` (CPU, code trail, PIC, 8042, PIT, A20, CMOS, VGA, read without guest access) and the delivery log with retired stamps (`--trace-exceptions`) | Device views as they are; catching a vector. The legacy CPU diagnostic keeps 16-bit fields; `Cpu::debug_registers` supplies the full-width debugger view |
 | x86jit `Vcpu::cpu` is public: CR0, CR2, CR3, GDTR, IDTR, LDTR, TR, six segment caches, CPL | Registers and descriptor caches with no new API |
 | x86jit `Vm::watch_range` / `take_dirty_ranges`: per-page write marks on physical pages, code pages included | Write watch with no new API; page granular, no writer |
 | x86jit `run_steps(1)`; `disasm::disassemble` (iced-x86, AT&T, 16/32-bit) | Stepping and our own disassembly |
@@ -74,7 +126,7 @@ Bochs' own debugger separates `lb`, `vb` and `pb` (linear, selector:offset, phys
 | Monitor addresses | `0x…` linear, `p:0x…` physical, `cs:0x…` through the cached segment, `0028:0x…` through a GDT or LDT walk (a shift by 4 in real and V86 mode) |
 | Monitor views | `regs` (mode, CPL, selectors with base, limit, rights), `gdt`, `idt`, `ldt`, `tss`, `pt ADDR` (the walk), `xlat ADDR` (selector:offset to linear to physical), `xp`, `pos` |
 
-The page walk is ours (two levels, 4 KiB pages); x86jit has no public non-mutating one.
+The page walk is ours (two levels, 4 KiB pages, and 4 MiB with explicit CR4.PSE); x86jit has no public non-mutating one.
 
 ## 5. Determinism as a feature
 
@@ -146,7 +198,8 @@ range out of in-process serving, so the access returns to the machine loop.
 
 | Piece | Home |
 | --- | --- |
-| Full-width registers, page walker, write-watch accessors | `cpu`: `X86JitCpu`, and `Cpu` methods with no-op defaults, as the delivery log has |
+| Full-width registers and physical peeks; later write-watch accessors | `cpu`: `X86JitCpu`, and `Cpu` methods with no-op defaults, as the delivery log has |
+| Non-mutating page/selector walks and Intel disassembly | `debug`, using the read-only CPU seam |
 | Debug core and command interpreter: no sockets, no host clock, text in and out | new `debug` crate, `pc` layer, beside the planned `profile` crate |
 | gdb adapter: `gdbstub`, our `Arch`, loopback listener | new `gdb` crate, `pc` layer, linked only by the programs |
 | `unemupc run --gdb ADDR [--gdb-at N]`, `--debug-script FILE` | `unemupc`: headless, one thread; the stub's blocking loop runs slices and polls the socket |
@@ -181,6 +234,12 @@ clock, so a retired interval from a profile is a `goto` target. Different by des
 profiler never moves a slice boundary and exports no bytes; the debugger does both.
 
 ## 11. Recommended first slice
+
+**Core status:** the positions, read-only seam, interpreter stepping, address
+translation and text commands described in § 2 are implemented. Open paging-ROM,
+SeaBIOS POST and FreeDOS boot text goldens cover the core. The gdb adapter,
+runner flags, breakpoints, watch log and batch front end below remain later work.
+
 
 "Set a write watchpoint on a page, see who writes, then disassemble that routine", on the
 current x86jit pin.
