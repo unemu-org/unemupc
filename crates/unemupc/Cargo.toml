@@ -13,7 +13,12 @@ description = "The standalone PC core command line and shared machine commands."
 layer = "pc"
 side = "core"
 
+[features]
+default = []
+gdb = ["dep:gdb"]
+
 [dependencies]
+gdb = { path = "../gdb", version = "0.0.5", optional = true }
 journal-files.workspace = true
 pc-harness = { path = "../pc-harness", version = "0.0.5" }
 machine-file.workspace = true

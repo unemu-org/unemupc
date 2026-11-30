@@ -174,6 +174,47 @@ pub fn load_named_machine(
     Ok(result?)
 }
 
+/// A local interactive session, reached at an exact machine step.
+#[cfg(feature = "gdb")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdbOptions {
+    pub address: std::net::SocketAddr,
+    pub at: u64,
+}
+
+/// Stepping needs the interpreter; override either source of the JIT choice
+/// before assembly, since the backend has no production runtime switch.
+#[cfg(feature = "gdb")]
+pub fn select_gdb_engine(
+    loaded: &mut machine_file::LoadedMachine,
+    requested: Option<assembly::CpuEngine>,
+    errors: &mut impl Write,
+) -> std::io::Result<()> {
+    if requested.unwrap_or(loaded.config.cpu.engine) == assembly::CpuEngine::Jit {
+        writeln!(
+            errors,
+            "gdb: selecting interpreter instead of jit for stepping"
+        )?;
+    }
+    loaded.config.cpu.engine = assembly::CpuEngine::Interpreter;
+    Ok(())
+}
+
+/// Run a prepared interpreter machine with a local interactive debugger.
+#[cfg(feature = "gdb")]
+pub fn run_machine_with_gdb(
+    loaded: machine_file::LoadedMachine,
+    limits: (u64, u64, Option<u64>, bool),
+    turbo: bool,
+    print: Option<&str>,
+    gdb: GdbOptions,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> anyhow::Result<u8> {
+    anyhow::ensure!(gdb.at <= limits.0, "--gdb-at exceeds --max-steps");
+    run_machine_inner(loaded, limits, turbo, print, Some(gdb), output, errors)
+}
+
 /// Run an already prepared machine. The caller owns host firmware lookup.
 pub fn run_machine(
     loaded: machine_file::LoadedMachine,
@@ -191,6 +232,27 @@ pub fn run_machine_with_turbo(
     limits: (u64, u64, Option<u64>, bool),
     turbo: bool,
     print: Option<&str>,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+) -> anyhow::Result<u8> {
+    run_machine_inner(
+        loaded,
+        limits,
+        turbo,
+        print,
+        #[cfg(feature = "gdb")]
+        None,
+        output,
+        errors,
+    )
+}
+
+fn run_machine_inner(
+    loaded: machine_file::LoadedMachine,
+    limits: (u64, u64, Option<u64>, bool),
+    turbo: bool,
+    print: Option<&str>,
+    #[cfg(feature = "gdb")] gdb: Option<GdbOptions>,
     output: &mut impl Write,
     errors: &mut impl Write,
 ) -> anyhow::Result<u8> {
@@ -249,8 +311,36 @@ pub fn run_machine_with_turbo(
         }
     }
     let policy = RunPolicy::natural(Some(max_steps), Some(idle_limit));
-    let result = match diag_at.filter(|at| *at <= max_steps) {
-        Some(at) => {
+    #[cfg(feature = "gdb")]
+    let debug_result = gdb
+        .map(|options| -> anyhow::Result<_> {
+            let listener = gdb::Listener::bind(options.address)?;
+            let outcome =
+                assembled.run_session(&RunPolicy::natural(Some(options.at), Some(idle_limit)));
+            if !matches!(outcome, Ok(machine::RunOutcome::RetiredCapReached)) {
+                return Ok(outcome);
+            }
+            writeln!(
+                errors,
+                "gdb: waiting on {} at step {} (guest content enabled)",
+                listener.local_addr()?,
+                options.at
+            )?;
+            errors.flush()?;
+            let end = listener.accept(&mut assembled, max_steps)?;
+            assembled.flush_persistence()?;
+            Ok(match end {
+                gdb::SessionEnd::Detached => assembled.run_session(&policy),
+                gdb::SessionEnd::Killed => Ok(machine::RunOutcome::RetiredCapReached),
+                gdb::SessionEnd::Stopped(outcome) => Ok(outcome),
+            })
+        })
+        .transpose()?;
+    #[cfg(not(feature = "gdb"))]
+    let debug_result: Option<Result<machine::RunOutcome, assembly::RunError>> = None;
+    let result = match (debug_result, diag_at.filter(|at| *at <= max_steps)) {
+        (Some(result), _) => result,
+        (None, Some(at)) => {
             assembled.machine.enable_code_trail();
             // Without a log the report says the deliveries were not recorded.
             let _ = assembled.enable_delivery_log();
@@ -262,7 +352,7 @@ pub fn run_machine_with_turbo(
                 other => other,
             }
         }
-        None => assembled.run_session(&policy),
+        (None, None) => assembled.run_session(&policy),
     };
     let result = result.and_then(|outcome| {
         if matches!(

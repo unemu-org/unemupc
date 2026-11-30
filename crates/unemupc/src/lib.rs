@@ -48,6 +48,9 @@ pub enum Command {
         /// `--jitdump [DIR]`: the directory of the jitdump file for host
         /// profilers (`.` when no directory follows the flag).
         jitdump: Option<PathBuf>,
+        /// Optional local guest debugger; available with the `gdb` feature.
+        #[cfg(feature = "gdb")]
+        gdb: Option<run::GdbOptions>,
         options: assembly::AssemblyOptions,
     },
 }
@@ -132,6 +135,8 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
         let mut turbo = false;
         let mut store = None;
         let mut jitdump = None;
+        #[cfg(feature = "gdb")]
+        let (mut gdb_address, mut gdb_at) = (None, None);
         let mut args = frontend[1..].iter().peekable();
         while let Some(arg) = args.next() {
             if *arg == "--jitdump" {
@@ -171,6 +176,19 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
                 Some("--store") if with_store && store.is_none() => {
                     store = Some(FirmwareStore::Root(PathBuf::from(value)))
                 }
+                #[cfg(feature = "gdb")]
+                Some("--gdb") if gdb_address.is_none() => {
+                    let address: std::net::SocketAddr = value
+                        .to_str()
+                        .and_then(|text| text.parse().ok())
+                        .ok_or("--gdb requires a loopback IP:PORT")?;
+                    if !address.ip().is_loopback() {
+                        return Err("--gdb requires a loopback IP:PORT");
+                    }
+                    gdb_address = Some(address);
+                }
+                #[cfg(feature = "gdb")]
+                Some("--gdb-at") if gdb_at.is_none() => gdb_at = Some(decimal(value)?),
                 Some("--machine") if path.is_none() => path = Some(PathBuf::from(value)),
                 Some("--max-steps") if max_steps.is_none() => max_steps = Some(decimal(value)?),
                 Some("--idle-limit") if idle_limit.is_none() => idle_limit = Some(decimal(value)?),
@@ -189,6 +207,10 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
                 _ => return Err("unknown or duplicate run option"),
             }
         }
+        #[cfg(feature = "gdb")]
+        if gdb_at.is_some() && gdb_address.is_none() {
+            return Err("--gdb-at requires --gdb");
+        }
         return Ok(Some(Command::Run {
             store: store.unwrap_or(FirmwareStore::Default),
             rom_dirs,
@@ -201,6 +223,11 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
             print,
             cpu_engine,
             jitdump,
+            #[cfg(feature = "gdb")]
+            gdb: gdb_address.map(|address| run::GdbOptions {
+                address,
+                at: gdb_at.unwrap_or(0),
+            }),
             options,
         }));
     }
@@ -256,16 +283,37 @@ pub fn execute_with_loader(
             print,
             cpu_engine,
             jitdump,
+            #[cfg(feature = "gdb")]
+            gdb,
             options,
         } => {
             let mut loaded = load(&path, options, &rom_dirs, errors).map_err(|e| line(&e))?;
             // A frontend's own loader gets the same JIT as the standalone one.
             loaded.jit_backend.get_or_insert_with(run::jit_backend);
+            #[cfg(feature = "gdb")]
+            let cpu_engine = if gdb.is_some() {
+                run::select_gdb_engine(&mut loaded, cpu_engine, errors)?;
+                None
+            } else {
+                cpu_engine
+            };
             if let Err(error) = run::select_cpu_engine(&mut loaded, cpu_engine) {
                 writeln!(errors, "{error}").map_err(|e| line(&e))?;
                 return Ok(2);
             }
             run::enable_jitdump(&loaded, jitdump.as_deref(), errors).map_err(|e| line(&e))?;
+            #[cfg(feature = "gdb")]
+            if let Some(gdb) = gdb {
+                return run::run_machine_with_gdb(
+                    loaded,
+                    (max_steps, idle_limit, diag_at, trace_exceptions),
+                    turbo,
+                    print.as_deref(),
+                    gdb,
+                    output,
+                    errors,
+                );
+            }
             run::run_machine_with_turbo(
                 loaded,
                 (max_steps, idle_limit, diag_at, trace_exceptions),
@@ -381,6 +429,9 @@ pub fn usage() -> String {
         ),
         FRONTEND_MACHINE_USAGE, JOURNAL_USAGE
     );
+    #[cfg(feature = "gdb")]
+    let text = text.replace("[--jitdump [DIR]]", "[--jitdump [DIR]] [--gdb ADDR [--gdb-at N]]")
+        + "         --gdb ADDR binds loopback only and waits at step N (default 0); interactive debugging enables guest content and selects the interpreter\n";
     text.replacen("       ", "usage: ", 1)
         .replace("unemu", "unemupc")
         .replace(" [--store DIR | --no-store]", "")
@@ -462,6 +513,8 @@ mod tests {
                 print: None,
                 cpu_engine: None,
                 jitdump: None,
+                #[cfg(feature = "gdb")]
+                gdb: None,
                 options: assembly::AssemblyOptions::default(),
             }
         );
@@ -493,6 +546,8 @@ mod tests {
                 print: Some("screen".into()),
                 cpu_engine: None,
                 jitdump: None,
+                #[cfg(feature = "gdb")]
+                gdb: None,
                 options: assembly::AssemblyOptions {
                     allow_unlisted_firmware: true
                 },

@@ -13,6 +13,7 @@ ignore = [
 allow = [
     "AGPL-3.0-or-later",
     "MIT",
+    "0BSD", # managed, used by gdbstub.
     "Apache-2.0",
     # Cranelift, regalloc2, target-lexicon and the wasmtime support crates
     # under the CPU core's opt-in JIT backend.

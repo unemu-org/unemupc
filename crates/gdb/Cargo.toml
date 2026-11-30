@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+[package]
+name = "gdb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Read-only loopback GDB remote adapter for the PC debugger."
+
+[package.metadata.unemu]
+layer = "pc"
+side = "core"
+
+[dependencies]
+gdbstub.workspace = true
+cpu.workspace = true
+machine.workspace = true
+debug = { path = "../debug", version = "0.0.5" }
+thiserror.workspace = true
+assembly.workspace = true
+
+[dev-dependencies]
+assembly = { workspace = true, features = ["test-support"] }

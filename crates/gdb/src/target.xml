@@ -1,0 +1,55 @@
+<?xml version="1.0"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!DOCTYPE target SYSTEM "gdb-target.dtd">
+<!-- eip is CS base + architectural IP offset, modulo 2^32. ip_off is the raw
+     offset, including in real mode and segmented protected code. No writes.
+     x87 slots are unavailable; the read-only CPU snapshot has no x87 state. -->
+<target version="1.0">
+  <architecture>i386</architecture>
+  <feature name="org.gnu.gdb.i386.core">
+    <reg name="eax" bitsize="32" type="uint32" regnum="0"/>
+    <reg name="ecx" bitsize="32" type="uint32" regnum="1"/>
+    <reg name="edx" bitsize="32" type="uint32" regnum="2"/>
+    <reg name="ebx" bitsize="32" type="uint32" regnum="3"/>
+    <reg name="esp" bitsize="32" type="data_ptr" regnum="4"/>
+    <reg name="ebp" bitsize="32" type="data_ptr" regnum="5"/>
+    <reg name="esi" bitsize="32" type="uint32" regnum="6"/>
+    <reg name="edi" bitsize="32" type="uint32" regnum="7"/>
+    <reg name="eip" bitsize="32" type="code_ptr" regnum="8"/>
+    <reg name="eflags" bitsize="32" type="uint32" regnum="9"/>
+    <reg name="cs" bitsize="32" type="uint32" regnum="10"/>
+    <reg name="ss" bitsize="32" type="uint32" regnum="11"/>
+    <reg name="ds" bitsize="32" type="uint32" regnum="12"/>
+    <reg name="es" bitsize="32" type="uint32" regnum="13"/>
+    <reg name="fs" bitsize="32" type="uint32" regnum="14"/>
+    <reg name="gs" bitsize="32" type="uint32" regnum="15"/>
+    <reg name="st0" bitsize="80" type="i387_ext" regnum="16"/>
+    <reg name="st1" bitsize="80" type="i387_ext" regnum="17"/>
+    <reg name="st2" bitsize="80" type="i387_ext" regnum="18"/>
+    <reg name="st3" bitsize="80" type="i387_ext" regnum="19"/>
+    <reg name="st4" bitsize="80" type="i387_ext" regnum="20"/>
+    <reg name="st5" bitsize="80" type="i387_ext" regnum="21"/>
+    <reg name="st6" bitsize="80" type="i387_ext" regnum="22"/>
+    <reg name="st7" bitsize="80" type="i387_ext" regnum="23"/>
+    <reg name="fctrl" bitsize="32" type="int" regnum="24"/>
+    <reg name="fstat" bitsize="32" type="int" regnum="25"/>
+    <reg name="ftag" bitsize="32" type="int" regnum="26"/>
+    <reg name="fiseg" bitsize="32" type="int" regnum="27"/>
+    <reg name="fioff" bitsize="32" type="int" regnum="28"/>
+    <reg name="foseg" bitsize="32" type="int" regnum="29"/>
+    <reg name="fooff" bitsize="32" type="int" regnum="30"/>
+    <reg name="fop" bitsize="32" type="int" regnum="31"/>
+  </feature>
+  <feature name="org.unemu.pc.system">
+    <reg name="cs_base" bitsize="32" type="uint32" regnum="32"/>
+    <reg name="ss_base" bitsize="32" type="uint32" regnum="33"/>
+    <reg name="ds_base" bitsize="32" type="uint32" regnum="34"/>
+    <reg name="es_base" bitsize="32" type="uint32" regnum="35"/>
+    <reg name="fs_base" bitsize="32" type="uint32" regnum="36"/>
+    <reg name="gs_base" bitsize="32" type="uint32" regnum="37"/>
+    <reg name="cr0" bitsize="32" type="uint32" regnum="38"/>
+    <reg name="cr2" bitsize="32" type="uint32" regnum="39"/>
+    <reg name="cr3" bitsize="32" type="uint32" regnum="40"/>
+    <reg name="ip_off" bitsize="32" type="uint32" regnum="41"/>
+  </feature>
+</target>

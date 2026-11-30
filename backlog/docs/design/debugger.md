@@ -2,7 +2,8 @@
 
 A guest debugger for unemupc (upc-6q9). Status: **direction accepted** by the maintainer on
 2026-11-30 (decisions in § 13); the read-only debug core and command interpreter
-are implemented (see § 2 and § 11). Grounded in unemupc `e08f19af` and x86jit `be1157ee`. Items marked *(to verify)*
+and the read-only GDB adapter are implemented (see § 2 and § 11). Grounded in
+unemupc `e08f19af` and x86jit `be1157ee`. Items marked *(to verify)*
 or *(to measure)* are not confirmed from code. Prior-art notes are from the tools'
 documentation as recalled, not re-read for this note.
 
@@ -26,7 +27,8 @@ documentation as recalled, not re-read for this note.
 
 The `debug` crate (`pc` layer) is host-free: a `Debugger` accepts a line and a
 borrowed `Machine<C: Cpu>`, and returns a `Reply` with text, output class,
-success flag and `Position { steps, retired }`. It has no CLI or gdb adapter.
+success flag and `Position { steps, retired }`. The optional `gdb` crate serves
+this core through a loopback RSP listener.
 `Cpu::debug_registers` exposes full 32-bit registers, EFLAGS, six loaded
 segment caches, control registers, descriptor-table registers, LDTR/TR,
 CPL, regime, paging, the physical address width and the descriptor format. Unsupported backends
@@ -160,8 +162,8 @@ The page walk is ours (two levels, 4 KiB pages, and 4 MiB with explicit CR4.PSE)
 ## 6. JIT interaction; what x86jit must expose
 
 Step budgets are exact on both engines, so `goto`, views and hashes work on the JIT. Stops
-that look at every instruction run on the interpreter: `--gdb` selects it unless
-`--cpu-engine jit` is given (the lockstep case). Results are identical. The interpreter has
+that look at every instruction run on the interpreter: `--gdb` selects it even when
+`--cpu-engine jit` is given. Results are identical. The interpreter has
 no embedder step hook; `run_steps(1)` is the primitive available, and slice 1 uses only that.
 
 Requests for x86jit, small and append-only, outside `CpuState` and `jit_abi`, filed and
@@ -237,8 +239,13 @@ profiler never moves a slice boundary and exports no bytes; the debugger does bo
 
 **Core status:** the positions, read-only seam, interpreter stepping, address
 translation and text commands described in § 2 are implemented. Open paging-ROM,
-SeaBIOS POST and FreeDOS boot text goldens cover the core. The gdb adapter,
-runner flags, breakpoints, watch log and batch front end below remain later work.
+SeaBIOS POST and FreeDOS boot text goldens cover the core. The `gdb` adapter and
+feature-gated runner flags implement read-only register/memory
+access, monitor commands, single-step, interrupt and linear Z0/Z1 breakpoints.
+Continue runs 4096-step slices without breakpoints and one-step caps while any
+breakpoint is armed. `--gdb` forces interpreter assembly for either JIT selection
+source. The feature remains off by default pending off-cost measurement.
+Watchpoints, the watch log, batch commands and reverse execution remain later work.
 
 
 "Set a write watchpoint on a page, see who writes, then disassemble that routine", on the

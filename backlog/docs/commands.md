@@ -65,6 +65,71 @@ as the assembled CPU reports them) to stderr. See
 version/about list only the PC core and its notices. Core release archives
 ship `unemupc` and `unemupc-view`.
 
+## Guest debugger
+
+Build the optional adapter with `cargo build --offline -p unemupc --features gdb`.
+The feature is off by default; without `--gdb` the ordinary runner is used.
+Start an open machine, then attach LLDB in another terminal:
+
+```sh
+cargo run --offline -p unemupc --features gdb -- run --machine machines/generic-486-seabios.toml --gdb 127.0.0.1:9000 --gdb-at 1000
+lldb
+(lldb) gdb-remote 127.0.0.1:9000
+(lldb) register read eip ip_off
+(lldb) process plugin packet monitor regs
+(lldb) process plugin packet monitor u
+(lldb) thread step-inst
+(lldb) continue
+```
+
+Where GDB is available:
+
+```text
+gdb
+(gdb) target remote 127.0.0.1:9000
+(gdb) p/x $eip
+(gdb) p/x $ip_off
+(gdb) monitor regs
+(gdb) monitor u
+(gdb) break *0x100000
+(gdb) stepi
+(gdb) continue
+```
+
+Only literal loopback IP addresses are accepted (`127.0.0.1:PORT` or
+`[::1]:PORT`); one client is served. `--gdb-at N` defaults to zero and must
+not exceed `--max-steps`. The machine runs normally to N, then waits stopped.
+`--gdb` selects the interpreter even if the machine file or `--cpu-engine`
+requests JIT, with one stderr line explaining the fallback. The selection
+happens before assembly; no CPU runtime engine switch is needed.
+
+Interactive sessions enable guest content: registers, bytes and disassembly
+are visible to the local client. The adapter refuses register and memory
+writes. Wire addresses and `eip` are **linear**, including in segmented code:
+`eip = CS base + offset` (modulo 2^32); `$ip_off` is the raw architectural
+offset. Loaded segment bases (`cs_base` through `gs_base`) and CR0/CR2/CR3
+are also exposed. The mandatory i386 x87 register slots report unavailable
+values (`xx`); the read-only CPU snapshot exposes no x87 state. SSE is not
+exposed. Client disassembly assumes i386; use `monitor u` for the correct
+16-bit decoding and selector context.
+
+`monitor` passes `pos`, `regs`, `gdt`, `idt`, `ldt`, `tss`, `pt`, `xlat`,
+`x`, `xp`, `u`, `dev` and `help` to the debug core. `step [N]` uses the same
+session runner as continue. Addresses are hex; counts are decimal. `monitor help` gives syntax. Memory reads walk page tables
+without setting accessed/dirty bits or raising guest faults; holes and MMIO
+return an RSP error. Z0/Z1 breakpoints compare linear PCs before executing,
+without patching guest memory. While any breakpoint is armed, continue uses
+one-step caps; otherwise it uses 4096-step slices and polls the socket between
+slices. Ctrl-C stops at the next polled instruction boundary, at most one
+slice after arrival. REP iterations and halted time keep the usual step
+coordinate. Z2–Z4 watchpoints and reverse execution are unsupported.
+Use `detach` to resume the ordinary run to its cap. Kill ends the run at the
+current position and closes the connection immediately: legacy `k` has no reply,
+so LLDB may print "failed to send k packet". Guest resets preserve the media
+session and continue through the ordinary reset lifecycle. `monitor step N`
+refuses a count above the remaining `--max-steps` budget. A natural stop or the
+maximum step cap exits the remote target.
+
 ## Viewing a machine
 
 ```sh
