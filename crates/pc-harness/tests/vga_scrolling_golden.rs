@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Synthetic VGA scrolling ROM: IBM VGA/XGA Technical Reference Manual,
 //! Graphics Modes, CRTC Start Address and Attribute Controller PEL Panning.
-//! Frame hashes pin x86jit 1566712d5acff1edccc4d7c2b269b0c78780e07f.
+//! Frame hashes pin x86jit 748581603857c348a02f9dc593949c930436231f.
 
 use assembly::{
     AssemblyOptions, DeviceId, ObservationPolicy, ObservationRequest, OutputKind, RunPolicy,
 };
 
-const CPU_REV: &str = "1566712d5acff1edccc4d7c2b269b0c78780e07f";
+const CPU_REV: &str = "748581603857c348a02f9dc593949c930436231f";
 
 #[path = "support/serving.rs"]
 mod serving;
