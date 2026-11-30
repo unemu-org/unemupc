@@ -350,6 +350,7 @@ pub fn run(args: &[OsString], output: &mut impl Write, errors: &mut impl Write) 
             run::load_machine(path, options, dirs, errors)
         })
     };
+    let _ = jitdump::report_lost(errors);
     match result {
         Ok(code) => code,
         Err(error) => {

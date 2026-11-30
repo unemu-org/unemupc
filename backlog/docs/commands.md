@@ -344,16 +344,16 @@ samply record --save-only -o freedos-jit.json.gz -- \
 
 `--jitdump [DIR]` on `unemupc run` and `unemupc-view` writes `jit-<pid>.dump`
 in `DIR` (default the current directory) and names the file on stderr. Each
-unit the JIT publishes gets one `JIT_CODE_LOAD` record (Linux perf's jitdump
-format), named `x86 block eip 0x0000e05b` or `x86 region eip 0x00403146`, so
-samply shows these names instead of anonymous addresses. The address is the
-guest instruction pointer the CPU core reports, which in segmented code is
-an offset in the code segment, not a linear address; the core reports no
-segment, regime or privilege level with a unit yet. The record's code bytes
-are zeros, always: a translation of commercial guest code never leaves the
-machine. With `--cpu-engine interpreter` the flag only warns: the
-interpreter compiles nothing, and its guest code stays anonymous in a host
-profile.
+unit the JIT publishes gets one `JIT_CODE_LOAD` record from x86jit's
+`Jitdump` writer (Linux perf's jitdump format), so samply shows guest names
+instead of anonymous addresses. Names carry the CPU mode (`real`, `bigreal`,
+`v86`, `pm16` or `pm32`), CPL (`r0` through `r3`), paging (`pg` when enabled)
+and the linear entry address, for example `pm32 r3 pg 0x00412f40`.
+The record's code bytes are zeros, always: a translation of commercial guest
+code never leaves the machine. With `--cpu-engine interpreter` the flag only
+warns: the interpreter compiles nothing, and its guest code stays anonymous
+in a host profile. At the end of a run, stderr reports any records the writer
+lost to a failed sink or a full queue; a loss-free run prints no loss warning.
 
 - samply on macOS finds the file when the profiled process opens it, so the
   program must be started by `samply record` (not attached with `-p`). The
@@ -363,8 +363,9 @@ profile.
   applies each load from its timestamp on, so a unit that reuses a released
   host range takes over the name from then on. The timestamps are the host's
   monotonic clock (`CLOCK_UPTIME_RAW` on macOS, `CLOCK_MONOTONIC` on Linux),
-  read on the thread that compiles, which may be the run thread; they never
-  reach the guest, so guest results are the same with the file or without it.
+  read by x86jit's `jitdump::monotonic_ns` on the thread that compiles,
+  which may be the run thread; they never reach the guest, so guest results
+  are the same with the file or without it.
 - The file grows by the total size of the host code the JIT compiles, since
   every record carries that many zero bytes, so long sessions can make it
   large. samply numbers the units by their running total of code size in 32

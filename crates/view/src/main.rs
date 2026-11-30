@@ -368,7 +368,9 @@ fn main() -> std::process::ExitCode {
             return 2.into();
         }
     };
-    match run(args) {
+    let result = run(args);
+    let _ = unemupc::jitdump::report_lost(&mut std::io::stderr());
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error:#}");

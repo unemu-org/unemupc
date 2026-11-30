@@ -396,3 +396,51 @@ fn shared_loader_preserves_machine_config_cards_firmware_policy_and_name() {
         (original_code, original_out, original_errors)
     );
 }
+
+/// A failed profiler sink loses records without interrupting the guest run.
+#[cfg(unix)]
+#[test]
+fn jitdump_reports_lost_records_after_sink_failure() {
+    let (Some(_), Some(_)) = (
+        fixtures::fixture("seabios/bios-1.17.0-isa.bin"),
+        fixtures::fixture("seabios/build/vgabios-1.17.0-stdvga.bin"),
+    ) else {
+        return;
+    };
+    let files = Files::new(&[0xF4]);
+    let machine =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../machines/generic-486-seabios.toml");
+    // The header fits under the file limit, but subsequent loads exhaust it.
+    // Ignoring SIGXFSZ lets the writer handle the resulting I/O error.
+    let run = Command::new("bash")
+        .args([
+            "-c",
+            "trap '' XFSZ; ulimit -f 1 || exit; exec \"$@\"",
+            "jitdump-limit",
+            env!("CARGO_BIN_EXE_unemupc"),
+            "run",
+            "--machine",
+        ])
+        .arg(machine)
+        .args([
+            "--max-steps",
+            "24000000",
+            "--cpu-engine",
+            "jit",
+            "--jitdump",
+        ])
+        .arg(&files.0)
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(0), "{run:?}");
+    let count = stderr(&run)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("warning: jitdump lost ")?
+                .strip_suffix(" records")?
+                .parse::<u64>()
+                .ok()
+        })
+        .expect("the run must report dropped profiler records on stderr");
+    assert!(count > 0);
+}
