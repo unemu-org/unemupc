@@ -1022,14 +1022,17 @@ every poll. At its start the guest writes the VGA sequencer and graphics
 controller once (map mask 0Fh, memory mode 0Ah, graphics miscellaneous 05h)
 while DISPI is enabled, which changes nothing on the screen. The game is
 CPU-bound: no halted time, 90% of the instructions in ring 3, and the run
-slices end mostly in one 16-bit code segment (selector 3D7h, linear
+slices end mostly in one code segment (selector 3D7h, linear
 80141EFEh–80141F84h). PIT accesses run at about 3,700 per guest second
 (224 thousand in the game's measured step), the guest reading the timer.
 On this code the JIT is no faster than the interpreter (22.5 against 24.2
 M instr/s), while in the 32-bit ring-0 loop of the Doom95 stall it runs six
-times faster (101 against 17 M instr/s). INFERRED: the time goes to 16-bit
-protected-mode code in the display path (a 16-bit selector in the shared
-arena), which the JIT does not compile. Unthrottled, both engines run the
+times faster (101 against 17 M instr/s). MEASURED with the segment census on
+x86jit `7e571aed`, the gameplay step alone (two runs stopped before and after
+it, differenced): 97% of its instructions run in paged 32-bit protected mode
+at CPL 3 on code and data segments with a non-zero base, 1.3% in 16-bit
+protected mode, and none of the ring-3 code runs compiled, so the JIT
+interprets the game as the interpreter does. Unthrottled, both engines run the
 game faster than its own clock (137–148%). About 85% of real time and 12
 frames a second were observed by the maintainer in the viewer on the JIT,
 which paces to the host clock and presents every frame; that figure is not
