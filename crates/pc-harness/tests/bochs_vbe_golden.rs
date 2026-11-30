@@ -18,7 +18,7 @@ use video::{Frame, PixelFormat};
 #[path = "support/speed.rs"]
 mod speed;
 
-const CPU_REV: &str = "86501c971de1971f42eee84391b0cea35b4595e7";
+const CPU_REV: &str = "be1157ee01ea589733f6db5f7324a39c3c54fe83";
 const LFB32: &[u8] = include_bytes!("fixtures/bochs-vbe-lfb32.bin");
 const LFB16: &[u8] = include_bytes!("fixtures/bochs-vbe-lfb16.bin");
 const SPEED_RAM: &[u8] = include_bytes!("fixtures/bochs-vbe-speed-ram.bin");
