@@ -54,7 +54,7 @@ pub(super) fn check_machine(
 /// to the jitdump file.
 pub fn jit_backend() -> assembly::JitBackendFactory {
     assembly::JitBackendFactory(|| {
-        let backend = x86jit_cranelift::JitBackend::new();
+        let backend = pc_harness::jit_backend();
         crate::jitdump::attach(&backend);
         Box::new(backend)
     })

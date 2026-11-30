@@ -903,6 +903,12 @@ blocks compiled under the JIT). The JIT's compile thread is the one accepted
 host thread in the execution path; it belongs to the supplied backend, and the
 core adds no thread of its own.
 
+The shared host constructor `pc_harness::jit_backend` pins Cranelift
+`OptLevel::None` and one compile worker: measured EWJ gameplay throughput rose
+from 48.9 to 58.3 million retired instructions/s (+19%), while stage-4 Windows 95
+boot and the DOOM demo stayed within noise. These code-generator settings are
+guest-invisible and are shared by both programs and every JIT test/example.
+
 The 80286 refuses `"jit"` with a positioned `cpu.engine` diagnostic
 (``board "ibm-5170" cpu engine jit needs an 80386 or newer; the 80286 runs only
 on the interpreter``): the JIT compiles only flat 32-bit code, which an 80286

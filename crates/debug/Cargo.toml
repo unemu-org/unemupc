@@ -22,4 +22,4 @@ thiserror.workspace = true
 [dev-dependencies]
 assembly = { workspace = true, features = ["test-support"] }
 machine-file = { workspace = true, features = ["test-support"] }
-x86jit-cranelift.workspace = true
+pc-harness = { path = "../pc-harness", version = "0.0.5" }

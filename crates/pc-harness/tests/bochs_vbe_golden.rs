@@ -27,7 +27,7 @@ const SPEED_BANK: &[u8] = include_bytes!("fixtures/bochs-vbe-speed-bank.bin");
 const WINDOW: &[u8] = include_bytes!("fixtures/bochs-vbe-window.bin");
 
 fn cranelift() -> JitBackendFactory {
-    JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()))
+    JitBackendFactory(|| Box::new(pc_harness::jit_backend()))
 }
 
 fn config(rom: &[u8], engine: CpuEngine) -> MachineConfig {

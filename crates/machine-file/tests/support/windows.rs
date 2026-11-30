@@ -911,7 +911,7 @@ fn assemble_stage(
         routes,
         ..Default::default()
     };
-    let backend = assembly::JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()));
+    let backend = assembly::JitBackendFactory(|| Box::new(pc_harness::jit_backend()));
     let mut assembled = assembly::assemble_mounted_with_jit(
         &config,
         &policy,

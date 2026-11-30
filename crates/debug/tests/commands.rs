@@ -354,9 +354,7 @@ fn jit_configured_machine_refuses_stepping_before_any_guest_effect() {
             allow_unlisted_firmware: true,
         },
         std::rc::Rc::new(assembly::InlineMount),
-        Some(JitBackendFactory(|| {
-            Box::new(x86jit_cranelift::JitBackend::new())
-        })),
+        Some(JitBackendFactory(|| Box::new(pc_harness::jit_backend()))),
     )
     .unwrap();
     let before = rig.machine.cpu().debug_registers();

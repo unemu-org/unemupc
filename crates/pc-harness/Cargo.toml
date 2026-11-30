@@ -28,15 +28,16 @@ chipset.workspace = true
 machine.workspace = true
 devices.workspace = true
 video.workspace = true
+# Host-side backend configuration shared by the programs and their tests.
+x86jit-cranelift.workspace = true
 
 [dev-dependencies]
 bus.workspace = true
 testkit.workspace = true
 toml.workspace = true
+x86jit-core.workspace = true
 # The goldens that boot a shipped machine file load it the way the command
 # line does.
 machine-file = { workspace = true, features = ["test-support"] }
 machine = { workspace = true, features = ["reference-scheduler"] }
 assembly = { workspace = true, features = ["reference-scheduler", "test-support"] }
-# The JIT backend a host program supplies, for the framebuffer speed check.
-x86jit-cranelift.workspace = true

@@ -9,7 +9,7 @@ use cpu::{Cpu, CpuReg, CpuStepStop, CpuStop, StepRunOptions, X86JitCpu};
 use std::path::{Path, PathBuf};
 
 fn cranelift() -> JitBackendFactory {
-    JitBackendFactory(|| Box::new(x86jit_cranelift::JitBackend::new()))
+    JitBackendFactory(|| Box::new(pc_harness::jit_backend()))
 }
 
 fn repository() -> PathBuf {

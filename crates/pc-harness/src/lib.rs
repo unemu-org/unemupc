@@ -39,6 +39,16 @@ use machine_file::assemble_with_observation;
 use std::collections::BTreeMap;
 use video::{render_text_mode, Frame, TextGrid, TextModeState};
 
+/// The host JIT backend shared by the programs, tests and examples.
+///
+/// No mid-end optimization and one compile worker improved measured EWJ
+/// throughput without changing guest results; boot and DOOM stayed within noise.
+/// See `backlog/docs/design/machine-files.md` §CPU engine.
+pub fn jit_backend() -> x86jit_cranelift::JitBackend {
+    x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None)
+        .with_compile_workers(1)
+}
+
 /// Consecutive halted PIT clocks with no interrupt before the boot machine
 /// declares the timer quiescent and stops (§5). The boot guest masks IRQ0 after
 /// the fifth marker; from then on no serviceable interrupt appears, so the
