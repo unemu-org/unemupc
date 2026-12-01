@@ -20,7 +20,10 @@
 //!   creations and retentions are removed under the lock and the directory is
 //!   synchronized.
 //! - **Appends and cuts** go to the open journal file; `sync` is
-//!   `File::sync_all` (`F_FULLFSYNC` on Apple targets).
+//!   `File::sync_all` (`F_FULLFSYNC` on Apple targets). Path mounts coalesce
+//!   command syncs on a host worker; generation close, recovery, replacement,
+//!   truncation, eject/session close and Drop retain full barriers. Contract
+//!   records without a sync handle retain synchronous commands.
 //! - **A replacement** (retention) is written to `FILE.retain-N.tmp` with the
 //!   journal's exact permission bits, synchronized, renamed over the journal
 //!   and made durable with a directory sync.
@@ -344,6 +347,8 @@ pub(crate) struct ToolFilesystem {
     io: Rc<RefCell<dyn ToolIo>>,
     path: PathBuf,
     pending: RefCell<Option<(PathBuf, File)>>,
+    sync_target: Option<crate::durability::SyncTarget>,
+    sync_file: RefCell<Option<File>>,
 }
 impl ToolFilesystem {
     pub(crate) fn new(io: Rc<RefCell<dyn ToolIo>>, path: PathBuf) -> Self {
@@ -351,7 +356,17 @@ impl ToolFilesystem {
             io,
             path,
             pending: RefCell::new(None),
+            sync_target: None,
+            sync_file: RefCell::new(None),
         }
+    }
+
+    pub(crate) fn with_sync_target(
+        mut self,
+        target: Option<crate::durability::SyncTarget>,
+    ) -> Self {
+        self.sync_target = target;
+        self
     }
 }
 impl Drop for ToolFilesystem {
@@ -387,13 +402,21 @@ impl HostOps for ToolFilesystem {
             .borrow_mut()
             .take()
             .ok_or_else(|| io::Error::other("no temporary"))?;
+        if self.sync_target.is_some() {
+            *self.sync_file.borrow_mut() = Some(file.try_clone()?);
+        }
         Ok(Box::new(ToolFile {
             file,
             io: self.io.clone(),
         }))
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.io.borrow_mut().publish_temporary(from, to, true)
+        self.io.borrow_mut().publish_temporary(from, to, true)?;
+        if let (Some(target), Some(file)) = (&self.sync_target, self.sync_file.borrow_mut().take())
+        {
+            target.install(file);
+        }
+        Ok(())
     }
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
         self.io.borrow_mut().sync(
@@ -587,6 +610,77 @@ impl HostOps for JournalFilesystem {
             ),
         };
         Ok(journal_io(file))
+    }
+}
+
+/// Capture descriptors before publication, including files whose creation mode
+/// forbids reopening. The record's stable lock covers every target switch.
+pub(crate) struct SyncFilesystem {
+    target: crate::durability::SyncTarget,
+    pending: RefCell<Option<File>>,
+}
+impl SyncFilesystem {
+    pub(crate) fn new(target: crate::durability::SyncTarget) -> Self {
+        Self {
+            target,
+            pending: RefCell::new(None),
+        }
+    }
+    fn published(&self) {
+        if let Some(file) = self.pending.borrow_mut().take() {
+            self.target.install(file);
+        }
+    }
+}
+impl HostOps for SyncFilesystem {
+    fn lock(&self, path: &Path, shared: bool) -> io::Result<Box<dyn std::any::Any>> {
+        JournalFilesystem.lock(path, shared)
+    }
+    fn open(&self, path: &Path, write: bool) -> io::Result<Box<dyn FileIo>> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("record must be a regular file"));
+        }
+        self.target.install(file.try_clone()?);
+        Ok(journal_io(Box::new(file)))
+    }
+    fn create_new(
+        &self,
+        path: &Path,
+        permissions: Option<&Permissions>,
+    ) -> io::Result<Box<dyn FileIo>> {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(permissions.map_or(0o666, |p| p.mode() & 0o7777));
+        }
+        #[cfg(not(unix))]
+        let _ = permissions;
+        let file = options.open(path)?;
+        *self.pending.borrow_mut() = Some(file.try_clone()?);
+        Ok(journal_io(Box::new(file)))
+    }
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::hard_link(from, to)?;
+        self.published();
+        Ok(())
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        std::fs::rename(from, to)?;
+        self.published();
+        Ok(())
+    }
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        JournalFilesystem.sync_directory(path)
     }
 }
 

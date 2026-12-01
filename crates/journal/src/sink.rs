@@ -9,12 +9,13 @@
 //!
 //! The journal is kept in one record of the contract (`unemu_core_api::Record`,
 //! core-contract.md §12.5): it reads the record, appends the frames of a
-//! command and synchronizes once per command/end, cuts an invalid tail at mount,
+//! command and requests durability at command completion, cuts an invalid tail at mount,
 //! creates a new journal by committing a replacement that holds only the header,
 //! and rewrites retained history through a verified replacement. It opens no
 //! file. File publication, paths and locking belong to the host adapter.
 //! Tests measure ordering and recovery; physical durability assumes honest barriers.
 
+use crate::durability::{DeferredSync, SyncProgress};
 use crate::scan::scan_record;
 use crate::store::{io_error, Cursor};
 use crate::{
@@ -48,6 +49,7 @@ pub struct SinkFailure {
 pub struct SinkStatus(
     Rc<RefCell<Option<SinkFailure>>>,
     Rc<RefCell<Option<MaintenanceFailure>>>,
+    Rc<RefCell<Option<Rc<dyn SyncProgress>>>>,
 );
 
 /// Retention failure after the guest generation was already synchronized.
@@ -75,10 +77,18 @@ impl SinkStatus {
     }
 
     pub fn failure(&self) -> Option<SinkFailure> {
+        if let Some(progress) = self.2.borrow().as_ref() {
+            if let Some(failure) = progress.snapshot().1 {
+                self.0.borrow_mut().get_or_insert(failure);
+            }
+        }
         self.0.borrow().clone()
     }
 
-    fn latch(&self, failure: SinkFailure) -> SinkFailure {
+    /// Retain the first failure, including its confirmed sequence.
+    pub fn latch(&self, failure: SinkFailure) -> SinkFailure {
+        // A worker may have failed after the command's initial status check.
+        self.failure();
         self.0.borrow_mut().get_or_insert(failure).clone()
     }
 }
@@ -100,11 +110,13 @@ pub enum OpenError {
 /// The assembly adapter supplies in-range LBAs in controller transfer order.
 /// Duplicate LBAs use their last bytes and last occurrence order; out-of-range
 /// batches are ignored in full, matching the volatile media contract.
-/// `finish` consumes the session; dropping without it only releases handles,
+/// `finish` consumes the session; dropping without it drains durability and releases handles,
 /// leaving complete commands to be recovered on the next mount. Retention runs
 /// only after a synchronized close, under the same stable lock.
 pub struct JournalMedia {
     image: SparseOverlay,
+    // Drain and join before the record releases its stable lock.
+    durability: Option<Box<dyn DeferredSync>>,
     record: Box<dyn contract::Record>,
     status: SinkStatus,
     sequence: u64,
@@ -117,6 +129,29 @@ pub struct JournalMedia {
 }
 
 impl JournalMedia {
+    /// Enable host-only background command syncs after synchronous mount/recovery.
+    /// Records without this optional capability keep synchronous command barriers.
+    pub fn with_deferred_sync(
+        mut self,
+        handle: Box<dyn DeferredSync>,
+    ) -> Result<Self, SinkFailure> {
+        self.durability_barrier()?;
+        self.confirmed = self.confirmed_sequence();
+        drop(self.durability.take());
+        handle.reset(self.confirmed);
+        *self.status.2.borrow_mut() = Some(handle.progress());
+        self.durability = Some(handle);
+        Ok(self)
+    }
+
+    /// Drain all requested command durability before destructive host operations.
+    pub fn durability_barrier(&self) -> Result<(), SinkFailure> {
+        if let Some(worker) = &self.durability {
+            worker.drain();
+        }
+        self.status.failure().map_or(Ok(()), Err)
+    }
+
     /// Update the positive retention policy before execution.
     pub fn set_retention_policy(&mut self, keep: u32) {
         self.keep_generations = keep.max(1);
@@ -292,6 +327,7 @@ impl JournalMedia {
         sequence.checked_add(1).ok_or(Error::IntegerExhausted)?;
         Ok(Self {
             image,
+            durability: None,
             record,
             status,
             sequence,
@@ -319,7 +355,11 @@ impl JournalMedia {
 
     /// The last command confirmed by a successful barrier.
     pub fn confirmed_sequence(&self) -> u64 {
-        self.confirmed
+        self.status
+            .2
+            .borrow()
+            .as_ref()
+            .map_or(self.confirmed, |p| p.snapshot().0)
     }
 
     /// Original read-only recovery evidence, including discarded byte count and
@@ -468,6 +508,7 @@ impl JournalMedia {
         reason: ClosingReason,
         replace: &mut ReplaceRecord<'a>,
     ) -> Result<(), SinkFailure> {
+        self.durability_barrier()?;
         if let Err(error) = self.base.check_unchanged() {
             return Err(self.status.latch(self.failure("base changed", error)));
         }
@@ -507,6 +548,7 @@ impl JournalMedia {
         if self.status.failure().is_some() {
             return Ok(());
         }
+        self.durability_barrier()?;
         // A failed temporary-write rollback poisons the record before commit too.
         let uncertain = Cell::new(false);
         let storage_error = |error: contract::Error| {
@@ -661,6 +703,9 @@ impl JournalMedia {
                 .rev()
                 .find(|g| g.commands != 0)
                 .map_or(0, |g| g.last_sequence - 1);
+            if let Some(worker) = &self.durability {
+                worker.reset(self.confirmed);
+            }
             self.closed_count = check.report.generations.len();
             committed.map_err(storage_error)
         })();
@@ -679,7 +724,7 @@ impl JournalMedia {
                 let failure = MaintenanceFailure {
                     uncertain: uncertain.get(),
                     message: error.to_string(),
-                    last_confirmed_sequence: self.confirmed,
+                    last_confirmed_sequence: self.confirmed_sequence(),
                 };
                 *self.status.1.borrow_mut() = Some(failure.clone());
                 let host = self.failure("retention", failure);
@@ -723,6 +768,13 @@ impl JournalMedia {
     }
 
     fn sync(&mut self, command: bool) -> Result<(), SinkFailure> {
+        if command {
+            if let Some(worker) = &self.durability {
+                worker.request(self.sequence);
+                return self.status.failure().map_or(Ok(()), Err);
+            }
+        }
+        self.durability_barrier()?;
         self.record
             .sync()
             .map_err(|e| self.failure("command/end sync", e))?;
@@ -736,7 +788,7 @@ impl JournalMedia {
         SinkFailure {
             operation,
             message: error.to_string(),
-            last_confirmed_sequence: self.confirmed,
+            last_confirmed_sequence: self.confirmed_sequence(),
         }
     }
 }

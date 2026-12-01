@@ -34,3 +34,7 @@ mod session;
 
 pub mod create;
 pub mod layer;
+
+mod durability;
+#[cfg(test)]
+mod durability_tests;

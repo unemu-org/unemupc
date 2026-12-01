@@ -21,6 +21,9 @@ pub use scan::{
     Tip, VerificationReport,
 };
 
+mod durability;
+pub use durability::{DeferredSync, SyncProgress};
+
 mod sink;
 mod store;
 pub use sink::{

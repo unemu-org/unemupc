@@ -9,7 +9,7 @@
 //!
 //! The journal is kept in one record of the contract (`unemu_core_api::Record`,
 //! core-contract.md §12.5): it reads the record, appends the frames of a
-//! command and synchronizes once per command/end, cuts an invalid tail at mount,
+//! command and requests background durability at completion, cuts an invalid tail at mount,
 //! creates a new journal by committing a replacement that holds only the header,
 //! and rewrites retained history through a verified replacement. It opens no
 //! file. The journal file on the host, with its stable `FILE.lock`, its
@@ -57,6 +57,7 @@ pub struct JournalMedia {
     inner: journal::JournalMedia,
     file: Option<Rc<RefCell<FileRecord>>>,
     path: std::path::PathBuf,
+    sync_target: Option<crate::durability::SyncTarget>,
     #[cfg(feature = "test-support")]
     retention_failure: Option<&'static str>,
 }
@@ -79,6 +80,7 @@ impl JournalMedia {
             inner,
             file,
             path: Default::default(),
+            sync_target: None,
             #[cfg(feature = "test-support")]
             retention_failure: None,
         }
@@ -255,15 +257,53 @@ impl JournalMedia {
         lock: Option<unemu_core_files::PathLock>,
         metadata: Option<&std::fs::Metadata>,
     ) -> Result<Self, OpenError> {
-        Self::open_path_with(
+        Self::open_path_with_sync_worker(
             path,
             base,
             geometry_length,
             status,
             lock,
             metadata,
-            Rc::new(crate::journal_file::JournalFilesystem),
+            crate::durability::BackgroundSync::start,
         )
+    }
+
+    fn open_path_with_sync_worker(
+        path: &Path,
+        base: &VerifiedBase,
+        geometry_length: u64,
+        status: SinkStatus,
+        lock: Option<unemu_core_files::PathLock>,
+        metadata: Option<&std::fs::Metadata>,
+        start: impl FnOnce(
+            Box<dyn crate::durability::SyncHandle>,
+            u64,
+        ) -> std::io::Result<crate::durability::BackgroundSync>,
+    ) -> Result<Self, OpenError> {
+        let target = crate::durability::SyncTarget::default();
+        let mut media = Self::open_path_with(
+            path,
+            base,
+            geometry_length,
+            status,
+            lock,
+            metadata,
+            Rc::new(crate::journal_file::SyncFilesystem::new(target.clone())),
+        )?;
+        let worker =
+            start(Box::new(target.clone()), media.inner.confirmed_sequence()).map_err(|error| {
+                OpenError::Host(latch(
+                    &media.inner.status(),
+                    SinkFailure {
+                        operation: "start sync worker",
+                        message: error.to_string(),
+                        last_confirmed_sequence: media.inner.confirmed_sequence(),
+                    },
+                ))
+            })?;
+        media.inner = media.inner.with_deferred_sync(Box::new(worker))?;
+        media.sync_target = Some(target);
+        Ok(media)
     }
 
     fn open_path_with(
@@ -478,7 +518,8 @@ impl JournalMedia {
         io: Rc<RefCell<dyn ToolIo>>,
     ) -> Result<(), SinkFailure> {
         let file = self.file.clone();
-        let fs = ToolFilesystem::new(io, self.path.clone());
+        let fs =
+            ToolFilesystem::new(io, self.path.clone()).with_sync_target(self.sync_target.clone());
         self.inner.close_with(reason, &mut |record| match &file {
             Some(file) => journal_replacement(file.borrow_mut().replace_with(&fs)),
             None => record.replace(),
@@ -487,7 +528,8 @@ impl JournalMedia {
     #[cfg(test)]
     fn prune_with(&mut self, io: Rc<RefCell<dyn ToolIo>>) -> Result<(), SinkFailure> {
         let file = self.file.clone();
-        let fs = ToolFilesystem::new(io, self.path.clone());
+        let fs =
+            ToolFilesystem::new(io, self.path.clone()).with_sync_target(self.sync_target.clone());
         self.inner.prune_with(&mut |record| match &file {
             Some(file) => journal_replacement(file.borrow_mut().replace_with(&fs)),
             None => record.replace(),
@@ -496,8 +538,7 @@ impl JournalMedia {
 }
 
 fn latch(status: &SinkStatus, failure: SinkFailure) -> SinkFailure {
-    status.latch_host_error(failure.operation, failure.message.clone());
-    status.failure().unwrap_or(failure)
+    status.latch(failure)
 }
 
 struct SharedRecord(Rc<RefCell<FileRecord>>);

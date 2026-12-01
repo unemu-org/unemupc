@@ -2221,6 +2221,7 @@ fn acknowledged_command_after_retention_survives_drop_without_close() {
         .unwrap();
     disk.write_batch(&[(0, [0xCE; 512])]);
     assert!(disk.status().failure().is_none());
+    disk.durability_barrier().unwrap();
     let confirmed = disk.confirmed_sequence();
     drop(disk);
     let disk = real_mount(&path).unwrap();
@@ -2736,4 +2737,83 @@ fn shared_creation_header_sync_failure_keeps_the_original_stage_text() {
     );
     assert!(!path.exists());
     real_mount(&path).unwrap().finish().unwrap();
+}
+
+#[test]
+fn sync_worker_start_failure_preserves_the_recovered_confirmed_sequence() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let mut media = real_mount(&path).unwrap();
+    media.write_batch(&batch(9));
+    media.durability_barrier().unwrap();
+    let confirmed = media.confirmed_sequence();
+    assert!(confirmed > 0);
+    drop(media);
+    let (started, starting) = std::sync::mpsc::channel();
+    let (release, failure) = std::sync::mpsc::channel();
+    let controller = std::thread::spawn(move || {
+        assert_eq!(starting.recv().unwrap(), confirmed);
+        release
+            .send(io::Error::other("injected worker spawn failure"))
+            .unwrap();
+    });
+    let status = SinkStatus::default();
+    let result = JournalMedia::open_path_with_sync_worker(
+        &path,
+        &VerifiedBase::from_bytes(&[0; 2 * SECTOR_LEN]).unwrap(),
+        (2 * SECTOR_LEN) as u64,
+        status.clone(),
+        None,
+        None,
+        |_, recovered| {
+            started.send(recovered).unwrap();
+            Err(failure.recv().unwrap())
+        },
+    );
+    controller.join().unwrap();
+    let OpenError::Host(error) = result.err().unwrap() else {
+        panic!("expected a host startup failure");
+    };
+    assert_eq!(error.operation, "start sync worker");
+    assert_eq!(error.message, "injected worker spawn failure");
+    assert_eq!(error.last_confirmed_sequence, confirmed);
+    assert_eq!(status.failure().unwrap(), error);
+    let reopened = real_mount(&path).unwrap();
+    assert_image(&reopened, 9);
+    assert_eq!(
+        reopened.mount_report().generations.last().unwrap().reason,
+        ClosingReason::Recovered
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn background_sync_descriptor_switches_to_the_published_retention_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = TempDir::new();
+    let path = dir.journal();
+    five_generations(&path);
+    let mut disk = real_mount(&path).unwrap().with_retention(2);
+    let target = disk.sync_target.as_ref().unwrap().clone();
+    let old = target.file().unwrap();
+    disk.prune_with(Rc::new(RefCell::new(RetentionIo::default())))
+        .unwrap();
+    let published = std::fs::metadata(&path).unwrap();
+    let current = target.file().unwrap().metadata().unwrap();
+    assert_ne!(old.metadata().unwrap().ino(), current.ino());
+    assert_eq!(
+        (current.dev(), current.ino()),
+        (published.dev(), published.ino())
+    );
+    disk.write_batch(&[(0, [0x9B; SECTOR_LEN])]);
+    disk.durability_barrier().unwrap();
+    assert_eq!(
+        target.file().unwrap().metadata().unwrap().ino(),
+        published.ino()
+    );
+    drop(disk);
+    assert_eq!(
+        real_mount(&path).unwrap().read_sector(0),
+        [0x9B; SECTOR_LEN]
+    );
 }

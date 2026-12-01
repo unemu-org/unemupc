@@ -417,31 +417,61 @@ offline tools. Volatile/readonly readers retain their verified bytes inline.
 
 ### Persist at command completion
 
-Choose synchronous mirroring at each WRITE DATA completion, rather than at a
-run boundary. A long session interrupted before the next frontend boundary
-must not lose every earlier command. One call through the media contract
-groups all sectors of a command; this also bounds replay buffering. No new
-device deadlines, wall-clock timers, worker thread or machine scheduling hook
-is needed.
+Commands are appended at WRITE DATA completion, rather than at a run boundary.
+One call through the media contract groups all sectors of a command; this also
+bounds replay buffering. No device deadlines or machine scheduling hook changes.
 
 For every nonempty completed command, in order:
 
 1. Apply all replacement bytes to the in-memory sparse overlay.
 2. Encode and `write_all` the SECTOR frames, followed by COMMAND_END, retrying
    interrupted writes and handling short writes without duplicating bytes.
-3. Flush any userspace buffer, then perform a durability synchronization of
-   the journal before returning from the adapter. One barrier covers the batch
-   and marker. Reordered incomplete batches fail validation on recovery.
+3. Request durability for that complete prefix. Records without an optional
+   host durability capability flush and synchronize before returning, as before.
 
-Version 1 has a single, fixed durability policy: **every completed write
-command**, plus each generation end and each recovery truncation. `flush()`
-alone is insufficient. On Unix use a file-data-and-metadata sync (`fsync`, via
-`File::sync_all`). On Apple targets, std's `File::sync_all` already issues
-`fcntl(F_FULLFSYNC)` and retries interrupted calls; rely on that implementation
-rather than issuing a second device-cache flush. Any remaining direct platform
-syscalls must retry `Interrupted`. An unsupported durability primitive is a host
-error, not a silent downgrade. Apple documents the distinction in
-[fsync(2), Description](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html).
+#### Background durability (2026-12-01)
+
+Host file path mounts write commands at completion but make them durable shortly
+after, off the emulation thread. An optional `journal::DeferredSync`, separate from
+the pinned core Record contract, owns host durability only. One worker per open
+journal coalesces requests into the latest complete command sequence, with no
+queue or timer. Appends never wait for a per-command sync. Guest results, retired
+counts and virtual device timing are unchanged. Mounts supplying only a Record
+(including memory records and other frontends) keep synchronous command syncs.
+
+A crash of the emulator process loses nothing that `write()` already handed to
+the OS. A host power loss or kernel panic can lose the last unsynced commands.
+Recovery discards incomplete tails, so the image remains a consistent prefix
+under the existing crash fault model. Only a completed sync advances the last
+confirmed command sequence, even if a concurrent append happens to reach disk.
+Background errors latch as `command/end sync` with the last confirmed sequence;
+the next command, frontend boundary, barrier or session end observes the failure
+and disables further journal output while retaining guest memory writes.
+
+Full synchronous barriers remain at generation end, recovery truncation and
+recovery sealing, retention/replacement (`Record::replace`), truncate, eject/close,
+session end and Drop. Recovery runs before enabling the worker. Generation end
+drains requests before appending its marker, then synchronizes the marker itself.
+Retention drains before reading/replacing history; no sync overlaps truncation
+or replacement. Drop drains and joins before releasing the record's stable lock;
+it does not seal an interrupted generation. Concurrent writes only extend the
+file after the requested complete prefix; an append rollback cuts only that
+failed append, beyond the requested prefix. No generation marker can make an
+unsynchronized prefix appear sealed. After retention, confirmation is rebased to
+the replacement's renumbered command sequences. The host filesystem adapter
+clones descriptors before publishing files, so restrictive creation permissions
+never require reopening. Successful drained publication switches the worker's
+target to the new inode. The worker snapshots that descriptor under a short
+mutex and synchronizes outside the mutex, so later appends never wait for sync.
+External writers ignoring the stable lock remain outside the contract.
+
+`flush()` alone is insufficient. On Unix use a file-data-and-metadata sync
+(`fsync`, via `File::sync_all`). On Apple targets, std's `File::sync_all` already
+issues `fcntl(F_FULLFSYNC)` and retries interrupted calls; rely on that
+implementation rather than issuing a second device-cache flush. Any remaining
+direct platform syscalls must retry `Interrupted`. An unsupported durability
+primitive is a host error, not a silent downgrade. Apple documents the distinction
+in [fsync(2), Description](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsync.2.html).
 
 Before the first guest instruction, creation writes the header into an unused
 same-directory temporary file and synchronizes it. Publish with a hard link to
@@ -464,8 +494,8 @@ service boundary: drain any completed command, append GENERATION_END, flush
 and synchronize, then increment the generation id. The caller may continue.
 `finish()` does the same when the embedding frontend explicitly ends the media
 session, including a policy-limited but otherwise successful session. It is
-fallible and mandatory before reporting persistence success; `Drop` only
-releases handles. On execution errors do not label the session clean: leave
+fallible and mandatory before reporting persistence success; `Drop` drains
+background durability and releases handles without sealing. On execution errors do not label the session clean: leave
 its completed commands for recovery. A clean label does not certify filesystem
 consistency, even when the guest is at a prompt.
 
@@ -481,7 +511,7 @@ uses its own status handle. Duplicate LBAs are collapsed to their final bytes,
 ordered by their last occurrence, before encoding unique SECTOR frames; memory
 applies the original batch in order, matching volatile last-wins behavior.
 `checkpoint` closes a generation and continues;
-`finish` consumes the session. Dropping without finish releases the journal and
+`finish` consumes the session. Dropping without finish drains durability, then releases the journal and
 stable sidecar lock without writing a marker. The sink prunes only after a
 successfully synchronized checkpoint or session-end marker.
 
@@ -1319,8 +1349,8 @@ remains in beads. Dependencies refer to this design breakdown.
    acceptance audit, regression tests and targeted mutations. The required slow
    fixture gate runs without updating golden expectations. Dependencies: 5–7.
 
-Approved defaults are ten retained generations, synchronous per-command
-synchronization, mandatory backups for destructive offline tools, and replay/seal
+Approved defaults are ten retained generations, coalesced background command
+synchronization for host path mounts (synchronous for plain records), mandatory backups for destructive offline tools, and replay/seal
 of an interrupted command-complete tip on normal mount. A requirement for
 explicit repair before normal mounting would be a contract change. Measured
 macOS/APFS support and the remaining host/storage assumptions are listed below.
