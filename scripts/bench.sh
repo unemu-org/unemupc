@@ -189,6 +189,57 @@ def verify_lock(source, sha):
         verify_cpu_sources(tomllib.load(lock).get("package", []), sha)
 
 
+# Machine files each workload loads; their images must exist before a build.
+WORKLOAD_MACHINES = {
+    "open": [],
+    "win95-boot": ["machines/generic-486-ide.toml"],
+    "win95-game": ["machines/generic-486-ide.toml", "machines/generic-486-seabios-vbe.toml"],
+}
+
+
+def copy_fixtures(root, source):
+    # git archive omits the ignored, locally built fixtures under vendor/.
+    listed = subprocess.check_output(["git", "ls-files", "-z", "--others", "--ignored",
+                                      "--exclude-standard", "--", "vendor/"], cwd=root, text=True)
+    for name in filter(None, listed.split("\0")):
+        relative = Path(name)
+        # The user-ROM folder is private media that no benchmark machine reads.
+        if relative.parts[:2] == ("vendor", "user-roms"):
+            continue
+        if (root / relative).is_file():
+            (source / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / relative, source / relative)
+
+
+def machine_images(machine):
+    images, seen = [], set()
+    while machine is not None and machine not in seen:
+        seen.add(machine)
+        with machine.open("rb") as file:
+            data = tomllib.load(file)
+        def walk(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if key == "image" and isinstance(item, str):
+                        images.append((machine.parent / item).resolve())
+                    else:
+                        walk(item)
+            elif isinstance(value, list):
+                for item in value:
+                    walk(item)
+        walk(data)
+        machine = (machine.parent / data["extends"]).resolve() if "extends" in data else None
+    return images
+
+
+def check_fixtures(source, workloads):
+    for workload in workloads:
+        for machine in WORKLOAD_MACHINES[workload]:
+            for image in machine_images((source / machine).resolve()):
+                if not image.is_file():
+                    raise ValueError(f"{workload}: missing fixture {image.relative_to(source)}; build it in this checkout first")
+
+
 def build(source, target, sha, args, label):
     manifest = source / "Cargo.toml"
     old = re.search(r'x86jit-core\s*=.*?rev\s*=\s*"([0-9a-f]{40})"', manifest.read_text())[1]
@@ -283,6 +334,8 @@ def main(argv):
                 with tarfile.open(archive) as tar:
                     tar.extractall(source, filter="data")
                 archive.unlink()
+                copy_fixtures(root, source)
+                check_fixtures(source, args.workloads)
                 sources[label] = source
                 bins[label] = build(source, args.out / (label + "-target"), sha, args, label)
             workloads = []
@@ -322,10 +375,11 @@ def main(argv):
                                     env["UNEMUPC_USER_WIN95_STAGE3_DIR"] = str(copy)
                                     test = "user_media_win95_stage4"
                                 else:
-                                    env.update(UNEMUPC_USER_WIN95_STAGE4_DIR=str(media / "win95-stage4"),
-                                               UNEMUPC_USER_WIN95_STAGE5_DIR=str(media / "win95-stage5"),
-                                               UNEMUPC_USER_VMDISP9X_DIR=str(media / "vmdisp9x/2d"),
-                                               UNEMUPC_USER_WIN95_DEMOS_DIR=str(media / "win95-demos/src"),
+                                    # The demos disk builder rejects a symlinked source directory.
+                                    env.update(UNEMUPC_USER_WIN95_STAGE4_DIR=str((media / "win95-stage4").resolve()),
+                                               UNEMUPC_USER_WIN95_STAGE5_DIR=str((media / "win95-stage5").resolve()),
+                                               UNEMUPC_USER_VMDISP9X_DIR=str((media / "vmdisp9x/2d").resolve()),
+                                               UNEMUPC_USER_WIN95_DEMOS_DIR=str((media / "win95-demos/src").resolve()),
                                                UNEMUPC_BENCH_STOP_AFTER_STEP=str(args.stop_after_step))
                                     test = "user_media_win95_stage6_demos"
                                 command = ["bash", "-c", 'set +x; UNEMUPC_USER_WIN95_KEY="$(cat "$1/win95/key.txt")" "$2" "$3" --exact --ignored --nocapture --test-threads 1',
@@ -475,6 +529,17 @@ def selftest():
                 self.assertEqual(json.loads(log.read_text()), {"packages": []})
                 self.assertEqual(errors.read_text(), "wrapper diagnostic\n")
 
+        def test_fixture_check(self):
+            with tempfile.TemporaryDirectory() as temporary:
+                source = Path(temporary).resolve()
+                (source / "machines").mkdir()
+                (source / "machines/generic-486-ide.toml").write_text('extends = "base.toml"\n')
+                (source / "machines/base.toml").write_text('[[card]]\n[[card.drives]]\nimage = "../vendor/disk.img"\n')
+                with self.assertRaisesRegex(ValueError, "win95-boot: missing fixture vendor/disk.img"):
+                    check_fixtures(source, ["open", "win95-boot"])
+                (source / "vendor").mkdir()
+                (source / "vendor/disk.img").write_bytes(b"")
+                check_fixtures(source, ["open", "win95-boot"])
         def test_identity(self):
             identity([("paging", 1)], [("paging", 1)])
             with self.assertRaisesRegex(ValueError, "A/baseline=.*B/run="):

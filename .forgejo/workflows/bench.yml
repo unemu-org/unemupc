@@ -60,6 +60,16 @@ jobs:
             echo 'User-space perf instructions are unavailable; check runner performance-counter permissions.' >&2
             exit 1
           fi
+      # bench.sh copies these ignored fixtures into each archived variant. The
+      # Windows 95 machines (generic-486-ide, generic-486-seabios-vbe) read the
+      # FreeDOS floppy, the FAT16 data disk, SeaBIOS and both VGA BIOS images;
+      # the open workloads need none. Open firmware build logs only.
+      - name: Build media fixtures
+        if: contains(inputs.workloads, 'win95')
+        run: |
+          set -euo pipefail
+          nix develop --command bash -euc 'bash vendor/freedos/fetch.sh; bash vendor/hdd/build.sh'
+          nix develop .#firmware --command bash vendor/seabios/fetch.sh
       - name: Compare pins
         env:
           PIN_A: ${{ inputs.a }}
