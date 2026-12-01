@@ -4,8 +4,8 @@
 //! over a window of about one host second. See backlog/docs/commands.md
 //! § Viewing a machine.
 //!
-//! Host durations come from the presenter and only describe the machine; the
-//! meter reads the machine's counters and never drives it.
+//! Host durations and counters come from the emulation thread's publications;
+//! the meter describes the machine and never drives it.
 
 use machine_view::pacing::virtual_ticks;
 use std::{fmt, time::Duration};

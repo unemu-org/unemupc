@@ -4,13 +4,36 @@
 
 use machine_view::{
     screen::{layout, Rect, ScreenLayout},
-    Picture,
+    threaded::{PictureUpdate, PublishedPicture as Picture},
 };
 use unemu_core_api::FrameArea;
 
+/// A restored timeline may reuse a serial for different pixels, so replacing
+/// the pixel allocation invalidates the last paint even when metadata agrees.
+pub fn apply_update(cache: &mut Option<Picture>, update: PictureUpdate) -> bool {
+    match update {
+        PictureUpdate::Keep => false,
+        PictureUpdate::Replace(picture) => {
+            let changed = cache
+                .as_ref()
+                .is_none_or(|old| !std::sync::Arc::ptr_eq(&old.pixels, &picture.pixels));
+            *cache = Some(picture);
+            changed
+        }
+        PictureUpdate::Clear => cache.take().is_some(),
+    }
+}
+
 pub fn geometry(picture: &Picture, width: u32, height: u32) -> Option<ScreenLayout> {
     layout(
-        picture,
+        &machine_view::Picture {
+            width: picture.width,
+            height: picture.height,
+            pixels: Vec::new(),
+            aspect: picture.aspect,
+            serial: picture.serial,
+            visible: picture.visible,
+        },
         Rect {
             x: 0.0,
             y: 0.0,
@@ -134,11 +157,51 @@ mod tests {
         Picture {
             width: 2,
             height: 2,
-            pixels: vec![1, 2, 3, 4],
+            pixels: vec![1, 2, 3, 4].into(),
             aspect: (4, 3),
             serial: 0,
             visible: FrameArea::new(0, 0, 2, 2),
         }
+    }
+
+    #[test]
+    fn publications_keep_replace_and_clear_cached_and_displayed_pixels() {
+        let first = picture();
+        let mut cache = None;
+        assert!(apply_update(
+            &mut cache,
+            PictureUpdate::Replace(first.clone())
+        ));
+        let shown = Some(Shown::new(cache.as_ref(), 2, 2));
+        assert!(!apply_update(&mut cache, PictureUpdate::Keep));
+        assert_eq!(cache.as_ref(), Some(&first));
+        assert!(!apply_update(
+            &mut cache,
+            PictureUpdate::Replace(first.clone())
+        ));
+        let mut restored = first.clone();
+        restored.pixels = vec![9; 4].into();
+        assert!(apply_update(
+            &mut cache,
+            PictureUpdate::Replace(restored.clone())
+        ));
+        assert_eq!(cache.as_ref(), Some(&restored));
+        assert!(apply_update(&mut cache, PictureUpdate::Clear));
+        assert!(cache.is_none());
+        assert!(needs_paint(shown, cache.as_ref(), 2, 2));
+        let mut output = [9; 4];
+        blit(cache.as_ref(), 2, 2, &mut output);
+        assert_eq!(output, [0; 4]);
+    }
+
+    #[test]
+    fn shared_pixels_with_new_metadata_still_request_a_paint() {
+        let mut cache = Some(picture());
+        let shown = Some(Shown::new(cache.as_ref(), 20, 20));
+        let mut changed = cache.clone().unwrap();
+        changed.aspect = (16, 9);
+        assert!(!apply_update(&mut cache, PictureUpdate::Replace(changed)));
+        assert!(needs_paint(shown, cache.as_ref(), 20, 20));
     }
 
     /// Per-pixel `f32` centre sampling: the specification the precomputed
@@ -176,7 +239,7 @@ mod tests {
         Picture {
             width,
             height,
-            pixels: (1..=width * height).collect(),
+            pixels: (1..=width * height).collect::<Vec<_>>().into(),
             aspect,
             serial: 0,
             visible,

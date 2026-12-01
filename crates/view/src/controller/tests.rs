@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Host routing tested through the scripted core, without window or audio devices.
+//! Controls and worker ownership tested without windows or audio devices.
 
 use super::*;
-use std::rc::Rc;
+use std::{
+    io::{Read, Write},
+    rc::Rc,
+    sync::{Arc, Mutex},
+    thread::ThreadId,
+    time::Duration,
+};
 use unemu_core_api::{
-    test_support::{MemoryContent, MemoryStorage},
-    Content, ContentSource, Core, CreateRequest, Error, InputEvent, Key, KeyState, OfferedContent,
-    PortId, Status,
+    test_support::{MemoryContent, MemoryStorage, Operation},
+    Content, ContentSource, Core, CreateRequest, DisplayId, Error, ErrorKind, Finished, Frame,
+    InputEvent, Key, KeyState, Machine, MachineDescription, MediaAction, Message, NewMedium,
+    OfferedContent, Outputs, PortId, RunLimit, SlotId, SlotState, Status, Stop, Ticks,
 };
 use unemu_test_core::{TestCore, BATTERY_RECORD};
 use winit::{
@@ -14,599 +21,894 @@ use winit::{
     keyboard::KeyCode::*,
 };
 
+#[derive(Default)]
+struct Trace {
+    inputs: Vec<InputEvent>,
+    resets: Vec<ResetKind>,
+    media: Vec<(SlotId, MediaAction)>,
+    finishes: usize,
+    dropped: bool,
+    durable: Option<Vec<u8>>,
+    record_open: bool,
+    fail_after_barrier: bool,
+    late_runs: usize,
+}
+
+struct Probe {
+    inner: Box<dyn Machine>,
+    storage: MemoryStorage,
+    trace: Arc<Mutex<Trace>>,
+    owner: ThreadId,
+    panic_on_run: bool,
+}
+
+impl Drop for Probe {
+    fn drop(&mut self) {
+        assert_eq!(self.owner, std::thread::current().id());
+        let mut trace = self.trace.lock().unwrap();
+        trace.dropped = true;
+        trace.durable = self.storage.durable(BATTERY_RECORD);
+        trace.record_open = self.storage.is_open(BATTERY_RECORD);
+    }
+}
+
+impl Machine for Probe {
+    fn description(&self) -> &MachineDescription {
+        self.inner.description()
+    }
+    fn now(&self) -> Ticks {
+        self.inner.now()
+    }
+    fn steps(&self) -> u64 {
+        self.inner.steps()
+    }
+    fn status(&self) -> Status {
+        self.inner.status()
+    }
+    fn run(&mut self, limit: RunLimit) -> std::result::Result<Stop, Error> {
+        assert_eq!(self.owner, std::thread::current().id());
+        assert!(!self.panic_on_run, "scripted worker panic");
+        let mut trace = self.trace.lock().unwrap();
+        if trace.fail_after_barrier {
+            trace.late_runs += 1;
+            return Err(Error::new(ErrorKind::Usage, "failure after close barrier"));
+        }
+        drop(trace);
+        self.inner.run(limit)
+    }
+    fn frame(&mut self, display: DisplayId) -> std::result::Result<Frame<'_>, Error> {
+        if self.inner.now() == Ticks(0) {
+            return Err(Error::new(ErrorKind::Usage, "no completed picture"));
+        }
+        self.inner.frame(display)
+    }
+    fn drain_audio(&mut self, out: &mut Vec<[i16; 2]>) -> std::result::Result<(), Error> {
+        self.inner.drain_audio(out)
+    }
+    fn set_outputs(&mut self, outputs: Outputs) {
+        self.inner.set_outputs(outputs);
+    }
+    fn input(&mut self, event: InputEvent) -> std::result::Result<(), Error> {
+        assert_eq!(self.owner, std::thread::current().id());
+        self.trace.lock().unwrap().inputs.push(event.clone());
+        self.inner.input(event)
+    }
+    fn slot_states(&mut self) -> Vec<SlotState> {
+        self.inner.slot_states()
+    }
+    fn add_medium(
+        &mut self,
+        slot: SlotId,
+        medium: NewMedium<'_>,
+    ) -> std::result::Result<usize, Error> {
+        self.inner.add_medium(slot, medium)
+    }
+    fn change_medium(
+        &mut self,
+        slot: SlotId,
+        action: MediaAction,
+    ) -> std::result::Result<(), Error> {
+        self.trace.lock().unwrap().media.push((slot, action));
+        self.inner.change_medium(slot, action)
+    }
+    fn reset(&mut self, kind: ResetKind) -> std::result::Result<(), Error> {
+        self.trace.lock().unwrap().resets.push(kind);
+        self.inner.reset(kind)
+    }
+    fn state_identity(&self) -> Option<String> {
+        self.inner.state_identity()
+    }
+    fn save_state(&mut self, out: &mut dyn Write) -> std::result::Result<(), Error> {
+        self.inner.save_state(out)
+    }
+    fn load_state(&mut self, input: &mut dyn Read) -> std::result::Result<(), Error> {
+        self.inner.load_state(input)
+    }
+    fn finish(&mut self) -> std::result::Result<Finished, Error> {
+        assert_eq!(self.owner, std::thread::current().id());
+        self.trace.lock().unwrap().finishes += 1;
+        self.inner.finish()
+    }
+    fn drain_messages(&mut self, out: &mut Vec<Message>) {
+        self.inner.drain_messages(out);
+    }
+}
+
 struct Source(Vec<u8>);
 impl ContentSource for Source {
-    fn open(&self, _digest: &[u8; 32], size: u64) -> std::result::Result<Content, Error> {
+    fn open(&self, _: &[u8; 32], size: u64) -> std::result::Result<Content, Error> {
         assert_eq!(size, self.0.len() as u64);
         Ok(Content::Bytes(self.0.clone()))
     }
 }
 
-fn controller(extra: &str) -> (Controller, MemoryStorage) {
-    controller_at_speed(extra, Speed::Normal)
+fn controller(extra: &str, speed: Speed) -> (Controller, Arc<Mutex<Trace>>, Receiver<()>) {
+    let trace = Arc::new(Mutex::new(Trace::default()));
+    let observed = trace.clone();
+    let script = format!("unemu-test-core 1\nclock 6000\nframe 100\nkeyboard 0\npointer 1 3\npad 2 up,down,left,right,a,b,x,y,l,r,start,select\nresets soft,hard\nsaved-state\n{extra}\n");
+    let script = if extra.contains("# pad-only") {
+        script.replace("keyboard 0\n", "")
+    } else {
+        script
+    };
+    let script = if extra.contains("# absolute") {
+        script.replace("pointer 1 3", "absolute 1 3")
+    } else {
+        script
+    };
+    let (wake, wakes) = std::sync::mpsc::channel();
+    let controller = Controller::new(
+        move |warnings| {
+            assert_eq!(std::thread::current().name(), Some("emulation"));
+            writeln!(warnings, "factory diagnostic")?;
+            let storage = MemoryStorage::new();
+            let source = Source(script.into_bytes());
+            let identified = TestCore
+                .identify(&OfferedContent::new(
+                    "test.utc",
+                    [1; 32],
+                    source.0.len() as u64,
+                    &MemoryContent::new(source.0.clone()),
+                ))?
+                .unwrap();
+            let inner = TestCore.create(&CreateRequest::new(
+                identified.platform,
+                identified.config.as_document(),
+                &source,
+                Rc::new(storage.clone()),
+            ))?;
+            if source.0.windows(11).any(|s| s == b"fail-finish") {
+                storage.fail_next(
+                    BATTERY_RECORD,
+                    Operation::Replace,
+                    Error::new(ErrorKind::StorageUncertain, "finish failed"),
+                );
+            }
+            let panic_on_run = source.0.windows(9).any(|s| s == b"panic-run");
+            let machine = Probe {
+                inner,
+                storage,
+                trace: observed,
+                owner: std::thread::current().id(),
+                panic_on_run,
+            };
+            let mut session = Session::new(
+                Box::new(machine) as Box<dyn Machine>,
+                DisplayId(0),
+                warnings,
+            )?;
+            session.select_speed(speed, Duration::ZERO);
+            session.occlusion_changed(true, Duration::ZERO);
+            session
+                .audio
+                .refuse_device("tests never open an audio device");
+            Ok(session)
+        },
+        speed,
+        move || {
+            let _ = wake.send(());
+        },
+    )
+    .unwrap();
+    (controller, trace, wakes)
 }
 
-fn controller_at_speed(extra: &str, speed: Speed) -> (Controller, MemoryStorage) {
-    let text = format!(
-        "unemu-test-core 1\nkeyboard 0\npointer 1 3\necho-input\nresets soft,hard\n{extra}\n"
-    );
-    let bytes = text.into_bytes();
-    let source = Source(bytes.clone());
-    let storage = MemoryStorage::new();
-    let identified = TestCore
-        .identify(&OfferedContent::new(
-            "test.utc",
-            [1; 32],
-            bytes.len() as u64,
-            &MemoryContent::new(bytes),
-        ))
+fn sync(c: &mut Controller) -> SessionSnapshot {
+    let snapshot = c
+        .threaded()
+        .request(SessionCommand::Snapshot)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    let machine = TestCore
-        .create(&CreateRequest::new(
-            identified.platform,
-            identified.config.as_document(),
-            &source,
-            Rc::new(storage.clone()),
-        ))
-        .unwrap();
-    let mut controller = Controller::new(machine, speed, &mut Vec::new()).unwrap();
-    controller
-        .session
-        .audio
-        .refuse_device("tests never open an audio device");
-    controller.session.full_slices = true;
-    (controller, storage)
+    c.observe(&snapshot);
+    snapshot
 }
 
-fn key(controller: &mut Controller, key: KeyCode, state: ElementState) -> bool {
-    controller
-        .key(key, state, Duration::from_millis(20), &mut Vec::new())
-        .unwrap()
+fn next_update(
+    c: &mut Controller,
+    wakes: &Receiver<()>,
+    warnings: &mut impl Write,
+) -> Result<SessionUpdate> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(update) = c.take_update(warnings)? {
+            return Ok(update);
+        }
+        wakes.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))?;
+    }
 }
 
-fn chord(controller: &mut Controller, code: KeyCode) -> bool {
-    key(controller, ControlLeft, Pressed);
-    key(controller, AltLeft, Pressed);
-    let quit = key(controller, code, Pressed);
-    key(controller, code, Released);
-    key(controller, AltLeft, Released);
-    key(controller, ControlLeft, Released);
+fn key(c: &mut Controller, key: KeyCode, state: ElementState) -> bool {
+    c.key(key, state, &mut Vec::new()).unwrap()
+}
+
+fn chord(c: &mut Controller, keycode: KeyCode) -> bool {
+    key(c, ControlLeft, Pressed);
+    key(c, AltLeft, Pressed);
+    let quit = key(c, keycode, Pressed);
+    key(c, keycode, Released);
+    key(c, AltLeft, Released);
+    key(c, ControlLeft, Released);
     quit
 }
 
-fn tick(controller: &mut Controller, millis: u64) -> String {
-    let mut output = Vec::new();
-    controller
-        .tick(Duration::from_millis(millis), &mut output)
-        .unwrap();
-    String::from_utf8(output).unwrap()
+#[test]
+fn physical_keys_reach_worker_once_in_order() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    for (code, state) in [
+        (KeyB, Pressed),
+        (KeyB, Pressed),
+        (KeyB, Released),
+        (KeyB, Released),
+        (ArrowUp, Pressed),
+        (ArrowUp, Released),
+    ] {
+        key(&mut c, code, state);
+    }
+    sync(&mut c);
+    let inputs = &trace.lock().unwrap().inputs;
+    assert_eq!(
+        inputs
+            .iter()
+            .filter(|event| **event == InputEvent::key(PortId(0), Key::B, KeyState::Pressed))
+            .count(),
+        1
+    );
+    assert_eq!(
+        inputs
+            .iter()
+            .filter(|event| **event == InputEvent::key(PortId(0), Key::B, KeyState::Released))
+            .count(),
+        1
+    );
 }
 
 #[test]
-fn physical_keys_reach_the_contract_as_usb_usages_and_ignore_repeats() {
-    let (mut c, _) = controller("");
-    key(&mut c, KeyA, Pressed);
-    key(&mut c, KeyA, Pressed);
-    key(&mut c, KeyA, Released);
-    let messages = tick(&mut c, 20);
-    let down = format!(
-        "{:?}",
-        InputEvent::key(PortId(0), Key::A, KeyState::Pressed)
-    );
-    let up = format!(
-        "{:?}",
-        InputEvent::key(PortId(0), Key::A, KeyState::Released)
-    );
-    assert_eq!(messages.matches(&down).count(), 1, "{messages}");
-    assert_eq!(messages.matches(&up).count(), 1, "{messages}");
-}
-
-#[test]
-fn capture_click_is_swallowed_motion_is_routed_and_release_chord_is_not_a_guest_g() {
-    let (mut c, _) = controller("");
+fn pointer_capture_motion_and_release_keep_session_policy() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
     c.button(MouseButton::Left, Pressed);
-    assert!(!c.session.mouse.captured());
+    assert!(!sync(&mut c).pointer_captured);
     c.pointer(Some((100, 100)));
     c.button(MouseButton::Left, Pressed);
     c.button(MouseButton::Left, Released);
-    assert!(c.session.mouse.captured());
-    c.motion(3.0, -2.0);
+    assert!(sync(&mut c).pointer_captured);
+    c.motion(3.0, 2.0);
     chord(&mut c, KeyG);
-    assert!(!c.session.mouse.captured());
+    assert!(!sync(&mut c).pointer_captured);
     c.motion(100.0, 100.0);
-    let messages = tick(&mut c, 20);
-    let motion = format!("{:?}", InputEvent::pointer_motion(PortId(1), 3, 2));
-    assert!(messages.contains(&motion), "{messages}");
-    assert!(!messages.contains("PointerButton"), "{messages}");
-    assert!(!messages.contains("key: Key(10)"), "{messages}");
-    assert!(!messages.contains("100"), "{messages}");
+    sync(&mut c);
+    let inputs = &trace.lock().unwrap().inputs;
+    assert!(
+        inputs.contains(&InputEvent::pointer_motion(PortId(1), 3, -2)),
+        "{inputs:?}"
+    );
+    assert!(!inputs.contains(&InputEvent::pointer_motion(PortId(1), 100, -100)));
+    assert!(!format!("{inputs:?}").contains("PointerButton"));
+    for state in [KeyState::Pressed, KeyState::Released] {
+        assert!(!inputs.contains(&InputEvent::key(PortId(0), Key::G, state)));
+    }
+}
+
+#[test]
+fn failed_grab_withholds_pointer_until_release_barrier_answers() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    c.pointer(Some((1, 1)));
+    c.button(MouseButton::Left, Pressed);
+    assert!(sync(&mut c).pointer_captured);
+    c.grab_failed().unwrap();
+    c.button(MouseButton::Left, Released);
+    c.motion(55.0, 66.0);
+    assert!(!sync(&mut c).pointer_captured);
+    c.poll_replies(&mut Vec::new()).unwrap();
+    assert!(!c.pointer_blocked);
+    c.button(MouseButton::Left, Pressed);
+    assert!(sync(&mut c).pointer_captured);
+    assert!(!trace
+        .lock()
+        .unwrap()
+        .inputs
+        .contains(&InputEvent::pointer_motion(PortId(1), 55, -66)));
+}
+
+#[test]
+fn pause_focus_occlusion_and_resume_are_independent_commands() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    c.pointer(Some((1, 1)));
+    c.button(MouseButton::Left, Pressed);
+    chord(&mut c, KeyP);
+    assert!(sync(&mut c).paused);
+    let start = trace.lock().unwrap().inputs.len();
+    key(&mut c, KeyB, Pressed);
+    key(&mut c, KeyB, Released);
+    c.motion(3.0, 2.0);
+    c.button(MouseButton::Left, Pressed);
+    sync(&mut c);
+    let after_pause = trace.lock().unwrap().inputs[start..].to_vec();
+    assert!(!after_pause.contains(&InputEvent::key(PortId(0), Key::B, KeyState::Pressed)));
+    assert!(!after_pause.contains(&InputEvent::pointer_motion(PortId(1), 3, -2)));
+    c.occlude(false);
+    assert!(sync(&mut c).paused);
+    chord(&mut c, KeyP);
+    let snapshot = sync(&mut c);
+    assert!(!snapshot.paused && !snapshot.occluded);
+    c.focus(false);
+    assert!(!sync(&mut c).pointer_captured);
+    c.focus(true);
+    key(&mut c, KeyP, Pressed);
+    assert!(!c.paused);
+}
+
+#[test]
+fn reset_reply_preserves_pause_and_reports_success_once() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    chord(&mut c, KeyP);
+    chord(&mut c, KeyR);
+    assert!(sync(&mut c).paused);
+    let mut warnings = Vec::new();
+    c.poll_replies(&mut warnings).unwrap();
+    c.poll_replies(&mut warnings).unwrap();
+    assert_eq!(warnings, b"machine reset\n");
+    assert_eq!(trace.lock().unwrap().resets, [ResetKind::Soft]);
+}
+
+#[test]
+fn hold_toggle_modifiers_and_repeats_preserve_each_startup_speed() {
+    for speed in Speed::ALL {
+        let (mut c, _, _) = controller("", speed);
+        for code in [ControlLeft, AltLeft, KeyT, KeyT] {
+            key(&mut c, code, Pressed);
+        }
+        assert_eq!(sync(&mut c).effective_speed, Speed::Unlimited);
+        key(&mut c, KeyU, Pressed);
+        key(&mut c, KeyU, Pressed);
+        key(&mut c, KeyU, Released);
+        key(&mut c, KeyT, Released);
+        assert_eq!(sync(&mut c).effective_speed, Speed::Unlimited);
+        chord(&mut c, KeyU);
+        assert_eq!(sync(&mut c).effective_speed, speed);
+        for code in [ControlLeft, AltLeft, KeyT] {
+            key(&mut c, code, Pressed);
+        }
+        assert_eq!(sync(&mut c).effective_speed, Speed::Unlimited);
+        key(&mut c, AltLeft, Released);
+        assert_eq!(sync(&mut c).effective_speed, speed);
+        c.focus(false);
+        c.focus(true);
+        key(&mut c, KeyT, Released);
+        key(&mut c, KeyT, Pressed);
+        assert_eq!(sync(&mut c).effective_speed, speed);
+    }
+}
+
+#[test]
+fn held_guest_letter_cannot_become_a_chord_and_chord_letters_are_swallowed() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    key(&mut c, KeyP, Pressed);
+    for code in [ControlLeft, AltLeft, KeyP] {
+        key(&mut c, code, Pressed);
+    }
+    assert!(!c.paused);
+    c.focus(false);
+    c.focus(true);
+    chord(&mut c, KeyT);
+    chord(&mut c, KeyU);
+    sync(&mut c);
+    let inputs = &trace.lock().unwrap().inputs;
+    for letter in [Key::T, Key::U] {
+        for state in [KeyState::Pressed, KeyState::Released] {
+            assert!(!inputs.contains(&InputEvent::key(PortId(0), letter, state)));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
 #[test]
-fn command_g_releases_capture_on_macos() {
-    let (mut c, _) = controller("");
+fn command_chords_and_modifier_notification_keep_macos_controls() {
+    let (mut c, _, _) = controller("", Speed::Double);
+    key(&mut c, SuperLeft, Pressed);
+    key(&mut c, KeyT, Pressed);
+    assert_eq!(sync(&mut c).effective_speed, Speed::Unlimited);
+    c.modifiers_changed(winit::keyboard::ModifiersState::empty());
+    assert_eq!(sync(&mut c).effective_speed, Speed::Double);
+    key(&mut c, KeyT, Released);
     c.pointer(Some((1, 1)));
     c.button(MouseButton::Left, Pressed);
+    assert!(sync(&mut c).pointer_captured);
     key(&mut c, SuperLeft, Pressed);
     key(&mut c, KeyG, Pressed);
-    key(&mut c, KeyG, Released);
-    key(&mut c, SuperLeft, Released);
-    assert!(!c.session.mouse.captured());
-    let messages = tick(&mut c, 20);
-    assert!(!messages.contains("key: Key(10)"), "{messages}");
+    assert!(!sync(&mut c).pointer_captured);
 }
 
 #[test]
-fn close_finishes_and_commits_and_releases_the_record_even_while_paused() {
-    let (mut c, storage) = controller("battery");
-    assert!(storage.is_open(BATTERY_RECORD));
-    chord(&mut c, KeyP);
-    c.close(&mut Vec::new()).unwrap();
-    assert_eq!(c.session.machine().status(), Status::Finished);
-    assert!(!storage.is_open(BATTERY_RECORD));
-    assert!(storage.durable(BATTERY_RECORD).unwrap().ends_with(b"1\n"));
-    c.close(&mut Vec::new()).unwrap();
+fn close_and_quit_finish_once_on_worker_even_while_paused() {
+    for quit in [false, true] {
+        let (mut c, trace, _) = controller("battery", Speed::Normal);
+        chord(&mut c, KeyP);
+        if quit {
+            assert!(chord(&mut c, KeyQ));
+        } else {
+            c.close(&mut Vec::new()).unwrap();
+        }
+        c.close(&mut Vec::new()).unwrap();
+        let trace = trace.lock().unwrap();
+        assert_eq!(trace.finishes, 1);
+        assert!(trace.dropped);
+        assert!(!trace.record_open);
+        assert!(trace.durable.as_ref().unwrap().ends_with(b"1\n"));
+    }
 }
 
 #[test]
-fn quit_chord_finishes_before_requesting_exit() {
-    let (mut c, storage) = controller("battery");
-    assert!(chord(&mut c, KeyQ));
-    assert_eq!(c.session.machine().status(), Status::Finished);
-    assert!(!storage.is_open(BATTERY_RECORD));
-}
-
-#[test]
-fn pause_releases_capture_blocks_input_and_resumes_without_catching_up() {
-    let (mut c, _) = controller("");
-    tick(&mut c, 20);
-    c.pointer(Some((1, 1)));
-    c.button(MouseButton::Left, Pressed);
-    chord(&mut c, KeyP);
-    assert!(c.paused);
-    assert!(!c.session.mouse.captured());
-    let now = c.session.machine().now();
-    key(&mut c, KeyA, Pressed);
-    key(&mut c, KeyA, Released);
-    assert!(!c.tick(Duration::from_secs(10), &mut Vec::new()).unwrap());
-    assert_eq!(c.session.machine().now(), now);
-    assert!(c.session.next_paint.is_none());
-    c.key(
-        ControlLeft,
-        Pressed,
-        Duration::from_secs(10),
-        &mut Vec::new(),
-    )
-    .unwrap();
-    c.key(AltLeft, Pressed, Duration::from_secs(10), &mut Vec::new())
-        .unwrap();
-    c.key(KeyP, Pressed, Duration::from_secs(10), &mut Vec::new())
-        .unwrap();
-    assert!(!c.paused);
-    let messages = tick(&mut c, 10_001);
-    assert!(c.session.machine().now().0 - now.0 <= 61);
-    assert!(messages.contains("ReleaseAll"), "{messages}");
-    let press = format!(
-        "{:?}",
-        InputEvent::key(PortId(0), Key::A, KeyState::Pressed)
-    );
-    assert!(!messages.contains(&press), "{messages}");
-}
-
-#[test]
-fn reset_chord_resumes_halted_machine_and_preserves_pause() {
-    let (mut c, _) = controller("at 10 halt");
-    tick(&mut c, 20);
-    assert!(c.session.halted);
-    let now = c.session.machine().now();
-    chord(&mut c, KeyP);
-    chord(&mut c, KeyR);
-    assert_eq!(c.session.machine().status(), Status::Ready);
-    assert!(c.session.running);
-    assert_eq!(c.session.machine().now(), now);
-    assert!(c.paused);
-    assert!(!c.tick(Duration::from_secs(10), &mut Vec::new()).unwrap());
-}
-
-#[test]
-fn held_letter_is_not_reinterpreted_as_a_new_chord_and_focus_loss_clears_modifiers() {
-    let (mut c, _) = controller("");
-    key(&mut c, KeyP, Pressed);
-    key(&mut c, ControlLeft, Pressed);
-    key(&mut c, AltLeft, Pressed);
-    key(&mut c, KeyP, Pressed);
-    assert!(!c.paused);
-    c.focus(false, Duration::from_millis(20));
-    c.focus(true, Duration::from_millis(20));
-    key(&mut c, KeyP, Pressed);
-    assert!(!c.paused);
-    assert!(tick(&mut c, 20).contains("ReleaseAll"));
-}
-
-#[test]
-fn pacing_requests_only_due_frames_and_occlusion_does_not_accumulate_debt() {
-    let (mut c, _) = controller("");
-    assert!(c.tick(Duration::ZERO, &mut Vec::new()).unwrap());
-    assert!(!c.tick(Duration::from_millis(1), &mut Vec::new()).unwrap());
-    assert!(c.tick(Duration::from_millis(17), &mut Vec::new()).unwrap());
-    c.occlude(true, Duration::from_millis(20));
-    let now = c.session.machine().now();
-    assert!(!c.tick(Duration::from_secs(20), &mut Vec::new()).unwrap());
-    c.occlude(false, Duration::from_secs(20));
-    assert!(c
-        .tick(Duration::from_millis(20_001), &mut Vec::new())
-        .unwrap());
-    assert_eq!(c.session.machine().now().0 - now.0, 60);
-}
-
-#[test]
-fn machine_messages_go_to_diagnostics_and_host_audio_remains_closed() {
-    let (mut c, _) = controller("sound 48000 440\nat 10 warning machine warning");
-    let output = tick(&mut c, 20);
-    assert!(output.contains("machine warning"));
-    assert_eq!(c.session.audio.opened_for_test(), (false, false));
-}
-
-#[test]
-fn failed_finish_is_reported_and_never_retried_by_later_exit_callbacks() {
-    use unemu_core_api::{test_support::Operation, ErrorKind};
-    let (mut c, storage) = controller("battery");
-    storage.fail_next(
-        BATTERY_RECORD,
-        Operation::Replace,
-        Error::new(ErrorKind::StorageUncertain, "finish failed"),
-    );
+fn failed_finish_returns_error_without_retry() {
+    let (mut c, trace, _) = controller("battery\n# fail-finish", Speed::Normal);
     assert!(c
         .close(&mut Vec::new())
         .unwrap_err()
         .to_string()
         .contains("finish failed"));
-    assert!(storage.durable(BATTERY_RECORD).unwrap().is_empty());
     c.close(&mut Vec::new()).unwrap();
-    assert!(storage.durable(BATTERY_RECORD).unwrap().is_empty());
+    assert_eq!(trace.lock().unwrap().finishes, 1);
 }
 
-#[test]
-fn fast_hold_restores_each_startup_speed_and_its_audio_policy() {
-    for speed in Speed::ALL {
-        let (mut c, _) = controller_at_speed("", speed);
-        key(&mut c, ControlLeft, Pressed);
-        key(&mut c, AltLeft, Pressed);
-        key(&mut c, KeyT, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        assert!(c.session.audio.muted());
-        key(&mut c, KeyT, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        key(&mut c, KeyT, Released);
-        assert_eq!(c.session.pacing.effective(), speed);
-        assert_eq!(c.session.audio.muted(), !speed.audio_enabled());
-    }
-}
-
-#[test]
-fn fast_focus_loss_ends_hold_and_clears_chord_modifiers() {
-    let (mut c, _) = controller_at_speed("", Speed::Double);
-    key(&mut c, ControlLeft, Pressed);
-    key(&mut c, AltLeft, Pressed);
-    key(&mut c, KeyT, Pressed);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    c.focus(false, Duration::from_millis(20));
-    assert_eq!(c.session.pacing.effective(), Speed::Double);
-    c.focus(true, Duration::from_millis(20));
-    key(&mut c, KeyT, Released);
-    let messages = tick(&mut c, 20);
-    assert!(!messages.contains("key: Key(23)"), "{messages}");
-    key(&mut c, KeyT, Pressed);
-    assert_eq!(c.session.pacing.effective(), Speed::Double);
-}
-
-#[test]
-fn fast_toggle_restores_each_startup_speed_and_ignores_repeats() {
-    for speed in Speed::ALL {
-        let (mut c, _) = controller_at_speed("", speed);
-        key(&mut c, ControlLeft, Pressed);
-        key(&mut c, AltLeft, Pressed);
-        key(&mut c, KeyU, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        key(&mut c, KeyU, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        key(&mut c, KeyU, Released);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        c.focus(false, Duration::from_millis(20));
-        c.focus(true, Duration::from_millis(20));
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        chord(&mut c, KeyU);
-        assert_eq!(c.session.pacing.effective(), speed);
-        assert_eq!(c.session.audio.muted(), !speed.audio_enabled());
-    }
-}
-
-#[test]
-fn fast_hold_and_toggle_keep_their_states_independent() {
-    let (mut c, _) = controller_at_speed("", Speed::Quadruple);
-    key(&mut c, ControlLeft, Pressed);
-    key(&mut c, AltLeft, Pressed);
-    key(&mut c, KeyT, Pressed);
-    key(&mut c, KeyU, Pressed);
-    key(&mut c, KeyU, Released);
-    key(&mut c, KeyT, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    key(&mut c, KeyT, Pressed);
-    key(&mut c, KeyU, Pressed);
-    key(&mut c, KeyU, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    key(&mut c, KeyT, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Quadruple);
-}
-
-#[test]
-fn fast_chord_letters_never_reach_guest_but_plain_letters_do() {
-    let (mut c, _) = controller("");
-    chord(&mut c, KeyT);
-    chord(&mut c, KeyU);
-    chord(&mut c, KeyU);
-    let messages = tick(&mut c, 20);
-    for letter in [Key::T, Key::U] {
-        for state in [KeyState::Pressed, KeyState::Released] {
-            let event = format!("{:?}", InputEvent::key(PortId(0), letter, state));
-            assert!(!messages.contains(&event), "{messages}");
-        }
-    }
-    for letter in [KeyT, KeyU] {
-        key(&mut c, letter, Pressed);
-        key(&mut c, letter, Released);
-    }
-    let messages = tick(&mut c, 40);
-    for letter in [Key::T, Key::U] {
-        for state in [KeyState::Pressed, KeyState::Released] {
-            let event = format!("{:?}", InputEvent::key(PortId(0), letter, state));
-            assert!(messages.contains(&event), "{messages}");
-        }
-    }
-}
-
-#[test]
-fn fast_held_guest_letter_is_not_reinterpreted_as_a_chord() {
-    for letter in [KeyT, KeyU] {
-        let (mut c, _) = controller("");
-        key(&mut c, letter, Pressed);
-        key(&mut c, ControlLeft, Pressed);
-        key(&mut c, AltLeft, Pressed);
-        key(&mut c, letter, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Normal);
-        key(&mut c, letter, Released);
-        assert_eq!(c.session.pacing.effective(), Speed::Normal);
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn fast_command_chords_hold_toggle_and_consume_letters_on_macos() {
-    let (mut c, _) = controller("");
-    key(&mut c, SuperLeft, Pressed);
-    key(&mut c, KeyT, Pressed);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    key(&mut c, SuperLeft, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Normal);
-    key(&mut c, KeyT, Released);
-    key(&mut c, SuperRight, Pressed);
-    key(&mut c, KeyU, Pressed);
-    key(&mut c, KeyU, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    key(&mut c, KeyU, Pressed);
-    key(&mut c, KeyU, Released);
-    assert_eq!(c.session.pacing.effective(), Speed::Normal);
-    key(&mut c, SuperRight, Released);
-    let messages = tick(&mut c, 20);
-    assert!(!messages.contains("key: Key(23)"), "{messages}");
-    assert!(!messages.contains("key: Key(24)"), "{messages}");
-}
-
-#[test]
-fn fast_window_title_tracks_effective_speed_and_returns_to_machine_name() {
-    for (speed, expected) in [
-        (Speed::Normal, "at-games-open"),
-        (Speed::Double, "at-games-open — set 200%"),
-        (Speed::Quadruple, "at-games-open — set 400%"),
-        (Speed::Unlimited, "at-games-open — unlimited"),
-    ] {
-        let (mut c, _) = controller_at_speed("", speed);
-        assert_eq!(c.window_title("at-games-open"), expected);
-        key(&mut c, ControlLeft, Pressed);
-        key(&mut c, AltLeft, Pressed);
-        key(&mut c, KeyT, Pressed);
-        assert_eq!(c.window_title("at-games-open"), "at-games-open — unlimited");
-        key(&mut c, KeyT, Released);
-        assert_eq!(c.window_title("at-games-open"), expected);
-        chord(&mut c, KeyU);
-        assert_eq!(c.window_title("at-games-open"), "at-games-open — unlimited");
-        chord(&mut c, KeyU);
-        assert_eq!(c.window_title("at-games-open"), expected);
-    }
-}
-
-#[test]
-fn fast_releasing_a_modifier_ends_hold_without_forwarding_t() {
-    for modifier in [ControlLeft, AltLeft] {
-        let (mut c, _) = controller("");
-        key(&mut c, ControlLeft, Pressed);
-        key(&mut c, AltLeft, Pressed);
-        key(&mut c, KeyT, Pressed);
-        assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-        key(&mut c, modifier, Released);
-        assert_eq!(c.session.pacing.effective(), Speed::Normal);
-        key(&mut c, KeyT, Pressed);
-        key(&mut c, KeyT, Released);
-        let messages = tick(&mut c, 20);
-        assert!(!messages.contains("key: Key(23)"), "{messages}");
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn fast_command_modifier_notification_alone_ends_hold() {
-    use winit::keyboard::ModifiersState;
-    let (mut c, _) = controller("");
-    key(&mut c, SuperLeft, Pressed);
-    key(&mut c, KeyT, Pressed);
-    assert_eq!(c.session.pacing.effective(), Speed::Unlimited);
-    c.modifiers_changed(ModifiersState::empty(), Duration::from_millis(20));
-    assert_eq!(c.session.pacing.effective(), Speed::Normal);
-    key(&mut c, KeyT, Released);
-    let messages = tick(&mut c, 20);
-    assert!(!messages.contains("key: Key(23)"), "{messages}");
-}
-
-/// A guest that redraws 18 times a virtual second.
-const DOOM_LIKE: &str = "clock 18000000\nframe 1000000";
-
-/// The 60 Hz paint deadline `frame` of the session's host time.
-fn frame_time(frame: u64) -> Duration {
-    Duration::from_nanos((frame * 1_000_000_000).div_ceil(60))
-}
-
-/// Present the 60 Hz frames `frames` of the session's host time.
-fn present(c: &mut Controller, frames: std::ops::RangeInclusive<u64>) {
-    for frame in frames {
-        assert!(
-            c.tick(frame_time(frame), &mut Vec::new()).unwrap(),
-            "frame {frame}"
-        );
-    }
-}
-
-/// Present `frames` and check that none of them shows rates yet.
-fn present_without_rates(c: &mut Controller, frames: std::ops::RangeInclusive<u64>) {
-    for frame in frames {
-        present(c, frame..=frame);
-        assert_eq!(c.window_title("doom"), "doom", "frame {frame}");
-    }
-}
-
-/// Press or release a whole Ctrl+Alt chord at host time `elapsed`.
-fn chord_at(c: &mut Controller, code: KeyCode, elapsed: Duration) {
-    for (key, state) in [
-        (ControlLeft, Pressed),
-        (AltLeft, Pressed),
-        (code, Pressed),
-        (code, Released),
-        (AltLeft, Released),
-        (ControlLeft, Released),
-    ] {
-        c.key(key, state, elapsed, &mut Vec::new()).unwrap();
-    }
-}
-
-#[test]
-fn title_shows_speed_and_fps_only_after_a_full_second() {
-    let (mut c, _) = controller(DOOM_LIKE);
-    present_without_rates(&mut c, 0..=59);
-    present(&mut c, 60..=60);
-    assert_eq!(c.window_title("doom"), "doom — 100% · 18 fps");
-    // The reading holds until the next window closes.
-    present(&mut c, 61..=119);
-    assert_eq!(c.window_title("doom"), "doom — 100% · 18 fps");
-}
-
-#[test]
-fn only_advances_that_change_the_picture_need_a_paint() {
-    use crate::screen::{needs_paint, Shown};
-    let (mut c, _) = controller(DOOM_LIKE);
-    present(&mut c, 0..=0);
-    let mut painted = Some(Shown::new(c.session.picture(), 960, 720));
-    let mut paints = 0;
-    for frame in 1..=60 {
-        present(&mut c, frame..=frame);
-        if needs_paint(painted, c.session.picture(), 960, 720) {
-            paints += 1;
-            painted = Some(Shown::new(c.session.picture(), 960, 720));
-        }
-    }
-    // A second of 60 Hz deadlines over a guest that redraws 18 times a second.
-    assert_eq!(paints, 18);
-}
-
-#[test]
-fn title_marks_the_selected_speed_apart_from_the_measured_one() {
-    let (mut c, _) = controller_at_speed(DOOM_LIKE, Speed::Double);
-    present(&mut c, 0..=60);
-    assert_eq!(c.window_title("doom"), "doom — set 200% · 200% · 36 fps");
-    // A new pace shows only its label until a window at that pace closes.
-    chord(&mut c, KeyU);
-    assert_eq!(c.window_title("doom"), "doom — unlimited");
-    chord(&mut c, KeyU);
-    assert_eq!(c.window_title("doom"), "doom — set 200%");
-}
-
-#[test]
-fn paused_title_shows_the_label_and_no_rates_until_a_new_second() {
-    let (mut c, _) = controller(DOOM_LIKE);
-    present(&mut c, 0..=60);
-    chord(&mut c, KeyP);
-    assert!(c.paused);
-    assert_eq!(c.window_title("doom"), "doom — paused");
-    // Resumed with no frame presented while paused: the pause itself must
-    // drop the reading and the window it was measuring.
-    chord_at(&mut c, KeyP, Duration::from_secs(5));
-    assert!(!c.paused);
-    assert_eq!(c.window_title("doom"), "doom");
-    // The paused seconds do not count against the kept clock.
-    present_without_rates(&mut c, 300..=359);
-    present(&mut c, 360..=360);
-    assert_eq!(c.window_title("doom"), "doom — 100% · 18 fps");
-}
-
-#[test]
-fn hidden_window_drops_the_rates_until_a_full_second_after_it_shows_again() {
-    let (mut c, _) = controller(DOOM_LIKE);
-    present(&mut c, 0..=60);
-    c.occlude(true, frame_time(60));
-    assert_eq!(c.window_title("doom"), "doom");
-    c.occlude(false, Duration::from_secs(5));
-    present_without_rates(&mut c, 300..=359);
-    present(&mut c, 360..=360);
-    assert_eq!(c.window_title("doom"), "doom — 100% · 18 fps");
-}
-
-#[test]
-fn releasing_a_fast_forward_hold_drops_the_rates_measured_during_it() {
-    let (mut c, _) = controller(DOOM_LIKE);
-    present(&mut c, 0..=60);
-    for key in [ControlLeft, AltLeft, KeyT] {
-        c.key(key, Pressed, frame_time(60), &mut Vec::new())
+fn wait_for(
+    c: &mut Controller,
+    wakes: &Receiver<()>,
+    predicate: impl std::ops::Fn(&SessionSnapshot) -> bool,
+) -> SessionSnapshot {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let snapshot = c
+            .threaded()
+            .request(SessionCommand::Snapshot)
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
             .unwrap();
+        if predicate(&snapshot) {
+            return snapshot;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "worker did not publish the expected state"
+        );
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
     }
-    assert_eq!(c.window_title("doom"), "doom — unlimited");
-    // An Unlimited slice that runs fully never ends, so the hold runs on the
-    // host's slice budget; only the shape of its reading is checked.
-    c.session.full_slices = false;
-    present(&mut c, 61..=121);
-    let held = c.window_title("doom");
-    assert!(held.starts_with("doom — unlimited · "), "{held}");
-    assert!(held.ends_with(" fps"), "{held}");
-    c.key(KeyT, Released, frame_time(121), &mut Vec::new())
-        .unwrap();
-    assert_eq!(c.session.pacing.effective(), Speed::Normal);
-    assert_eq!(c.window_title("doom"), "doom");
 }
 
 #[test]
-fn a_machine_that_powers_off_loses_its_rates_on_the_next_tick() {
-    let (mut c, _) = controller(&format!("{DOOM_LIKE}\nat 20000000 power-off"));
-    present(&mut c, 0..=60);
-    assert_eq!(c.window_title("doom"), "doom — 100% · 18 fps");
-    let mut frame = 60;
-    while c.session.running {
-        frame += 1;
-        assert!(frame < 120, "the machine never powered off");
-        present(&mut c, frame..=frame);
-    }
+fn worker_advances_and_publishes_without_a_window_tick() {
+    let (mut c, _, wakes) = controller("at 10 halt", Speed::Normal);
+    assert_eq!(sync(&mut c).ticks, Ticks(0));
+    c.occlude(false);
+    let snapshot = wait_for(&mut c, &wakes, |s| s.halted);
+    assert!(snapshot.ticks.0 >= 10);
+    let update = next_update(&mut c, &wakes, &mut Vec::new()).unwrap();
     assert!(matches!(
-        c.session.machine().status(),
-        Status::Off | Status::Finished
+        update.picture,
+        machine_view::threaded::PictureUpdate::Replace(_)
     ));
-    c.tick(frame_time(frame + 1), &mut Vec::new()).unwrap();
-    assert_eq!(c.window_title("doom"), "doom");
+}
+
+#[test]
+fn worker_error_is_reported_by_update_and_by_close_before_its_event() {
+    for read_update in [false, true] {
+        let (mut c, _, wakes) = controller("at 10 fail scripted failure", Speed::Normal);
+        c.occlude(false);
+        wait_for(&mut c, &wakes, |s| s.error.is_some());
+        if read_update {
+            let mut warnings = Vec::new();
+            assert!(next_update(&mut c, &wakes, &mut warnings).is_err());
+            assert!(String::from_utf8(warnings)
+                .unwrap()
+                .contains("machine stopped: "));
+        }
+        assert!(c
+            .close(&mut Vec::new())
+            .unwrap_err()
+            .to_string()
+            .contains("scripted failure"));
+    }
+}
+
+#[test]
+fn worker_panic_reaches_error_path_and_finish_is_not_lost() {
+    let (mut c, trace, wakes) = controller("# panic-run", Speed::Normal);
+    c.occlude(false);
+    // The panic exits the worker, so use publications rather than a query reply.
+    let mut error = None;
+    for _ in 0..100 {
+        match c.take_update(&mut Vec::new()) {
+            Err(failure) => {
+                error = Some(failure.to_string());
+                break;
+            }
+            Ok(_) => {
+                wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+        }
+    }
+    assert!(error.unwrap().contains("scripted worker panic"));
+    assert!(c
+        .close(&mut Vec::new())
+        .unwrap_err()
+        .to_string()
+        .contains("scripted worker panic"));
+    assert_eq!(trace.lock().unwrap().finishes, 1);
+}
+
+#[test]
+fn state_replies_own_bytes_and_load_restores_tick_and_picture_state() {
+    let (mut c, _, wakes) = controller("at 10 halt", Speed::Normal);
+    let bytes = c
+        .threaded()
+        .request(SessionCommand::SaveState)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    c.occlude(false);
+    wait_for(&mut c, &wakes, |s| s.halted);
+    c.occlude(true);
+    c.threaded()
+        .request(|reply| SessionCommand::LoadState(bytes, reply))
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(sync(&mut c).ticks, Ticks(0));
+    let mut cleared = false;
+    for _ in 0..100 {
+        if let Some(update) = c.take_update(&mut Vec::new()).unwrap() {
+            if matches!(update.picture, machine_view::threaded::PictureUpdate::Clear) {
+                cleared = true;
+                break;
+            }
+        }
+        wakes.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    assert!(cleared);
+    let refusal = c
+        .threaded()
+        .request(|reply| SessionCommand::LoadState(vec![0], reply))
+        .unwrap()
+        .recv()
+        .unwrap();
+    assert!(refusal.is_err());
+}
+
+#[test]
+fn published_counters_drive_rates_and_speed_pause_occlusion_reset_them() {
+    let (mut c, _, _) = controller("", Speed::Normal);
+    let mut sample = c.snapshot.clone();
+    sample.occluded = false;
+    for frame in 0..=60 {
+        sample.elapsed = Duration::from_nanos((frame * 1_000_000_000u64).div_ceil(60));
+        sample.ticks = Ticks(frame * 100);
+        c.picture_serial = Some(frame * 18 / 60);
+        c.observe(&sample);
+    }
+    assert_eq!(c.window_title("game"), "game — 100% · 18 fps");
+    sample.effective_speed = Speed::Double;
+    c.observe(&sample);
+    assert_eq!(c.window_title("game"), "game — set 200%");
+    c.paused = true;
+    sample.paused = true;
+    c.observe(&sample);
+    assert_eq!(c.window_title("game"), "game — paused");
+    c.paused = false;
+    sample.paused = false;
+    sample.occluded = true;
+    c.observe(&sample);
+    assert_eq!(c.window_title("game"), "game — set 200%");
+    sample.running = false;
+    c.observe(&sample);
+    assert!(c.meter.reading().is_none());
+}
+
+#[test]
+fn absolute_pointer_uses_picture_coordinates_without_relative_motion() {
+    let (mut c, trace, _) = controller("# absolute", Speed::Normal);
+    assert!(sync(&mut c).aims);
+    c.pointer(Some((123, 456)));
+    c.pointer(None);
+    c.motion(3.0, 2.0);
+    sync(&mut c);
+    let inputs = trace.lock().unwrap().inputs.clone();
+    assert!(inputs.contains(&InputEvent::pointer_position(PortId(1), Some((123, 456)))));
+    assert!(inputs.contains(&InputEvent::pointer_position(PortId(1), None)));
+    assert!(!trace
+        .lock()
+        .unwrap()
+        .inputs
+        .contains(&InputEvent::pointer_motion(PortId(1), 3, -2)));
+}
+
+#[test]
+fn media_chords_and_explicit_operations_keep_order() {
+    let media = format!("media-changes\nslot 0 floppy removable test\nmedium 0 test {} 0 First\nmedium 0 test {} 0 Second\nslot 1 floppy removable test\nmedium 1 test {} 0 Other", "00".repeat(32), "11".repeat(32), "22".repeat(32));
+    let (mut c, trace, _) = controller(&media, Speed::Normal);
+    c.send(SessionCommand::Media(SlotId(0), MediaAction::Insert(0)));
+    chord(&mut c, KeyF);
+    key(&mut c, ShiftLeft, Pressed);
+    chord(&mut c, KeyE);
+    key(&mut c, ShiftLeft, Released);
+    c.threaded()
+        .request(SessionCommand::ApplyMedia)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        trace.lock().unwrap().media,
+        [
+            (SlotId(0), MediaAction::Insert(0)),
+            (SlotId(0), MediaAction::Next),
+            (SlotId(1), MediaAction::Eject)
+        ]
+    );
+    c.threaded()
+        .request(|reply| SessionCommand::Reset(ResetKind::Hard, reply))
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    c.threaded()
+        .request(SessionCommand::ResetHalted)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(trace.lock().unwrap().resets, [ResetKind::Hard]);
+    c.send(SessionCommand::Media(SlotId(0), MediaAction::Insert(99)));
+    c.threaded()
+        .request(SessionCommand::ApplyMedia)
+        .unwrap()
+        .recv()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        trace.lock().unwrap().media.last(),
+        Some(&(SlotId(0), MediaAction::Insert(99)))
+    );
+}
+
+#[test]
+fn untaken_diagnostics_survive_close_and_are_not_repeated() {
+    let (mut c, _, wakes) =
+        controller("at 5 warning runtime diagnostic\nat 10 halt", Speed::Normal);
+    c.occlude(false);
+    wait_for(&mut c, &wakes, |s| s.halted);
+    let mut warnings = Vec::new();
+    c.close(&mut warnings).unwrap();
+    assert!(String::from_utf8_lossy(&warnings).contains("factory diagnostic"));
+    assert!(String::from_utf8_lossy(&warnings).contains("runtime diagnostic"));
+    let first = warnings.clone();
+    c.close(&mut warnings).unwrap();
+    assert_eq!(warnings, first);
+}
+
+#[test]
+fn construction_errors_and_panics_return_without_a_window() {
+    let failure = Controller::new(|_| Err("construction failed".into()), Speed::Normal, || {});
+    assert!(failure
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("construction failed"));
+    let failure = Controller::new(|_| panic!("construction panicked"), Speed::Normal, || {});
+    assert!(failure
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("construction panicked"));
+}
+
+#[test]
+fn pad_keys_and_binding_changes_are_forwarded_to_worker() {
+    use unemu_core_api::PadControl;
+    let (mut c, trace, _) = controller("# pad-only", Speed::Normal);
+    key(&mut c, ArrowUp, Pressed);
+    key(&mut c, ArrowUp, Released);
+    let mut bindings = machine_view::pads::PadBindings::empty();
+    bindings.bind(0, PadControl::B, Key::X);
+    c.send(SessionCommand::PadBindings(bindings.clone()));
+    key(&mut c, KeyX, Pressed);
+    key(&mut c, KeyX, Released);
+    assert_eq!(sync(&mut c).pad_bindings, bindings);
+    let inputs = trace.lock().unwrap().inputs.clone();
+    assert!(inputs.contains(&InputEvent::pad(PortId(2), PadControl::Up, true)));
+    assert!(inputs.contains(&InputEvent::pad(PortId(2), PadControl::B, true)));
+    assert!(inputs.contains(&InputEvent::pad(PortId(2), PadControl::B, false)));
+}
+
+#[test]
+fn close_prevents_an_advance_error_between_barrier_and_finish() {
+    for fail_finish in [false, true] {
+        let (mut c, trace, wakes) = controller(
+            if fail_finish {
+                "battery\n# fail-finish"
+            } else {
+                ""
+            },
+            Speed::Unlimited,
+        );
+        c.occlude(false);
+        let observed = trace.clone();
+        let result = c.close_with_barrier(&mut Vec::new(), |session, snapshot| {
+            let snapshot = snapshot.as_ref().unwrap();
+            assert!(snapshot.error.is_none());
+            observed.lock().unwrap().fail_after_barrier = true;
+            session.send(SessionCommand::Resync).unwrap();
+            let query = || {
+                session
+                    .request(SessionCommand::Snapshot)
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap()
+            };
+            let mut final_snapshot = query();
+            if !snapshot.occluded {
+                // Hold Finish back until the newly armed advance has failed.
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while final_snapshot.error.is_none() {
+                    wakes
+                        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                        .unwrap();
+                    final_snapshot = query();
+                }
+                assert!(observed.lock().unwrap().late_runs > 0);
+            } else {
+                assert_eq!(final_snapshot.ticks, snapshot.ticks);
+                assert!(final_snapshot.error.is_none());
+            }
+        });
+        if trace.lock().unwrap().late_runs > 0 {
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("failure after close barrier"));
+        } else if fail_finish {
+            assert!(result.unwrap_err().to_string().contains("finish failed"));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(trace.lock().unwrap().finishes, 1);
+    }
+}
+
+#[test]
+fn app_focus_return_resends_stationary_pointer_and_allows_recapture() {
+    for absolute in [false, true] {
+        let (controller, trace, _) =
+            controller(if absolute { "# absolute" } else { "" }, Speed::Normal);
+        let mut app = crate::App {
+            picture: None,
+            captured: false,
+            pointer_position: None,
+            controller,
+            title: String::new(),
+            shown_title: String::new(),
+            window: None,
+            surface: None,
+            failure: None,
+            cursor: Some((100.0, 100.0)),
+            painted: None,
+        };
+        let position = Some((123, 456));
+        app.pointer_at(position);
+        app.controller.button(MouseButton::Left, Pressed);
+        app.controller.button(MouseButton::Left, Released);
+        assert_eq!(sync(&mut app.controller).pointer_captured, !absolute);
+        app.focus_at(false, position);
+        assert!(!sync(&mut app.controller).pointer_captured);
+        let before = trace.lock().unwrap().inputs.len();
+        app.focus_at(true, position);
+        app.controller.button(MouseButton::Left, Pressed);
+        let snapshot = sync(&mut app.controller);
+        assert_eq!(snapshot.pointer_captured, !absolute);
+        if absolute {
+            assert!(trace.lock().unwrap().inputs[before..]
+                .contains(&InputEvent::pointer_position(PortId(1), position)));
+        }
+        app.controller.close(&mut Vec::new()).unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn command_release_follows_capture_click_without_a_publication() {
+    let (mut c, trace, _) = controller("", Speed::Normal);
+    let stale = c.snapshot.clone();
+    c.pointer(Some((1, 1)));
+    c.button(MouseButton::Left, Pressed);
+    c.observe(&stale);
+    assert!(!c.snapshot.pointer_captured);
+    key(&mut c, SuperLeft, Pressed);
+    key(&mut c, KeyG, Pressed);
+    key(&mut c, KeyG, Released);
+    assert!(!sync(&mut c).pointer_captured);
+    assert!(!c.wants_capture());
+    for state in [KeyState::Pressed, KeyState::Released] {
+        assert!(!trace
+            .lock()
+            .unwrap()
+            .inputs
+            .contains(&InputEvent::key(PortId(0), Key::G, state)));
+    }
+    c.grab_failed().unwrap();
+    assert!(!c.capture_requested);
+    c.close(&mut Vec::new()).unwrap();
+}
+
+#[test]
+fn quick_speed_changes_discard_samples_before_the_final_publication() {
+    let (mut c, _, wakes) = controller("", Speed::Normal);
+    let mut sample = c.snapshot.clone();
+    sample.occluded = false;
+    sample.elapsed = Duration::ZERO;
+    sample.ticks = Ticks(0);
+    let stale = sample.clone();
+    c.observe(&sample);
+    sample.elapsed = Duration::from_secs(1);
+    sample.ticks = Ticks(6000);
+    c.observe(&sample);
+    assert!(c.meter.reading().is_some());
+    c.send(SessionCommand::Speed(Speed::Unlimited));
+    c.send(SessionCommand::Speed(Speed::Normal));
+    assert!(c.meter.reading().is_none());
+    // Wait for commands without observing their intermediate publications.
+    let boundary = c
+        .threaded()
+        .request(SessionCommand::Snapshot)
+        .unwrap()
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let final_update = loop {
+        if let Some(update) = c.threaded().take_update() {
+            if update.snapshot.elapsed >= boundary.elapsed {
+                break update;
+            }
+        }
+        wakes
+            .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            .unwrap();
+    };
+    assert_eq!(final_update.snapshot.effective_speed, Speed::Normal);
+    c.observe(&stale);
+    // Controlled counters close a full meter window without a host-time wait.
+    sample = final_update.snapshot;
+    sample.occluded = false;
+    sample.elapsed += Duration::from_secs(2);
+    sample.ticks = Ticks(100_000);
+    c.observe(&sample);
+    assert!(c.meter.reading().is_none());
+    sample.elapsed += Duration::from_secs(1);
+    sample.ticks.0 += 6000;
+    c.observe(&sample);
+    assert_eq!(c.meter.reading().unwrap().speed_percent, 100);
+    c.close(&mut Vec::new()).unwrap();
 }

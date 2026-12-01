@@ -152,11 +152,22 @@ on stderr and leave the picture running. Linux needs ALSA (`libasound.so.2`;
 Linux also needs `pkg-config` and `libasound2-dev`; the Nix devShell supplies
 both through `pkg-config` and `alsa-lib`.
 
+Emulation runs on its own thread through `machine-view::ThreadedSession`.
+The machine and session are constructed there; that thread owns pacing,
+audio and finish. The window forwards input and operations as commands and
+presents the latest picture on a winit proxy user event. Window work never
+advances the session. Slow presentation replaces pending pictures instead
+of queuing frames; warnings accumulate until read. A load with no completed
+picture clears the window. Worker errors and panics use the error path and
+a failing exit code, including when close arrives before their user event.
+Host scheduling can change the virtual boundary at which live input arrives;
+recorded replay must use the applied virtual boundary, not host event time.
+
 The window title is the resolved machine name (the file stem when unnamed).
 While the effective speed differs from 100%, it appends the selected speed,
 for example `at-games-open — set 200%` or `at-games-open — unlimited`. Once
 the machine has run for a full second at one pace, the title also shows what
-it measured over the last second, refreshed about once a second:
+it measured from published counters over the last second, refreshed about once a second:
 
 ```text
 doom-486-local — 100% · 18 fps

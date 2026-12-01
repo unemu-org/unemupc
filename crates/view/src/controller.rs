@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! Window-independent host controls and session scheduling.
-//! Host durations pace presentation only; see backlog/docs/architecture.md § Contracts and ownership.
+//! Window-independent controls for a session owned by its emulation thread.
+//! Publications describe the machine without lending it to the window;
+//! see backlog/docs/architecture.md § Contracts and ownership.
 
 use crate::meter::{RateMeter, Sample};
 use machine_view::{
-    pacing::{self, Speed},
-    Session,
+    pacing::Speed,
+    threaded::{SessionCommand, SessionSnapshot, SessionUpdate, ThreadError},
+    Session, ThreadedSession,
 };
-use std::{collections::BTreeSet, error::Error, io::Write, time::Duration};
-use unemu_core_api::{Machine, ResetKind};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    io::Write,
+    sync::mpsc::{Receiver, TryRecvError},
+};
+use unemu_core_api::ResetKind;
 use winit::{
     event::{ElementState, MouseButton},
     keyboard::KeyCode,
@@ -16,107 +23,270 @@ use winit::{
 
 pub type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+type SnapshotReply = Receiver<std::result::Result<SessionSnapshot, ThreadError>>;
+
+// A command reply marks a boundary that an older, coalesced publication cannot cross.
+struct PublicationBarrier {
+    reply: SnapshotReply,
+    after: Option<std::time::Duration>,
+}
+
+impl PublicationBarrier {
+    fn accepts(
+        pending: &mut Option<Self>,
+        snapshot: &SessionSnapshot,
+    ) -> std::result::Result<bool, ThreadError> {
+        let Some(barrier) = pending else {
+            return Ok(true);
+        };
+        if barrier.after.is_none() {
+            match barrier.reply.try_recv() {
+                Ok(result) => barrier.after = Some(result?.elapsed),
+                Err(TryRecvError::Empty) => return Ok(false),
+                Err(TryRecvError::Disconnected) => return Err(ThreadError::Disconnected),
+            }
+        }
+        if snapshot.elapsed < barrier.after.unwrap() {
+            return Ok(false);
+        }
+        *pending = None;
+        Ok(true)
+    }
+}
+
 pub struct Controller {
-    pub session: Session,
+    session: Option<ThreadedSession>,
+    pub snapshot: SessionSnapshot,
     pub paused: bool,
     startup_speed: Speed,
     unlimited: bool,
     focused: bool,
-    occluded: bool,
     keys: BTreeSet<KeyCode>,
     swallowed: BTreeSet<KeyCode>,
-    closed: bool,
-    error_reported: bool,
+    transport_error: Option<ThreadError>,
+    resets: Vec<Receiver<std::result::Result<(), ThreadError>>>,
+    pointer_blocked: bool,
+    pointer_inside: bool,
+    capture_requested: bool,
+    capture_pending: Option<PublicationBarrier>,
+    selected_speed: Speed,
+    fast_forward: bool,
+    speed_pending: Option<PublicationBarrier>,
+    pointer_pending: Vec<SessionCommand>,
+    pointer_release: Option<Receiver<std::result::Result<SessionSnapshot, ThreadError>>>,
     meter: RateMeter,
-    /// The effective speed the meter's window was measured at.
     metered: Speed,
+    picture_serial: Option<u64>,
 }
 
 impl Controller {
-    pub fn new(machine: Box<dyn Machine>, speed: Speed, warnings: &mut impl Write) -> Result<Self> {
-        let display = machine
-            .description()
-            .displays
-            .first()
-            .ok_or("machine has no display")?
-            .id;
-        let meter = RateMeter::new(machine.description().clock);
-        let mut session = Session::new(machine, display, warnings)?;
-        session.select_speed(speed, Duration::ZERO);
-        session.next_paint = Some(Duration::ZERO);
+    pub fn new<F, W>(factory: F, speed: Speed, wake: W) -> Result<Self>
+    where
+        F: FnOnce(&mut Vec<u8>) -> Result<Session> + Send + 'static,
+        W: Fn() + Send + 'static,
+    {
+        let session = ThreadedSession::spawn(factory, wake)?;
+        let snapshot = session.request(SessionCommand::Snapshot)?.recv()??;
         Ok(Self {
-            metered: session.pacing.effective(),
-            meter,
-            session,
+            meter: RateMeter::new(snapshot.clock),
+            metered: snapshot.effective_speed,
+            picture_serial: None,
+            capture_requested: snapshot.pointer_captured,
+            snapshot,
+            session: Some(session),
             paused: false,
             startup_speed: speed,
             unlimited: false,
             focused: true,
-            occluded: false,
             keys: BTreeSet::new(),
             swallowed: BTreeSet::new(),
-            closed: false,
-            error_reported: false,
+            transport_error: None,
+            resets: Vec::new(),
+            pointer_blocked: false,
+            pointer_inside: false,
+            capture_pending: None,
+            selected_speed: speed,
+            fast_forward: false,
+            speed_pending: None,
+            pointer_pending: Vec::new(),
+            pointer_release: None,
         })
     }
 
-    /// True when the machine advanced, even if it stopped at this boundary;
-    /// the caller then repaints only if what the window shows changed
-    /// ([`crate::screen::needs_paint`]).
-    pub fn tick(&mut self, elapsed: Duration, warnings: &mut impl Write) -> Result<bool> {
-        let live = self.session.running && !self.paused && !self.occluded;
-        let (advance, deadline) = pacing::wake(elapsed, self.session.next_paint, live);
-        self.session.next_paint = deadline;
-        if !live {
-            self.meter.reset();
-        }
-        self.follow_speed();
-        if advance {
-            self.session.advance_with_warnings(elapsed, warnings)?;
-            self.meter.observe(Sample {
-                elapsed,
-                ticks: self.session.machine().now().0,
-                picture: self.session.picture().map(|picture| picture.serial),
-            });
-        }
-        if !self.error_reported {
-            if let Some(error) = &self.session.error {
-                writeln!(warnings, "machine stopped: {error}")?;
-                self.error_reported = true;
+    fn threaded(&self) -> &ThreadedSession {
+        self.session
+            .as_ref()
+            .expect("commands require a live session")
+    }
+
+    pub fn send(&mut self, command: SessionCommand) {
+        let speed_changed = match &command {
+            SessionCommand::Speed(speed) => {
+                let changed = self.selected_speed != *speed;
+                self.selected_speed = *speed;
+                changed
+            }
+            SessionCommand::FastForward(held) => {
+                let changed = self.fast_forward != *held;
+                self.fast_forward = *held;
+                changed
+            }
+            _ => false,
+        };
+        let capture = match &command {
+            SessionCommand::PointerInside(inside) => {
+                self.pointer_inside = *inside;
+                None
+            }
+            SessionCommand::Focus(false) | SessionCommand::Paused(true) => {
+                self.pointer_inside = false;
+                Some(false)
+            }
+            SessionCommand::ReleasePointer => Some(false),
+            SessionCommand::RecapturePointer => Some(true),
+            SessionCommand::MouseButton(_, ElementState::Pressed)
+                if self.pointer_inside && !self.snapshot.aims && self.snapshot.running =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(session) = &self.session {
+            if let Err(error) = session.send(command) {
+                self.transport_error.get_or_insert(error);
+                return;
+            }
+            if speed_changed {
+                self.meter.reset();
+                self.speed_pending = self.publication_barrier();
+            }
+            if let Some(captured) = capture {
+                self.capture_requested = captured;
+                self.capture_pending = self.publication_barrier();
             }
         }
-        self.session.audio.check_failure(warnings);
-        Ok(advance)
     }
 
-    /// Start a new measurement window when the effective speed changed, so
-    /// no reading mixes two paces.
-    fn follow_speed(&mut self) {
-        let speed = self.session.pacing.effective();
-        if speed != self.metered {
-            self.meter.reset();
-            self.metered = speed;
+    fn publication_barrier(&mut self) -> Option<PublicationBarrier> {
+        match self.threaded().request(SessionCommand::Snapshot) {
+            Ok(reply) => Some(PublicationBarrier { reply, after: None }),
+            Err(error) => {
+                self.transport_error.get_or_insert(error);
+                None
+            }
         }
     }
 
-    /// True means quit, after the machine has finished successfully.
+    pub fn take_update(&mut self, warnings: &mut impl Write) -> Result<Option<SessionUpdate>> {
+        let update = self.threaded().take_update();
+        if let Some(update) = &update {
+            write!(warnings, "{}", update.warnings)?;
+            match &update.picture {
+                machine_view::threaded::PictureUpdate::Keep => {}
+                machine_view::threaded::PictureUpdate::Replace(picture) => {
+                    self.picture_serial = Some(picture.serial)
+                }
+                machine_view::threaded::PictureUpdate::Clear => self.picture_serial = None,
+            }
+            self.observe(&update.snapshot);
+        }
+        if let Some(error) = self.snapshot.error.clone().or(self.transport_error.take()) {
+            writeln!(warnings, "machine stopped: {error}")?;
+            return Err(error.into());
+        }
+        self.poll_replies(warnings)?;
+        Ok(update)
+    }
+
+    fn observe(&mut self, snapshot: &SessionSnapshot) {
+        match PublicationBarrier::accepts(&mut self.capture_pending, snapshot) {
+            Ok(true) => self.capture_requested = snapshot.pointer_captured,
+            Ok(false) => {}
+            Err(error) => {
+                self.transport_error.get_or_insert(error);
+            }
+        }
+        let metering = PublicationBarrier::accepts(&mut self.speed_pending, snapshot)
+            .unwrap_or_else(|error| {
+                self.transport_error.get_or_insert(error);
+                false
+            });
+        if snapshot.effective_speed != self.metered
+            || snapshot.ticks < self.snapshot.ticks
+            || !snapshot.running
+            || snapshot.paused
+            || snapshot.occluded
+        {
+            self.meter.reset();
+        }
+        self.metered = snapshot.effective_speed;
+        if metering && snapshot.running && !snapshot.paused && !snapshot.occluded {
+            self.meter.observe(Sample {
+                elapsed: snapshot.elapsed,
+                ticks: snapshot.ticks.0,
+                picture: self.picture_serial,
+            });
+        }
+        self.snapshot = snapshot.clone();
+    }
+
+    fn poll_replies(&mut self, warnings: &mut impl Write) -> Result<()> {
+        let mut pending = Vec::new();
+        for reply in self.resets.drain(..) {
+            match reply.try_recv() {
+                Ok(result) => {
+                    result?;
+                    writeln!(warnings, "machine reset")?;
+                }
+                Err(TryRecvError::Empty) => pending.push(reply),
+                Err(TryRecvError::Disconnected) => return Err(ThreadError::Disconnected.into()),
+            }
+        }
+        self.resets = pending;
+        if let Some(reply) = self.pointer_release.take() {
+            match reply.try_recv() {
+                Ok(result) => {
+                    self.snapshot.pointer_captured = result?.pointer_captured;
+                    self.pointer_blocked = false;
+                    for command in std::mem::take(&mut self.pointer_pending) {
+                        self.send(command);
+                    }
+                }
+                Err(TryRecvError::Empty) => self.pointer_release = Some(reply),
+                Err(TryRecvError::Disconnected) => return Err(ThreadError::Disconnected.into()),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn wants_capture(&self) -> bool {
+        self.snapshot.pointer_captured && self.capture_requested && !self.pointer_blocked
+    }
+
+    /// The barrier prevents another capture click from overtaking a failed grab.
+    pub fn grab_failed(&mut self) -> Result<()> {
+        self.pointer_blocked = true;
+        self.send(SessionCommand::ReleasePointer);
+        self.pointer_release = Some(self.threaded().request(SessionCommand::Snapshot)?);
+        Ok(())
+    }
+
     pub fn key(
         &mut self,
         key: KeyCode,
         state: ElementState,
-        elapsed: Duration,
         warnings: &mut impl Write,
     ) -> Result<bool> {
-        let quit = self.route_key(key, state, elapsed, warnings);
-        self.follow_speed();
-        quit
+        if self.session.is_none() {
+            return Ok(false);
+        }
+        self.route_key(key, state, warnings)
     }
 
     fn route_key(
         &mut self,
         key: KeyCode,
         state: ElementState,
-        elapsed: Duration,
         warnings: &mut impl Write,
     ) -> Result<bool> {
         use KeyCode::*;
@@ -131,7 +301,7 @@ impl Controller {
             if state == ElementState::Released {
                 self.swallowed.remove(&key);
                 if key == KeyT {
-                    self.session.hold_fast_forward(false, elapsed);
+                    self.send(SessionCommand::FastForward(false));
                 }
             }
             return Ok(false);
@@ -154,46 +324,41 @@ impl Controller {
             )
             && !(control && alt || command)
         {
-            self.session.hold_fast_forward(false, elapsed);
+            self.send(SessionCommand::FastForward(false));
         }
         let command_chord = command
-            && (matches!(key, KeyT | KeyU) || (key == KeyG && self.session.mouse.captured()));
+            && (matches!(key, KeyT | KeyU)
+                || (key == KeyG && self.capture_requested && !self.pointer_blocked));
         if fresh
             && (command_chord
                 || (control && alt && matches!(key, KeyR | KeyP | KeyQ | KeyT | KeyU)))
         {
             self.swallowed.insert(key);
             match key {
-                KeyG => self.session.release_pointer(),
-                KeyT => self.session.hold_fast_forward(true, elapsed),
+                KeyG => self.send(SessionCommand::ReleasePointer),
+                KeyT => self.send(SessionCommand::FastForward(true)),
                 KeyU => {
                     self.unlimited = !self.unlimited;
-                    self.session.select_speed(
-                        if self.unlimited {
-                            Speed::Unlimited
-                        } else {
-                            self.startup_speed
-                        },
-                        elapsed,
-                    );
+                    self.send(SessionCommand::Speed(if self.unlimited {
+                        Speed::Unlimited
+                    } else {
+                        self.startup_speed
+                    }));
                 }
                 KeyR => {
-                    self.session.release_pointer();
-                    self.session.reset(ResetKind::Soft, elapsed, warnings)?;
-                    self.session.next_paint = Some(elapsed);
-                    writeln!(warnings, "machine reset")?;
+                    self.send(SessionCommand::ReleasePointer);
+                    let reply = self
+                        .threaded()
+                        .request(|reply| SessionCommand::Reset(ResetKind::Soft, reply))?;
+                    self.resets.push(reply);
                 }
                 KeyP => {
                     self.paused = !self.paused;
                     self.meter.reset();
-                    if self.paused {
-                        self.session.focus_changed(false);
-                        self.session.audio.discard_pending();
-                    } else {
-                        self.session.focus_changed(self.focused);
+                    self.send(SessionCommand::Paused(self.paused));
+                    if !self.paused {
+                        self.send(SessionCommand::Focus(self.focused));
                     }
-                    self.session
-                        .occlusion_changed(self.paused || self.occluded, elapsed);
                     writeln!(
                         warnings,
                         "{}",
@@ -207,7 +372,7 @@ impl Controller {
                 _ => {}
             }
         } else if self.focused && (!self.paused || state == ElementState::Released) {
-            self.session.key_event(key, state);
+            self.send(SessionCommand::Key(key, state));
         }
         Ok(false)
     }
@@ -215,7 +380,7 @@ impl Controller {
     /// The machine name, then the speed label when it is not 100% and the
     /// measured rates of the last full second; only `paused` while paused.
     pub fn window_title(&self, name: &str) -> String {
-        let speed = self.session.pacing.effective();
+        let speed = self.snapshot.effective_speed;
         let mut fields = Vec::new();
         if self.paused {
             fields.push("paused".to_owned());
@@ -238,77 +403,109 @@ impl Controller {
     }
 
     #[cfg(target_os = "macos")]
-    pub fn modifiers_changed(
-        &mut self,
-        modifiers: winit::keyboard::ModifiersState,
-        elapsed: Duration,
-    ) {
+    pub fn modifiers_changed(&mut self, modifiers: winit::keyboard::ModifiersState) {
         // macOS can report Command release without a keyboard event.
         if !modifiers.super_key() {
             for key in [KeyCode::SuperLeft, KeyCode::SuperRight] {
                 if self.keys.remove(&key) {
-                    self.session.key_event(key, ElementState::Released);
+                    self.send(SessionCommand::Key(key, ElementState::Released));
                 }
             }
             if !(modifiers.control_key() && modifiers.alt_key()) {
-                self.session.hold_fast_forward(false, elapsed);
+                self.send(SessionCommand::FastForward(false));
             }
         }
-        self.follow_speed();
     }
 
-    pub fn focus(&mut self, focused: bool, elapsed: Duration) {
+    pub fn focus(&mut self, focused: bool) {
         self.focused = focused;
         if !focused {
-            self.session.hold_fast_forward(false, elapsed);
+            self.send(SessionCommand::FastForward(false));
             self.keys.clear();
             self.swallowed.clear();
         }
-        self.follow_speed();
-        self.session.focus_changed(focused && !self.paused);
+        self.send(SessionCommand::Focus(focused && !self.paused));
     }
 
-    pub fn occlude(&mut self, occluded: bool, elapsed: Duration) {
-        self.occluded = occluded;
+    pub fn occlude(&mut self, occluded: bool) {
         if occluded {
             self.meter.reset();
         }
-        self.session
-            .occlusion_changed(self.paused || occluded, elapsed);
+        self.send(SessionCommand::Occluded(occluded));
         if occluded {
-            self.session.release_pointer();
-            self.session.audio.discard_pending();
+            self.send(SessionCommand::ReleasePointer);
+            self.send(SessionCommand::DiscardAudio);
+        }
+    }
+
+    fn pointer_command(&mut self, command: SessionCommand) {
+        if self.pointer_blocked {
+            self.pointer_pending.push(command);
+        } else {
+            self.send(command);
         }
     }
 
     pub fn pointer(&mut self, position: Option<(u16, u16)>) {
-        self.session.mouse.pointer_inside(position.is_some());
+        self.pointer_command(SessionCommand::PointerInside(position.is_some()));
         if !self.paused {
-            self.session.pointer_at(position);
+            self.pointer_command(SessionCommand::PointerAt(position));
         }
     }
 
     pub fn button(&mut self, button: MouseButton, state: ElementState) {
         if !self.paused && self.focused {
-            self.session.mouse_button(button, state);
+            self.pointer_command(SessionCommand::MouseButton(button, state));
         }
     }
 
     pub fn motion(&mut self, dx: f64, dy: f64) {
         if !self.paused && self.focused {
-            self.session.mouse_motion(dx, dy);
+            self.pointer_command(SessionCommand::MouseMotion(dx, dy));
         }
     }
 
     pub fn close(&mut self, warnings: &mut impl Write) -> Result<()> {
-        if self.closed {
+        self.close_with_barrier(warnings, |_, _| {})
+    }
+
+    fn close_with_barrier(
+        &mut self,
+        warnings: &mut impl Write,
+        after_barrier: impl FnOnce(&ThreadedSession, &Option<SessionSnapshot>),
+    ) -> Result<()> {
+        let Some(session) = self.session.take() else {
             return Ok(());
+        };
+        // No advance may start after the barrier: FinishReport only carries
+        // finalization errors, which can hide an intervening worker failure.
+        let _ = session.send(SessionCommand::Occluded(true));
+        // Shutdown is allowed to wait: retain a worker error even when close
+        // wins the race against its publication's window event.
+        let snapshot = session
+            .request(SessionCommand::Snapshot)
+            .ok()
+            .and_then(|reply| reply.recv().ok())
+            .and_then(|result| result.ok());
+        after_barrier(&session, &snapshot);
+        let report = session.finish();
+        write!(warnings, "{}", report.warnings)?;
+        let replies = self.poll_replies(warnings);
+        let worker_error = snapshot
+            .and_then(|snapshot| snapshot.error)
+            .or_else(|| self.snapshot.error.clone())
+            .or(self.transport_error.take());
+        if let Some(error) = worker_error {
+            if let Err(finish_error) = &report.result {
+                if *finish_error != error {
+                    writeln!(warnings, "finish: {finish_error}")?;
+                }
+            }
+            return Err(error.into());
         }
-        // A failed finish may leave storage uncertain; exit paths must not retry it.
-        self.closed = true;
-        self.session.release_pointer();
-        self.session.audio.discard_pending();
-        self.session.finish(warnings)
+        report.result?;
+        replies?;
+        Ok(())
     }
 }
 

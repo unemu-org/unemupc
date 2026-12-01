@@ -9,21 +9,29 @@ mod screen;
 
 use args::Args;
 use controller::Controller;
-use std::{
-    num::NonZeroU32,
-    sync::Arc,
-    time::{Duration, Instant},
+use machine_view::{
+    threaded::{PublishedPicture, SessionCommand},
+    Session,
 };
+use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    event_loop::{ActiveEventLoop, EventLoop},
     keyboard::PhysicalKey,
-    window::{Window, WindowId},
+    window::{CursorGrabMode, Window, WindowId},
 };
 
+#[derive(Debug)]
+enum UserEvent {
+    SessionUpdate,
+}
+
 struct App {
+    picture: Option<PublishedPicture>,
+    captured: bool,
+    pointer_position: Option<(Option<(u16, u16)>, bool)>,
     controller: Controller,
     title: String,
     /// The title last given to the window, so it is set only when it changes
@@ -33,23 +41,20 @@ struct App {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     failure: Option<String>,
     cursor: Option<(f32, f32)>,
-    /// What the last paint put in the window. Advances repaint only when it
+    /// What the last paint put in the window. Publications repaint only when it
     /// changed ([`screen::needs_paint`]); a redraw the platform asks for
     /// (exposure, resize) always paints.
     painted: Option<screen::Shown>,
 }
 
 impl App {
-    fn elapsed(&self) -> Duration {
-        self.controller
-            .session
-            .started
-            .map_or(Duration::ZERO, |start| start.elapsed())
-    }
-
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.controller.close(&mut std::io::stderr()) {
             self.failure.get_or_insert_with(|| error.to_string());
+        }
+        if let Some(window) = &self.window {
+            let _ = window.set_cursor_grab(CursorGrabMode::None);
+            window.set_cursor_visible(true);
         }
         event_loop.exit();
     }
@@ -60,17 +65,62 @@ impl App {
         self.close(event_loop);
     }
 
-    fn pointer(&mut self) {
+    fn pointer_position(&self) -> Option<(u16, u16)> {
         let size = self.window.as_ref().map(|window| window.inner_size());
-        let position = size
-            .and_then(|size| {
-                self.controller
-                    .session
-                    .picture()
-                    .and_then(|p| screen::geometry(p, size.width, size.height))
-            })
-            .and_then(|shown| self.cursor.and_then(|(x, y)| shown.pointer_position(x, y)));
-        self.controller.pointer(position);
+        size.and_then(|size| {
+            self.picture
+                .as_ref()
+                .and_then(|p| screen::geometry(p, size.width, size.height))
+        })
+        .and_then(|shown| self.cursor.and_then(|(x, y)| shown.pointer_position(x, y)))
+    }
+
+    fn pointer(&mut self) {
+        self.pointer_at(self.pointer_position());
+    }
+
+    fn pointer_at(&mut self, position: Option<(u16, u16)>) {
+        if Some((position, self.controller.paused)) != self.pointer_position {
+            self.pointer_position = Some((position, self.controller.paused));
+            self.controller.pointer(position);
+        }
+    }
+
+    fn focus(&mut self, focused: bool) {
+        self.focus_at(focused, self.pointer_position());
+    }
+
+    fn focus_at(&mut self, focused: bool, position: Option<(u16, u16)>) {
+        self.controller.focus(focused);
+        self.pointer_position = None;
+        if focused {
+            self.pointer_at(position);
+        }
+    }
+
+    fn sync_capture(&mut self) -> controller::Result<()> {
+        let Some(window) = &self.window else {
+            return Ok(());
+        };
+        let capture = self.controller.wants_capture();
+        if capture == self.captured {
+            return Ok(());
+        }
+        if capture {
+            if let Err(error) = window
+                .set_cursor_grab(CursorGrabMode::Locked)
+                .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined))
+            {
+                eprintln!("cannot capture pointer: {error}");
+                self.controller.grab_failed()?;
+                return Ok(());
+            }
+        } else if let Err(error) = window.set_cursor_grab(CursorGrabMode::None) {
+            eprintln!("cannot release pointer: {error}");
+        }
+        window.set_cursor_visible(!capture);
+        self.captured = capture;
+        Ok(())
     }
 
     fn update_title(&mut self) {
@@ -103,7 +153,7 @@ impl App {
         let mut buffer = surface
             .buffer_mut()
             .map_err(|e| anyhow::anyhow!("pixel buffer: {e}"))?;
-        let picture = self.controller.session.picture();
+        let picture = self.picture.as_ref();
         screen::blit(picture, size.width, size.height, &mut buffer);
         window.pre_present_notify();
         buffer
@@ -114,10 +164,15 @@ impl App {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
-            self.controller.occlude(false, self.elapsed());
+            self.controller.occlude(false);
+            self.focus(
+                self.window
+                    .as_ref()
+                    .is_some_and(|window| window.has_focus()),
+            );
             return;
         }
         self.shown_title = self.controller.window_title(&self.title);
@@ -139,30 +194,22 @@ impl ApplicationHandler for App {
         })();
         match result {
             Ok((window, surface)) => {
-                self.controller.session.window = Some(window.clone());
-                self.controller.session.started = Some(Instant::now());
-                if self
-                    .controller
-                    .session
-                    .machine()
-                    .description()
-                    .audio
-                    .is_some()
-                {
-                    self.controller.session.audio.open(&mut std::io::stderr());
+                if self.controller.snapshot.has_audio {
+                    self.controller.send(SessionCommand::OpenAudio);
                 }
+                self.focus(window.has_focus());
                 self.window = Some(window);
                 self.surface = Some(surface);
-                self.controller.occlude(false, Duration::ZERO);
+                self.controller.occlude(false);
             }
             Err(error) => self.fail(error, event_loop),
         }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        self.controller.focus(false, self.elapsed());
+        self.focus(false);
         self.update_title();
-        self.controller.occlude(true, self.elapsed());
+        self.controller.occlude(true);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -174,33 +221,29 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => {
-                self.controller
-                    .occlude(size.width == 0 || size.height == 0, self.elapsed());
+                self.controller.occlude(size.width == 0 || size.height == 0);
                 self.pointer();
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
             }
-            WindowEvent::Occluded(occluded) => self.controller.occlude(occluded, self.elapsed()),
+            WindowEvent::Occluded(occluded) => self.controller.occlude(occluded),
             WindowEvent::Focused(focused) => {
-                self.controller.focus(focused, self.elapsed());
+                self.focus(focused);
                 self.update_title();
             }
             #[cfg(target_os = "macos")]
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.controller
-                    .modifiers_changed(modifiers.state(), self.elapsed());
+                self.controller.modifiers_changed(modifiers.state());
                 self.update_title();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(key) = event.physical_key {
-                    match self.controller.key(
-                        key,
-                        event.state,
-                        self.elapsed(),
-                        &mut std::io::stderr(),
-                    ) {
-                        Ok(true) => event_loop.exit(),
+                    match self
+                        .controller
+                        .key(key, event.state, &mut std::io::stderr())
+                    {
+                        Ok(true) => self.close(event_loop),
                         Ok(false) => {}
                         Err(error) => self.fail(error, event_loop),
                     }
@@ -226,33 +269,41 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() || event_loop.exiting() {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: UserEvent) {
+        if event_loop.exiting() {
             return;
         }
-        match self.controller.tick(self.elapsed(), &mut std::io::stderr()) {
-            Ok(true) => {
-                self.pointer();
-                if let Some(window) = &self.window {
-                    let size = window.inner_size();
-                    let picture = self.controller.session.picture();
-                    if screen::needs_paint(self.painted, picture, size.width, size.height) {
-                        window.request_redraw();
-                    }
-                }
-            }
-            Ok(false) => {}
+        let update = match self.controller.take_update(&mut std::io::stderr()) {
+            Ok(update) => update,
             Err(error) => {
                 self.fail(error, event_loop);
                 return;
             }
+        };
+        if let Some(update) = update {
+            if screen::apply_update(&mut self.picture, update.picture) {
+                self.painted = None;
+            }
+            if let Err(error) = self.sync_capture() {
+                self.fail(error, event_loop);
+                return;
+            }
+            self.pointer();
+            if let Some(window) = &self.window {
+                let size = window.inner_size();
+                if screen::needs_paint(self.painted, self.picture.as_ref(), size.width, size.height)
+                {
+                    window.request_redraw();
+                }
+            }
         }
         self.update_title();
-        let deadline = self.controller.session.next_paint;
-        event_loop.set_control_flow(match (self.controller.session.started, deadline) {
-            (Some(start), Some(deadline)) => ControlFlow::WaitUntil(start + deadline),
-            _ => ControlFlow::Wait,
-        });
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // A publication can briefly hold the slot while a wake is handled.
+        // Retry before sleeping without choosing any emulation deadline.
+        self.user_event(event_loop, UserEvent::SessionUpdate);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -289,18 +340,22 @@ fn present_in_srgb(window: &Window) {
     }
 }
 
-fn run(args: Args) -> anyhow::Result<()> {
+fn build_session(
+    args: &Args,
+    warnings: &mut impl std::io::Write,
+) -> anyhow::Result<(String, Session)> {
     use assembly::{DeviceId, ObservationPolicy, ObservationRequest, OutputKind};
+    use unemu_core_api::Machine;
     let (name, mut loaded) = unemupc::run::load_named_machine(
         &args.machine,
         assembly::AssemblyOptions {
             allow_unlisted_firmware: args.allow_unlisted_firmware,
         },
         &args.rom_dirs,
-        &mut std::io::stderr(),
+        warnings,
     )?;
     unemupc::run::select_cpu_engine(&mut loaded, args.cpu_engine).map_err(anyhow::Error::msg)?;
-    unemupc::run::enable_jitdump(&loaded, args.jitdump.as_deref(), &mut std::io::stderr())?;
+    unemupc::run::enable_jitdump(&loaded, args.jitdump.as_deref(), warnings)?;
     let display = loaded
         .cards
         .iter()
@@ -322,11 +377,57 @@ fn run(args: Args) -> anyhow::Result<()> {
         }],
         ..ObservationPolicy::default()
     })?;
-    eprintln!("{}", unemupc::run::cpu_banner(&loaded.config, &assembled));
+    writeln!(
+        warnings,
+        "{}",
+        unemupc::run::cpu_banner(&loaded.config, &assembled)
+    )?;
     let machine = unemu_pc_core::PcMachine::from_assembled(&loaded.config, assembled)?;
-    let controller = Controller::new(Box::new(machine), args.speed, &mut std::io::stderr())
-        .map_err(|e| anyhow::anyhow!("start session: {e}"))?;
+    let display = machine
+        .description()
+        .displays
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("machine has no display"))?
+        .id;
+    let mut session = Session::new(Box::new(machine) as Box<dyn Machine>, display, warnings)
+        .map_err(|error| anyhow::anyhow!("start session: {error}"))?;
+    session.select_speed(args.speed, Duration::ZERO);
+    session.occlusion_changed(true, Duration::ZERO);
+    Ok((title, session))
+}
+
+fn run(args: Args) -> anyhow::Result<()> {
+    let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
+    let proxy = event_loop.create_proxy();
+    let (title_sender, title_receiver) = std::sync::mpsc::channel();
+    let speed = args.speed;
+    let controller = Controller::new(
+        move |warnings| {
+            // Construction diagnostics must precede window creation, including
+            // failed startup, whose spawn error has no diagnostic receiver.
+            use std::io::Write;
+            let mut diagnostic = std::io::stderr();
+            diagnostic.write_all(warnings)?;
+            warnings.clear();
+            match build_session(&args, &mut diagnostic) {
+                Ok((title, session)) => {
+                    let _ = title_sender.send(title);
+                    Ok(session)
+                }
+                Err(error) => Err(format!("{error:#}").into()),
+            }
+        },
+        speed,
+        move || {
+            let _ = proxy.send_event(UserEvent::SessionUpdate);
+        },
+    )
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let title = title_receiver.recv()?;
     let mut app = App {
+        picture: None,
+        captured: false,
+        pointer_position: None,
         controller,
         title,
         shown_title: String::new(),
@@ -336,9 +437,13 @@ fn run(args: Args) -> anyhow::Result<()> {
         cursor: None,
         painted: None,
     };
-    // Creating the host event loop can fail after journals have opened.
-    let result = EventLoop::new().and_then(|event_loop| event_loop.run_app(&mut app));
+    let result = event_loop.run_app(&mut app);
     let finished = app.controller.close(&mut std::io::stderr());
+    if result.is_err() {
+        if let Err(error) = &finished {
+            eprintln!("finish: {error}");
+        }
+    }
     result?;
     finished.map_err(|e| anyhow::anyhow!("finish: {e}"))?;
     if let Some(error) = app.failure {
