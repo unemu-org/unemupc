@@ -253,6 +253,8 @@ impl Frame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        #[cfg(any(test, feature = "test-support"))]
+        FRAME_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
         if bytes.len() != FRAME_LEN {
             return Err(Error::FrameLength);
         }
@@ -314,7 +316,17 @@ impl Frame {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "codec_tests.rs"]
+mod diagnostics;
+#[cfg(any(test, feature = "test-support"))]
+pub use diagnostics::FRAME_WORK;
+
 pub fn digest(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(any(test, feature = "test-support"))]
+    if bytes.len() == 608 {
+        FRAME_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
+    }
     Sha256::digest(bytes).into()
 }
 

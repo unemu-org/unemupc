@@ -197,6 +197,27 @@ invitation to mount the original base and lose retained changes. Generation 0
 is available to rollback only while the header anchor is zero; after pruning,
 the original base remains independently usable with a new journal path.
 
+Retention remains synchronous at generation close; no scan or pruning work is
+moved to the next mount. Construction replays the source once, emits the anchor
+from that replay's sparse state, and re-encodes subsequent frames while their
+validated contents are still in memory. New sequences require new checksums.
+After **all** temporary writes, a second source replay and a replacement readback
+advance together by closed generation. They compare exact sector contents at
+every retained point, plus generation ids and closing reasons (the first becomes
+the retention-anchor reason). The complete replacement header, frame checksums,
+sequence/command/anchor grammar and closed EOF are verified before commit.
+This catches damage to an earlier recovery point even if later writes overwrite
+that sector or an injected final write damages earlier temporary bytes.
+
+For F source frames and R replacement frames, retention performs 2F+R+1 frame
+decodes and 2F+2R+1 frame checksum computations. The extra one is the initial
+closed-boundary check. The second source replay supplies exact expected states
+without keeping a copy per generation or trusting source bytes reread from disk;
+only two current sparse overlays coexist during verification. Repeated prefix
+replays and a separate final replacement scan are unnecessary because this
+readback already checks their grammar, state and history. Publication barriers,
+rename ordering and uncertain-failure handling remain unchanged.
+
 ### Open and tail recovery
 
 1. Acquire the journal's lock, validate the header and base binding, and scan
@@ -515,10 +536,11 @@ applies the original batch in order, matching volatile last-wins behavior.
 stable sidecar lock without writing a marker. The sink prunes only after a
 successfully synchronized checkpoint or session-end marker.
 
-All scanner entry points share validation and classification.
+Recovery scanner entry points share validation and classification.
 `scan_overlay_reader` uses `Read + Seek` and returns `SparseScan` (evidence plus
-an optional sparse overlay); offline verification, rollback, repair and retention
-use it. The byte-slice `scan` and `scan_reader` compatibility helpers explicitly
+an optional sparse overlay); offline verification, rollback and repair use it.
+Retention's strict closed-history reader shares the same replay grammar, but
+refuses every invalid/open suffix instead of proposing tail recovery. The byte-slice `scan` and `scan_reader` compatibility helpers explicitly
 materialize a small image for existing codec callers/tests. They are not used by
 file-backed journal mounts or maintenance. Offsets must fit the host's `usize`;
 larger journals are refused before replay. Read/seek errors abort mount rather
@@ -540,8 +562,8 @@ whole image: this bounds address-space/resident application allocations and
 reports read/truncation failures through the host error latch instead of risking
 a mapping fault. The verified open descriptor pins the mounted file object;
 replacing a pathname never redirects reads to an unverified replacement.
-Before and after each base read, including export ranges, compare descriptor
-metadata against its verification snapshot: length, mtime and, on Unix, ctime,
+Outside retention, before and after each base read, including export ranges,
+compare descriptor metadata against its verification snapshot: length, mtime and, on Unix, ctime,
 including their nanosecond fields. Check it around verification/replay, before
 writes and closes, and at frontend status/run boundaries too. Overlay hits also
 check the parent. Any detected mutation is a hard host error; appends stop and
@@ -549,6 +571,24 @@ the frontend stops at its next cooperation boundary. Controller interfaces have
 no I/O error result, so a failed read returns a placeholder zero sector only
 with the host failure latched; it never authorizes continued successful execution.
 Metadata is an integrity check only, never a clock or virtual-time input.
+
+Retention acquires an operation-local immutable base view after checking the
+original descriptor. That view omits per-sector metadata checks; the original
+is checked again after all readback verification and before any publication
+barrier. It never replaces the mounted base. Thus metadata calls per prune are
+constant rather than proportional to sectors. A changed base invalidates the
+read-ahead window and refuses publication. The existing immutability assumption
+applies for the whole operation, just as between the two checks of one read.
+The retention batch view reads base sectors through a shared, aligned 1 MiB
+positional read-ahead window, bounded independently of image capacity. Ordinary
+mounted reads fetch only the requested sector bytes, so alternating distant
+LBAs cannot amplify each sector request into a window-sized read. Journal retention cursors likewise use 1 MiB
+windows over positional reads. The file adapter implements the shared engine's
+logical Seek/Read cursor with positioned file reads on Unix, so it issues no
+kernel seek per frame or chunk. The engine already tracks record/replacement
+lengths and only queries metadata to recover a length after an uncertain write.
+SHA-256 uses the existing sha2 dependency's `asm` feature, enabling its runtime
+aarch64 SHA2 detection; hashing still consumes every byte of the base image.
 Unix ctime changes from chmod, extended attributes or hard-link operations also
 stop a session, even if its content bytes remain identical.
 
@@ -950,11 +990,14 @@ requests the journal's mode bits at creation, then applies those bits exactly wi
 `fchmod` before writing, to restore permissions filtered by the umask. Ownership
 is not preserved: the replacement is owned by its creator; preserving another
 owner would require privileges that this tool does not request. It streams later
-frames from the old descriptor, re-encodes their sequence numbers, and compares
-full images from each retained old/new closed prefix. A separate whole-replacement
-scan checks status, generation count, ids and later closing reasons before sync.
-The oldest point becomes reason 4;
-subsequent reasons, including recovered reason 3, are preserved. Unix `rename`
+frames from the old descriptor and re-encodes their sequence numbers. After all
+writes, a source replay and a shared verifying replacement read advance together
+by closed generation. That readback checks the complete replacement header,
+frame checksums, sequence/command/anchor grammar and closed EOF, and compares
+exact sector contents, generation count, ids and closing reasons at every
+retained recovery point before sync. No separate replacement scan or successive
+prefix replay is needed. The oldest point becomes reason 4; subsequent reasons,
+including recovered reason 3, are preserved. Unix `rename`
 replaces only the journal path under the unchanged sidecar lock, followed by
 directory `sync_all`. The live sink then appends through the replacement descriptor.
 The base and offline backups are never rewritten or removed. Creation cleanup

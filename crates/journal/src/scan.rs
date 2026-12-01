@@ -501,6 +501,80 @@ impl State {
     }
 }
 
+/// Strict closed-history replay for retention. Both construction and readback
+/// use the recovery scanner's grammar; unlike recovery, retention refuses any
+/// invalid or open suffix. Only two current sparse states need coexist when
+/// comparing all retained recovery points.
+pub(crate) struct ClosedScan {
+    state: State,
+    pub(crate) report: VerificationReport,
+    length: usize,
+    offset: usize,
+}
+
+impl ClosedScan {
+    pub(crate) fn new(source: &mut (impl Read + Seek), base: &VerifiedBase) -> io::Result<Self> {
+        let length = usize::try_from(source.seek(SeekFrom::End(0))?)
+            .map_err(|_| io::Error::other("journal offsets exceed address space"))?;
+        source.seek(SeekFrom::Start(0))?;
+        let mut bytes = [0; HEADER_LEN];
+        source.read_exact(&mut bytes)?;
+        let header = Header::decode_identity(&bytes, base.identity(), base.byte_len())
+            .map_err(io::Error::other)?;
+        let mut report = VerificationReport {
+            header: Some(header.clone()),
+            status: Status::Valid,
+            generations: Vec::new(),
+            unsealed_tip: None,
+            safe_offset: 0,
+            discarded_bytes: 0,
+            last_durable_sequence: 0,
+            last_closed_generation: None,
+        };
+        if header.anchor_generation == 0 {
+            report.safe_offset = HEADER_LEN;
+            report.last_closed_generation = Some(0);
+        }
+        Ok(Self {
+            state: State::new(&header, base),
+            report,
+            length,
+            offset: HEADER_LEN,
+        })
+    }
+
+    pub(crate) fn image(&self) -> &SparseOverlay {
+        &self.state.image
+    }
+
+    pub(crate) fn next_generation(
+        &mut self,
+        source: &mut impl Read,
+        mut visit: impl FnMut(Frame) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        while self.offset < self.length {
+            let mut bytes = [0; FRAME_LEN];
+            source.read_exact(&mut bytes)?;
+            let frame = Frame::decode(&bytes).map_err(io::Error::other)?;
+            let closed = matches!(frame.record, Record::GenerationEnd { .. });
+            self.offset += FRAME_LEN;
+            self.state
+                .accept(frame.clone(), self.offset, &mut self.report)
+                .map_err(io::Error::other)?;
+            visit(frame)?;
+            if closed {
+                return Ok(true);
+            }
+        }
+        if self.state.anchor_pending || !self.state.pending.is_empty() || self.state.commands != 0 {
+            return Err(io::Error::other(
+                "retention requires a valid closed boundary",
+            ));
+        }
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

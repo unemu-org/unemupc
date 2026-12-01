@@ -407,6 +407,7 @@ impl HostOps for ToolFilesystem {
         }
         Ok(Box::new(ToolFile {
             file,
+            position: 0,
             io: self.io.clone(),
         }))
     }
@@ -427,23 +428,31 @@ impl HostOps for ToolFilesystem {
 }
 struct ToolFile {
     file: File,
+    position: u64,
     io: Rc<RefCell<dyn ToolIo>>,
 }
 impl Read for ToolFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        self.file.read(bytes)
+        #[cfg(test)]
+        IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        let count = read_inode(&self.file, bytes, self.position)?;
+        self.position += count as u64;
+        Ok(count)
     }
 }
 impl Seek for ToolFile {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        self.file.seek(from)
+        self.position = inode_position(&self.file, self.position, from)?;
+        Ok(self.position)
     }
 }
 impl Write for ToolFile {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.file.seek(SeekFrom::Start(self.position))?;
         self.io
             .borrow_mut()
             .write_temporary(&mut self.file, bytes)?;
+        self.position += bytes.len() as u64;
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -452,6 +461,8 @@ impl Write for ToolFile {
 }
 impl FileIo for ToolFile {
     fn metadata(&self) -> io::Result<Metadata> {
+        #[cfg(test)]
+        IO_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
         self.file.metadata()
     }
     fn set_len(&mut self, size: u64) -> io::Result<()> {
@@ -583,9 +594,8 @@ impl HostOps for JournalFilesystem {
     }
 
     fn open(&self, path: &Path, write: bool) -> io::Result<Box<dyn FileIo>> {
-        unemu_core_files::HostFilesystem::new()
-            .open(path, write)
-            .map(journal_io)
+        open_inode(path, write)
+            .map(|file| journal_io(Box::new(PositionedFile { file, position: 0 })))
     }
 
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
@@ -597,19 +607,19 @@ impl HostOps for JournalFilesystem {
         path: &Path,
         permissions: Option<&Permissions>,
     ) -> io::Result<Box<dyn FileIo>> {
-        let file: Box<dyn FileIo> = match permissions {
-            Some(permissions) => {
-                unemu_core_files::HostFilesystem::new().create_new(path, Some(permissions))?
-            }
-            None => Box::new(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(path)?,
-            ),
-        };
-        Ok(journal_io(file))
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(permissions) = permissions {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(permissions.mode() & 0o7777);
+        }
+        #[cfg(not(unix))]
+        let _ = permissions;
+        Ok(journal_io(Box::new(PositionedFile {
+            file: options.open(path)?,
+            position: 0,
+        })))
     }
 }
 
@@ -637,20 +647,11 @@ impl HostOps for SyncFilesystem {
         JournalFilesystem.lock(path, shared)
     }
     fn open(&self, path: &Path, write: bool) -> io::Result<Box<dyn FileIo>> {
-        let mut options = OpenOptions::new();
-        options.read(true).write(write);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let file = options.open(path)?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("record must be a regular file"));
-        }
+        let file = open_inode(path, write)?;
         self.target.install(file.try_clone()?);
-        Ok(journal_io(Box::new(file)))
+        Ok(journal_io(Box::new(PositionedFile { file, position: 0 })))
     }
+
     fn create_new(
         &self,
         path: &Path,
@@ -667,7 +668,7 @@ impl HostOps for SyncFilesystem {
         let _ = permissions;
         let file = options.open(path)?;
         *self.pending.borrow_mut() = Some(file.try_clone()?);
-        Ok(journal_io(Box::new(file)))
+        Ok(journal_io(Box::new(PositionedFile { file, position: 0 })))
     }
     fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
         std::fs::hard_link(from, to)?;
@@ -686,7 +687,55 @@ impl HostOps for SyncFilesystem {
 
 // The generic engine supports more hosts; the journal keeps its established
 // refusal where its durability barriers are unsupported.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static IO_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+struct CountingFile(Box<dyn FileIo>);
+#[cfg(test)]
+impl Read for CountingFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        self.0.read(bytes)
+    }
+}
+#[cfg(test)]
+impl Seek for CountingFile {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.0.seek(from)
+    }
+}
+#[cfg(test)]
+impl Write for CountingFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+#[cfg(test)]
+impl FileIo for CountingFile {
+    fn metadata(&self) -> io::Result<Metadata> {
+        IO_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
+        self.0.metadata()
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.0.set_len(len)
+    }
+    fn sync_all(&mut self) -> io::Result<()> {
+        self.0.sync_all()
+    }
+    fn set_permissions(&mut self, permissions: Permissions) -> io::Result<()> {
+        self.0.set_permissions(permissions)
+    }
+}
+
 fn journal_io(file: Box<dyn FileIo>) -> Box<dyn FileIo> {
+    #[cfg(test)]
+    let file: Box<dyn FileIo> = Box::new(CountingFile(file));
     #[cfg(unix)]
     {
         file
@@ -736,5 +785,97 @@ mod unsupported_barrier {
                 "journal durability is supported only on Unix",
             ))
         }
+    }
+}
+
+/// The file engine's Seek+Read interface is implemented with a logical cursor,
+/// so a positional scan does not issue a kernel seek before every chunk. Length
+/// and rollback remain owned by the shared engine, including uncertain writes.
+struct PositionedFile {
+    file: File,
+    position: u64,
+}
+impl Read for PositionedFile {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let count = read_inode(&self.file, bytes, self.position)?;
+        self.position += count as u64;
+        Ok(count)
+    }
+}
+impl Seek for PositionedFile {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        self.position = inode_position(&self.file, self.position, from)?;
+        Ok(self.position)
+    }
+}
+impl Write for PositionedFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let count = {
+            use std::os::unix::fs::FileExt;
+            self.file.write_at(bytes, self.position)?
+        };
+        #[cfg(not(unix))]
+        let count = {
+            self.file.seek(SeekFrom::Start(self.position))?;
+            self.file.write(bytes)?
+        };
+        self.position += count as u64;
+        Ok(count)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+impl FileIo for PositionedFile {
+    fn metadata(&self) -> io::Result<Metadata> {
+        self.file.metadata()
+    }
+    fn set_len(&mut self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)
+    }
+    fn set_permissions(&mut self, permissions: Permissions) -> io::Result<()> {
+        self.file.set_permissions(permissions)
+    }
+    fn sync_all(&mut self) -> io::Result<()> {
+        platform_sync(&self.file)
+    }
+}
+
+fn open_inode(path: &Path, write: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(write);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("record must be a regular file"));
+    }
+    Ok(file)
+}
+
+fn inode_position(file: &File, current: u64, from: SeekFrom) -> io::Result<u64> {
+    let position = match from {
+        SeekFrom::Start(n) => i128::from(n),
+        SeekFrom::Current(n) => i128::from(current) + i128::from(n),
+        SeekFrom::End(n) => i128::from(file.metadata()?.len()) + i128::from(n),
+    };
+    u64::try_from(position).map_err(|_| io::ErrorKind::InvalidInput.into())
+}
+
+fn read_inode(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_at(bytes, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut file = file;
+        file.seek(SeekFrom::Start(offset))?;
+        file.read(bytes)
     }
 }

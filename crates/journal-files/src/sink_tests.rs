@@ -2817,3 +2817,6 @@ fn background_sync_descriptor_switches_to_the_published_retention_inode() {
         [0x9B; SECTOR_LEN]
     );
 }
+
+#[path = "prune_tests.rs"]
+mod prune_tests;

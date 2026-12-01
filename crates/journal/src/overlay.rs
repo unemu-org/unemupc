@@ -15,6 +15,13 @@ pub trait SectorSource {
     fn byte_len(&self) -> u64;
     fn read_sector(&self, lba: u64) -> io::Result<[u8; SECTOR_LEN]>;
     fn check_unchanged(&self) -> io::Result<()>;
+    /// Optional view for a bounded maintenance operation. The caller must check
+    /// this original source before acquiring the view and again before publication.
+    /// A file source can then avoid metadata syscalls on every sector read.
+    /// The view must never outlive that operation or become the mounted base.
+    fn read_batch(&self) -> Option<Rc<dyn SectorSource>> {
+        None
+    }
     /// Read an aligned range for bounded streaming exports. The final short CMOS
     /// block is permitted; layer implementations need only supply sector reads.
     fn read_range(&self, first_lba: u64, bytes: &mut [u8]) -> io::Result<()> {
@@ -95,6 +102,17 @@ impl VerifiedBase {
             },
             source: Rc::new(MemorySource(bytes.to_vec())),
         }
+    }
+
+    pub(crate) fn read_batch(&self) -> io::Result<Self> {
+        self.check_unchanged()?;
+        Ok(Self {
+            source: self
+                .source
+                .read_batch()
+                .unwrap_or_else(|| self.source.clone()),
+            identity: self.identity.clone(),
+        })
     }
 
     pub fn identity(&self) -> &Header {

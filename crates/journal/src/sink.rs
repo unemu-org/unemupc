@@ -19,8 +19,8 @@ use crate::durability::{DeferredSync, SyncProgress};
 use crate::scan::scan_record;
 use crate::store::{io_error, Cursor};
 use crate::{
-    scan_overlay_reader, ClosingReason, Error, Frame, Header, Record, Refusal, SectorSource,
-    SparseOverlay, Status, VerificationReport, VerifiedBase, FRAME_LEN, SECTOR_LEN,
+    ClosingReason, Error, Frame, Header, Record, Refusal, SectorSource, SparseOverlay, Status,
+    VerificationReport, VerifiedBase, FRAME_LEN, SECTOR_LEN,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -558,34 +558,33 @@ impl JournalMedia {
             io_error(error)
         };
         let result = (|| -> io::Result<()> {
-            let old = scan_record(self.record.as_mut(), &self.base, self.base.byte_len())?;
-            if old.report.status != Status::Valid || old.report.unsealed_tip.is_some() {
+            let base = self.base.read_batch()?;
+            let length = self.record.size().map_err(storage_error)?;
+            // Refuse an open boundary before creating a temporary. Full grammar
+            // and checksum validation still follows over the entire source.
+            let mut last = [0; FRAME_LEN];
+            let last_offset = length
+                .checked_sub(FRAME_LEN as u64)
+                .ok_or_else(|| io::Error::other("retention requires a valid closed boundary"))?;
+            self.record
+                .read_at(last_offset, &mut last)
+                .map_err(storage_error)?;
+            if !matches!(
+                Frame::decode(&last).map_err(io::Error::other)?.record,
+                Record::GenerationEnd { .. }
+            ) {
                 return Err(io::Error::other(
                     "retention requires a valid closed boundary",
                 ));
             }
-            drop(old.overlay);
-            let retained = &old.report.generations
-                [old.report.generations.len() - self.keep_generations as usize..];
-            let anchor = &retained[0];
-            let state = crate::history::prefix(
-                &mut Cursor::new(self.record.as_mut())?,
-                anchor.end_offset,
-                &self.base,
-            )?
-            .overlay
-            .ok_or_else(|| io::Error::other("anchor reconstruction refused"))?;
+            let discard = self
+                .closed_count
+                .checked_sub(self.keep_generations as usize)
+                .ok_or_else(|| io::Error::other("retention requires enough closed generations"))?;
             let mut replacement = replace(self.record.as_mut()).map_err(storage_error)?;
-            let encode = |error| io::Error::other(error);
-            let new_header = Header {
-                anchor_generation: anchor.id,
-                ..self.base.identity().clone()
-            }
-            .encode()
-            .map_err(encode)?;
-            replacement.append(&new_header).map_err(storage_error)?;
+            let mut reader = Cursor::new(self.record.as_mut())?;
+            let mut old = crate::scan::ClosedScan::new(&mut reader, &base)?;
             let mut sequence = 0;
-            let mut sectors = 0;
             let mut emit = |record,
                             generation,
                             replacement: &mut dyn contract::Replacement|
@@ -599,88 +598,116 @@ impl JournalMedia {
                             record,
                         }
                         .encode()
-                        .map_err(encode)?,
+                        .map_err(io::Error::other)?,
                     )
                     .map_err(storage_error)
             };
-            for (&lba, bytes) in state.replacements() {
-                if **bytes != self.base.read_sector(lba)? {
+            let mut new_header = None;
+            // The validated frame is still in memory here. Re-encoding it needs
+            // its new sequence checksum, but no second source decode/hash.
+            loop {
+                let copying = new_header.is_some();
+                if !old.next_generation(&mut reader, |frame| {
+                    if copying {
+                        emit(frame.record, frame.generation, replacement.as_mut())?;
+                    }
+                    Ok(())
+                })? {
+                    break;
+                }
+                if old.report.generations.len() == discard + 1 {
+                    let anchor = old.report.generations[discard].id;
+                    let header = Header {
+                        anchor_generation: anchor,
+                        ..base.identity().clone()
+                    }
+                    .encode()
+                    .map_err(io::Error::other)?;
+                    replacement.append(&header).map_err(storage_error)?;
+                    new_header = Some(header);
+                    let mut sectors = 0;
+                    for (&lba, bytes) in old.image().replacements() {
+                        if **bytes != base.read_sector(lba)? {
+                            emit(
+                                Record::Sector {
+                                    lba,
+                                    bytes: bytes.clone(),
+                                },
+                                anchor,
+                                replacement.as_mut(),
+                            )?;
+                            sectors += 1;
+                        }
+                    }
+                    emit(Record::CommandEnd { sectors }, anchor, replacement.as_mut())?;
                     emit(
-                        Record::Sector {
-                            lba,
-                            bytes: bytes.clone(),
+                        Record::GenerationEnd {
+                            reason: ClosingReason::RetentionAnchor,
                         },
-                        anchor.id,
+                        anchor,
                         replacement.as_mut(),
                     )?;
-                    sectors += 1;
                 }
             }
-            drop(state);
-            emit(
-                Record::CommandEnd { sectors },
-                anchor.id,
-                replacement.as_mut(),
-            )?;
-            emit(
-                Record::GenerationEnd {
-                    reason: ClosingReason::RetentionAnchor,
-                },
-                anchor.id,
-                replacement.as_mut(),
-            )?;
-            let mut new_ends = vec![replacement.size().map_err(storage_error)? as usize];
-            let end = old.report.safe_offset;
-            for offset in (anchor.end_offset..end).step_by(FRAME_LEN) {
-                let mut bytes = [0; FRAME_LEN];
-                self.record
-                    .read_at(offset as u64, &mut bytes)
-                    .map_err(storage_error)?;
-                let frame = Frame::decode(&bytes).map_err(encode)?;
-                let closed = matches!(frame.record, Record::GenerationEnd { .. });
-                emit(frame.record, frame.generation, replacement.as_mut())?;
-                if closed {
-                    new_ends.push(replacement.size().map_err(storage_error)? as usize);
-                }
+            if old.report.generations.len() != self.closed_count {
+                return Err(io::Error::other("retention source history changed"));
             }
-            // Verify every retained recovery point, not only the final image:
-            // otherwise an omitted overwritten sector could escape detection.
-            for (generation, new_end) in retained.iter().zip(new_ends) {
-                let before = crate::history::prefix(
-                    &mut Cursor::new(self.record.as_mut())?,
-                    generation.end_offset,
-                    &self.base,
-                )?;
-                let after = crate::history::prefix(
-                    &mut Cursor::new(replacement.as_mut())?,
-                    new_end,
-                    &self.base,
-                )?;
-                if after.report.status != Status::Valid
-                    || after.report.unsealed_tip.is_some()
-                    || !equivalent(after.overlay.as_ref(), before.overlay.as_ref(), &self.base)?
+            let new_header =
+                new_header.ok_or_else(|| io::Error::other("retention anchor missing"))?;
+            drop(old);
+            drop(reader);
+
+            // Read back only after ALL writes. Replay the source alongside the
+            // replacement, retaining just two sparse states. Comparing each
+            // closed point catches an omitted sector even if a later command
+            // overwrites it; a final-image-only check cannot do that.
+            let mut before_reader = Cursor::new(self.record.as_mut())?;
+            let mut before = crate::scan::ClosedScan::new(&mut before_reader, &base)?;
+            let mut after_reader = Cursor::new(replacement.as_mut())?;
+            let mut after = crate::scan::ClosedScan::new(&mut after_reader, &base)?;
+            while before.next_generation(&mut before_reader, |_| Ok(()))? {
+                if before.report.generations.len() <= discard {
+                    continue;
+                }
+                if !after
+                    .next_generation(&mut after_reader, |_| Ok(()))
+                    .map_err(|error| {
+                        io::Error::other(format!("retention state verification failed: {error}"))
+                    })?
+                    || !equivalent(Some(after.image()), Some(before.image()), &base)?
                 {
                     return Err(io::Error::other("retention state verification failed"));
                 }
-            }
-            let check = scan_overlay_reader(
-                &mut Cursor::new(replacement.as_mut())?,
-                &self.base,
-                self.base.byte_len(),
-            )?;
-            if check.report.status != Status::Valid
-                || check.report.unsealed_tip.is_some()
-                || check.report.generations.len() != retained.len()
-                || check
+                let original = before
                     .report
                     .generations
-                    .iter()
-                    .zip(retained)
-                    .any(|(a, b)| a.id != b.id || (a.id != anchor.id && a.reason != b.reason))
+                    .last()
+                    .ok_or_else(|| io::Error::other("missing source generation"))?;
+                let rewritten = after
+                    .report
+                    .generations
+                    .last()
+                    .ok_or_else(|| io::Error::other("missing replacement generation"))?;
+                let reason = if after.report.generations.len() == 1 {
+                    ClosingReason::RetentionAnchor
+                } else {
+                    original.reason
+                };
+                if rewritten.id != original.id || rewritten.reason != reason {
+                    return Err(io::Error::other("retention history verification failed"));
+                }
+            }
+            if before.report.generations.len() != self.closed_count
+                || after.next_generation(&mut after_reader, |_| Ok(()))?
+                || after.report.generations.len() != self.keep_generations as usize
             {
                 return Err(io::Error::other("retention history verification failed"));
             }
-            drop(check.overlay);
+            let check = after.report;
+            drop(after_reader);
+            // The batch view omits per-sector metadata checks. The original
+            // descriptor is checked again before any publication barrier.
+            self.base.check_unchanged()?;
             let new_length = replacement.size().map_err(storage_error)?;
             // A commit that fails after its new contents are in place leaves the
             // record holding them: their numbers count from then on. Reads
@@ -695,9 +722,8 @@ impl JournalMedia {
                     return committed.map_err(storage_error);
                 }
             }
-            self.sequence = check.report.last_durable_sequence;
+            self.sequence = check.last_durable_sequence;
             self.confirmed = check
-                .report
                 .generations
                 .iter()
                 .rev()
@@ -706,11 +732,11 @@ impl JournalMedia {
             if let Some(worker) = &self.durability {
                 worker.reset(self.confirmed);
             }
-            self.closed_count = check.report.generations.len();
+            self.closed_count = check.generations.len();
             committed.map_err(storage_error)
         })();
-        // Scans read anywhere; even a failed rewrite must leave append at the
-        // end. For a journal file this asks the host for the length.
+        // Resolve an uncertain length even after a failed rewrite. Appends use
+        // positional offsets and never depend on a scan's cursor.
         let seek = self.record.size();
         if seek.is_err() {
             uncertain.set(true);

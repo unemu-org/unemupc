@@ -5,6 +5,7 @@
 use crate::{Header, SECTOR_LEN};
 pub use journal::{SectorSource, SparseOverlay};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 #[cfg(feature = "test-support")]
 use std::collections::BTreeMap;
 use std::fs::{File, Metadata};
@@ -53,6 +54,8 @@ impl VerifiedBase {
         let source = FileSource {
             file: file.clone(),
             metadata: metadata.clone(),
+            batch: false,
+            window: Rc::new(RefCell::new(BaseWindow::default())),
         };
         source.check_unchanged()?;
         Ok(Self {
@@ -77,6 +80,8 @@ impl VerifiedBase {
         let source = FileSource {
             file: file.clone(),
             metadata: metadata.clone(),
+            batch: false,
+            window: Rc::new(RefCell::new(BaseWindow::default())),
         };
         source.check_unchanged()?;
         Ok(Self {
@@ -152,12 +157,32 @@ impl std::ops::Deref for VerifiedBase {
 struct FileSource {
     file: Rc<File>,
     metadata: Metadata,
+    batch: bool,
+    window: Rc<RefCell<BaseWindow>>,
+}
+#[derive(Default)]
+struct BaseWindow {
+    offset: u64,
+    bytes: Vec<u8>,
 }
 impl SectorSource for FileSource {
     fn byte_len(&self) -> u64 {
         self.metadata.len()
     }
+    fn read_batch(&self) -> Option<Rc<dyn SectorSource>> {
+        Some(Rc::new(Self {
+            file: self.file.clone(),
+            metadata: self.metadata.clone(),
+            batch: true,
+            window: self.window.clone(),
+        }))
+    }
     fn check_unchanged(&self) -> io::Result<()> {
+        if self.batch {
+            return Ok(());
+        }
+        #[cfg(test)]
+        crate::journal_file::IO_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
         let now = self.file.metadata()?;
         #[cfg(unix)]
         let same = {
@@ -174,6 +199,7 @@ impl SectorSource for FileSource {
         if same {
             Ok(())
         } else {
+            self.window.borrow_mut().bytes.clear();
             Err(io::Error::other("base file changed after verification"))
         }
     }
@@ -182,17 +208,7 @@ impl SectorSource for FileSource {
         let offset = first_lba
             .checked_mul(SECTOR_LEN as u64)
             .ok_or_else(|| io::Error::other("base offset overflow"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            self.file.read_exact_at(bytes, offset)?;
-        }
-        #[cfg(not(unix))]
-        {
-            let mut file = self.file.try_clone()?;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(bytes)?;
-        }
+        read_positioned(&self.file, bytes, offset)?;
         self.check_unchanged()
     }
     fn read_sector(&self, lba: u64) -> io::Result<[u8; SECTOR_LEN]> {
@@ -203,16 +219,24 @@ impl SectorSource for FileSource {
             .filter(|&n| n < self.byte_len())
         {
             let count = (self.byte_len() - offset).min(SECTOR_LEN as u64) as usize;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::FileExt;
-                self.file.read_exact_at(&mut bytes[..count], offset)?;
-            }
-            #[cfg(not(unix))]
-            {
-                let mut file = self.file.try_clone()?;
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(&mut bytes[..count])?;
+            if self.batch {
+                let mut window = self.window.borrow_mut();
+                if offset < window.offset
+                    || offset + count as u64 > window.offset + window.bytes.len() as u64
+                {
+                    let start = offset / (1024 * 1024) * (1024 * 1024);
+                    let length = (self.byte_len() - start).min(1024 * 1024) as usize;
+                    window.bytes.resize(length, 0);
+                    window.offset = u64::MAX - 1024 * 1024;
+                    read_positioned(&self.file, &mut window.bytes, start)?;
+                    window.offset = start;
+                }
+                let start = (offset - window.offset) as usize;
+                bytes[..count].copy_from_slice(&window.bytes[start..start + count]);
+            } else {
+                // Guest reads may alternate distant LBAs, so a miss must not
+                // fetch a scan-sized window for a single requested sector.
+                read_positioned(&self.file, &mut bytes[..count], offset)?;
             }
         }
         self.check_unchanged()?;
@@ -263,6 +287,39 @@ pub fn note_data_pass(length: u64) {
 #[cfg(feature = "test-support")]
 pub fn data_passes(length: u64) -> usize {
     DATA_PASSES.with(|counts| counts.borrow().get(&length).copied().unwrap_or(0))
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static BASE_READ_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+fn read_positioned(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+    #[cfg(not(unix))]
+    let mut file = file.try_clone()?;
+    while !bytes.is_empty() {
+        #[cfg(test)]
+        crate::journal_file::IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        #[cfg(unix)]
+        let result = {
+            use std::os::unix::fs::FileExt;
+            file.read_at(bytes, offset)
+        };
+        #[cfg(not(unix))]
+        let result = file
+            .seek(SeekFrom::Start(offset))
+            .and_then(|_| file.read(bytes));
+        match result {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => {
+                #[cfg(test)]
+                BASE_READ_BYTES.with(|bytes| bytes.set(bytes.get() + count));
+                bytes = &mut bytes[count..];
+                offset += count as u64;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
