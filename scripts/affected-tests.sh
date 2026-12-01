@@ -105,7 +105,7 @@ def scan_tests: [
 ];
 def full_files: "^(Cargo[.]toml|Cargo[.]lock|flake[.]nix|flake[.]lock|rust-toolchain([.]toml)?|[.]?rustfmt[.]toml|[.]?clippy[.]toml|[.]cargo/.*)$";
 def docs_files: "^(backlog/.*|[^/]+[.]md|[.]agents/.*|[.]claude/.*|[.]serena/.*|LICENSE.*|LICENSES/.*|[.]markdownlint.*|[.]prettier.*|vendor/.+[.]md)$";
-def config_files: "^([.]github/.*|[.]beads/.*|[.]pre-commit-config[.]yaml|[.]gitignore|[.]envrc)$";
+def config_files: "^([.]github/.*|[.]forgejo/.*|[.]beads/.*|[.]pre-commit-config[.]yaml|[.]gitignore|[.]envrc)$";
 def runner_self: "^scripts/(affected-tests[.]sh|bead-gate[.]sh|testdata/affected-tests/.*)$";
 
 def has($x): any(.[]; . == $x);
@@ -727,6 +727,9 @@ while IFS= read -r script; do
   step "syntax-$(basename "$(dirname "$script")")-$(basename "$script" .sh)" none bash -n "$script"
 done < <(field '.shell[]')
 if [[ $(field .self_test) == true ]]; then step self-test none bash scripts/affected-tests.sh --self-test; fi
+if [[ $(field '.shell[]') == *scripts/bench* ]]; then
+  step bench-self-test none bash scripts/bench-selftest.sh
+fi
 
 if [[ $mode == crates || $mode == full ]]; then
   if [[ $runner == nextest ]]; then

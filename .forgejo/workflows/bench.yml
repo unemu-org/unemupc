@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: Speed A/B
+on:
+  workflow_dispatch:
+    inputs:
+      a:
+        description: x86jit revision A (full SHA, branch or tag)
+        required: true
+      b:
+        description: x86jit revision B (full SHA, branch or tag)
+        required: true
+      ref:
+        description: unemupc revision (both variants)
+        default: main
+      workloads:
+        description: Comma-separated workloads (unavailable media is skipped)
+        default: open,win95-boot,win95-game
+      engines:
+        description: Comma-separated engines
+        default: jit
+      repeats:
+        description: Interleaved pairs
+        default: '3'
+permissions:
+  contents: read
+concurrency:
+  group: bench
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  bench:
+    runs-on: bench
+    timeout-minutes: 170
+    container:
+      image: node:20-bookworm
+      volumes:
+        - "${{ vars.BENCH_MEDIA_HOST_DIR }}:/bench-media:ro"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Install Nix
+        env:
+          NIX_INSTALLER_DIAGNOSTIC_ENDPOINT: ""
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf -L https://install.determinate.systems/nix/tag/v3.24.1 \
+            | sh -s -- install linux --init none --no-confirm \
+                --extra-conf "sandbox = false" --extra-conf "filter-syscalls = false"
+          echo /nix/var/nix/profiles/default/bin >> "$GITHUB_PATH"
+      - name: Install and check counters
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y linux-perf time
+          if ! perf stat -e instructions:u true; then
+            echo 'User-space perf instructions are unavailable; check runner performance-counter permissions.' >&2
+            exit 1
+          fi
+      - name: Compare pins
+        env:
+          PIN_A: ${{ inputs.a }}
+          PIN_B: ${{ inputs.b }}
+          SOURCE_REF: ${{ inputs.ref }}
+          WORKLOADS: ${{ inputs.workloads }}
+          ENGINES: ${{ inputs.engines }}
+          REPEATS: ${{ inputs.repeats }}
+        run: |
+          set -euo pipefail
+          # Retain only the public summary between steps, including on failure.
+          trap 'find "$GITHUB_WORKSPACE/bench-output" -mindepth 1 -maxdepth 1 ! -name summary.md -exec rm -rf -- {} + 2>/dev/null || true' EXIT
+          nix develop --command bash scripts/bench.sh \
+            --a "$PIN_A" --b "$PIN_B" --ref "$SOURCE_REF" \
+            --workloads "$WORKLOADS" --engines "$ENGINES" --repeats "$REPEATS" \
+            --out "$GITHUB_WORKSPACE/bench-output"
+      - name: Publish summary and remove private data
+        if: always()
+        run: |
+          set -euo pipefail
+          trap 'rm -rf -- "$GITHUB_WORKSPACE/bench-output"' EXIT
+          if [[ -f "$GITHUB_WORKSPACE/bench-output/summary.md" ]]; then
+            cat "$GITHUB_WORKSPACE/bench-output/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi

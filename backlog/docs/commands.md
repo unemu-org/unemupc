@@ -920,3 +920,89 @@ backlog decision create "<title>"                 # → decisions/decision-N - T
 ```
 
 Never `backlog task create`: tasks moved to beads.
+
+## Speed A/B on the bench runner
+
+The dispatch-only Forgejo workflow `.forgejo/workflows/bench.yml` compares two
+x86jit pins on the `bench` runner. In Forgejo's Actions web UI, select **Speed
+A/B**, choose **Run workflow**, and enter `a` and `b` (full SHAs, branches or
+tags). `ref` selects the same unemupc source for both variants (default `main`);
+`workloads` defaults to `open,win95-boot,win95-game`, `engines` to `jit`, and
+`repeats` to `3`. User-media workloads are skipped with a single note when their
+local inputs are absent. The workflow becomes dispatchable after it reaches
+the main branch through the read-only mirror. It has no push or pull-request
+trigger and uses no secrets.
+
+For a local comparison, enter the devShell and run:
+
+```sh
+bash scripts/bench.sh --a <x86jit-revision-a> --b <x86jit-revision-b> \
+  --ref HEAD --workloads open --engines jit,interpreter --repeats 3 \
+  --out ./bench-output
+bash scripts/bench.sh --help
+bash scripts/bench-selftest.sh
+```
+
+The output directory must be new. `--offline` uses cached dependencies; passing
+full SHAs also avoids revision lookup. `BENCH_CARGO` can name a Cargo wrapper.
+The script archives the selected committed ref into two separate temporary source
+trees outside the worktree, so parent Cargo configuration cannot override either
+CPU pin. It replaces the CPU pin and its test constants, updates the lockfile only
+when the pin changes, and verifies every `x86jit-*` package in both the lockfile
+and Cargo's locked metadata against the exact requested git source and full SHA.
+Path and patch overrides fail before workloads run. Release builds use the locked
+dependencies and separate target directories under the output directory.
+Uncommitted changes are excluded. The selected ref must contain the open probes'
+`UNEMUPC_PROBE_ENGINE` and startup-count hooks. The 286 reference cases always use
+the interpreter because the host JIT requires a 386 or newer CPU. The open table
+row covers the whole example process and all its cases, including guest setup
+and warmup. An optional `served_vga_stores` example is included when present.
+
+Linux requires `perf` and GNU `time`. Its primary metric is host user-space
+instructions retired (`perf stat -x, -e instructions:u,cycles:u`) divided by
+guest retired instructions. This count is largely insensitive to competing
+host load. macOS uses `/usr/bin/time -l`; its retired-instruction count includes
+both user and kernel execution and must not be compared directly to Linux.
+Cycles, wall seconds and peak RSS are supporting metrics and remain sensitive
+to host conditions. The counter covers the whole process, including the compile
+thread, boot, harness and cleanup; it is not a measurement of guest execution
+alone. Compare pin against pin with the same source, workloads and engine.
+Guest retired counts and named milestones must match on every run, including
+repeated runs of the same pin; any difference aborts the comparison.
+
+Pairs alternate A/B, B/A, A/B. The table gives instruction mean, minimum and
+maximum, host instructions per guest instruction, A-to-B percentage change,
+the range of paired percentage changes, mean cycles and wall seconds, and
+maximum peak RSS. The verdict compares the absolute change against three times
+the A/A instruction range divided by its mean. With only one pair, no noise
+verdict is possible. This is a practical spread estimate, not a significance
+test; use more repeats for close results.
+
+The media root defaults to `/bench-media` and can be changed with `--media`.
+The runner mounts it read-only via `vars.BENCH_MEDIA_HOST_DIR`. Retained stage
+copies and media temporary files stay inside the output workspace: the driver
+sets `TMPDIR` under its scratch directory, which the resume helper and Python
+media builder respect. Temporary source archives are removed on exit. Boot rolls a copy of stage 4 back to journal
+generation 2 before running stage 4 again. Resumed
+stages only need the setup-source variable to be set: the driver passes the ISO
+path, since these stages do not rebuild setup media or require ISO extraction. The game workload resumes stage 5 and
+ends after demo step 6 by default; locally use `--stop-after-step N` to change
+it. The selected unemupc ref must contain the opt-in hook. The test hook
+`UNEMUPC_BENCH_STOP_AFTER_STEP=N` is opt-in and finishes the journal cleanly
+immediately after that step's FINDINGS output. Without the
+variable, the complete demo test retains its existing behavior. Demo FINDINGS
+retired counts are per-step deltas: the game row uses the selected step's count
+as requested. The summary also checks the desktop and every earlier step for
+identity. Its host/guest ratio includes the host cost of boot and earlier steps,
+so interpret it only as a comparison of the same workload between pins, not as
+the isolated cost of executing that step.
+
+**Privacy:** raw user-media output can contain commercial screen text, frame
+data and hot code addresses. Every run redirects all output to private files
+(mode 600). Only pass/fail, retired counts and milestones, host instructions,
+cycles, wall seconds and peak RSS may enter the public summary. Never print the
+product key, raw output, FINDINGS details or frame hashes. Never upload the
+output directory as an artifact. The workflow appends only `summary.md` to the
+job summary and removes the entire output directory, including scratch images
+and raw logs, even after failure. Local users must keep those files private and
+delete them when finished.

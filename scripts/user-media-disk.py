@@ -201,7 +201,8 @@ def build(args):
     if allocation > clusters or sum(len(path) == 1 for path in entries) > 511:
         raise ValueError("media exceeds the builder FAT16 capacity")
 
-    work = pathlib.Path(tempfile.mkdtemp(prefix="unemupc-user-media-", dir="/tmp"))
+    # Honour TMPDIR so callers can clean up all private media scratch together.
+    work = pathlib.Path(tempfile.mkdtemp(prefix="unemupc-user-media-"))
     try:
         image = work / "data.img"
         def chs(lba):

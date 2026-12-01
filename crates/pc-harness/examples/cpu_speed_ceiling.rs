@@ -64,7 +64,7 @@ fn main() {
         for (mode, rom) in cases {
             let mut config = speed::board(rom, board);
             config.cpu.chip = chip;
-            let mut rig = assembly::assemble_with_options(
+            let mut rig = assemble_probe(
                 &config,
                 AssemblyOptions {
                     allow_unlisted_firmware: true,
@@ -106,6 +106,10 @@ fn main() {
             }
             for sample in 1..=3 {
                 let before = rig.machine.cpu().retired();
+                // Whole-process counters include setup and warmup before sample 1.
+                if sample == 1 {
+                    println!("BENCH_START retired={before}");
+                }
                 let start = Instant::now();
                 assert_eq!(
                     rig.machine
@@ -126,7 +130,14 @@ fn main() {
         if board != BoardModel::Ibm5170 {
             let mut rigs = Vec::new();
             for case in user_speed::CASES {
-                let mut rig = case.rig(board, chip);
+                let mut rig =
+                    if probe_engine(chip, std::env::var_os("UNEMUPC_PROBE_ENGINE").as_deref())
+                        == assembly::CpuEngine::Jit
+                    {
+                        case.rig_with(board, chip, assemble_probe)
+                    } else {
+                        case.rig(board, chip)
+                    };
                 let start_retired = rig.machine.cpu().retired();
                 let warm_cap = rig.machine.virtual_time() + 100_000;
                 assert_eq!(
@@ -140,6 +151,10 @@ fn main() {
             for sample in 1..=3 {
                 for (case, rig, start_retired) in &mut rigs {
                     let before = rig.machine.cpu().retired();
+                    // Whole-process counters include setup and warmup before sample 1.
+                    if sample == 1 {
+                        println!("BENCH_START retired={before}");
+                    }
                     let cap = rig.machine.virtual_time() + 10_000_000;
                     let start = Instant::now();
                     assert_eq!(
@@ -158,4 +173,66 @@ fn main() {
             }
         }
     }
+}
+
+// The host JIT supports 386+; keep the 286 reference cases on the interpreter.
+fn probe_engine(chip: CpuChip, requested: Option<&std::ffi::OsStr>) -> assembly::CpuEngine {
+    if chip != CpuChip::I80286 && requested.is_some_and(|value| value == "jit") {
+        assembly::CpuEngine::Jit
+    } else {
+        assembly::CpuEngine::Interpreter
+    }
+}
+
+fn assemble_probe(
+    config: &assembly::MachineConfig,
+    options: AssemblyOptions,
+) -> Result<assembly::AssembledMachine, assembly::AssemblyError> {
+    let mut config = config.clone();
+    config.cpu.engine = probe_engine(
+        config.cpu.chip,
+        std::env::var_os("UNEMUPC_PROBE_ENGINE").as_deref(),
+    );
+    let jit = config.cpu.engine == assembly::CpuEngine::Jit;
+    assembly::assemble_mounted_with_jit(
+        &config,
+        &Default::default(),
+        options,
+        std::rc::Rc::new(machine_file::FileMount::new()),
+        jit.then_some(assembly::JitBackendFactory(|| {
+            Box::new(pc_harness::jit_backend())
+        })),
+    )
+}
+
+#[test]
+fn probe_engine_selects_jit_for_supported_chips() {
+    use assembly::CpuEngine::{Interpreter, Jit};
+    use std::ffi::OsStr;
+    for (_, chip) in user_speed::CHIPS {
+        assert_eq!(probe_engine(chip, Some(OsStr::new("jit"))), Jit);
+        assert_eq!(probe_engine(chip, None), Interpreter);
+        assert_eq!(
+            probe_engine(chip, Some(OsStr::new("interpreter"))),
+            Interpreter
+        );
+    }
+    assert_eq!(
+        probe_engine(CpuChip::I80286, Some(OsStr::new("jit"))),
+        Interpreter
+    );
+}
+
+#[test]
+fn user_case_uses_the_probe_assembler() {
+    let called = std::cell::Cell::new(false);
+    let _rig = user_speed::CASES[0].rig_with(
+        BoardModel::Generic486Isa,
+        CpuChip::I80486Dx,
+        |config, options| {
+            called.set(true);
+            assembly::assemble_with_options(config, options)
+        },
+    );
+    assert!(called.get());
 }

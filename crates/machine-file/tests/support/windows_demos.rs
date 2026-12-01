@@ -16,6 +16,18 @@ use std::path::Path;
 /// The variable naming the demos directory.
 const DEMOS_DIR: &str = "UNEMUPC_USER_WIN95_DEMOS_DIR";
 
+fn bench_stop_after_step(value: Option<&str>, steps: usize) -> Result<Option<usize>, &'static str> {
+    value
+        .map(|value| {
+            value
+                .parse::<usize>()
+                .ok()
+                .filter(|step| (1..=steps).contains(step))
+                .ok_or("UNEMUPC_BENCH_STOP_AFTER_STEP must name an existing step (1-based)")
+        })
+        .transpose()
+}
+
 /// Size of the demos disk in MiB: the demos, their DirectX runtime and the
 /// extracted archive fit with room to spare.
 const DEMOS_DISK_MIB: &str = "64";
@@ -610,6 +622,13 @@ fn setup_ran(launch: &StepEnd, install: &StepEnd, writes: u64) -> bool {
 /// passed or failed. Returns `None` when UNEMUPC_USER_WIN95_DEMOS_DIR is
 /// unset.
 pub fn run_demos(previous: Staged) -> Option<Staged> {
+    let stop_value = match std::env::var("UNEMUPC_BENCH_STOP_AFTER_STEP") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => panic!("invalid benchmark step encoding"),
+    };
+    let stop_after = bench_stop_after_step(stop_value.as_deref(), desktop_script().len())
+        .expect("invalid benchmark step");
     let Some(source) = std::env::var_os(DEMOS_DIR) else {
         say!("skipping: set {DEMOS_DIR}");
         return None;
@@ -944,6 +963,12 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                             window.hot_places()
                         );
                     }
+                    // Finish the journal before returning so an opt-in benchmark
+                    // has the same clean disk boundary as a complete script.
+                    if stop_after == Some(step + 1) {
+                        close_stage(&mut assembled, execution_error);
+                        return Some(Staged { image, dos7: true });
+                    }
                     frames.write(&frame, retired, true);
                     let (late_seconds, late_halted_percent) =
                         window
@@ -1105,6 +1130,30 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
         "{stage:?} recorded its first stop before the required boundary; failed: {failed:?}"
     );
     Some(Staged { image, dos7: true })
+}
+
+#[test]
+fn benchmark_step_is_optional_and_must_exist() {
+    let steps = desktop_script().len();
+    assert_eq!(bench_stop_after_step(None, steps), Ok(None));
+    assert_eq!(bench_stop_after_step(Some("6"), steps), Ok(Some(6)));
+    assert_eq!(bench_stop_after_step(Some("1"), steps), Ok(Some(1)));
+    assert_eq!(
+        bench_stop_after_step(Some(&steps.to_string()), steps),
+        Ok(Some(steps))
+    );
+    for invalid in [
+        "",
+        "0",
+        "-1",
+        "1.5",
+        "six",
+        " 6",
+        "999999999999999999999999",
+    ] {
+        assert!(bench_stop_after_step(Some(invalid), steps).is_err());
+    }
+    assert!(bench_stop_after_step(Some(&(steps + 1).to_string()), steps).is_err());
 }
 
 #[test]

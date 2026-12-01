@@ -2404,7 +2404,8 @@ pub fn resume(variable: &str) -> Option<(Staged, ResumeCopy)> {
         std::env::var_os(input)?;
     }
     let made = Command::new("mktemp")
-        .args(["-d", "/tmp/unemupc-user-media-XXXXXXXX"])
+        .arg("-d")
+        .arg(resume_template())
         .output()
         .expect("start mktemp");
     assert!(made.status.success(), "private stage copy directory failed");
@@ -2428,6 +2429,18 @@ pub fn resume(variable: &str) -> Option<(Staged, ResumeCopy)> {
         },
         copy,
     ))
+}
+
+// Respect TMPDIR so callers can clean up every private stage copy together.
+fn resume_template() -> PathBuf {
+    std::env::temp_dir().join("unemupc-user-media-XXXXXXXX")
+}
+
+#[test]
+fn resume_template_uses_the_system_temp_directory() {
+    let template = resume_template();
+    assert_eq!(template.parent(), Some(std::env::temp_dir().as_path()));
+    assert_eq!(template.file_name().unwrap(), "unemupc-user-media-XXXXXXXX");
 }
 
 #[test]
