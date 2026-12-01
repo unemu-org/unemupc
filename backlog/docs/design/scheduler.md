@@ -1077,6 +1077,47 @@ it renders audio (`audio`), the same host input given to both ways before a
 poll (`inject`), and the same devices, RAM, processor state and delivery log
 at the end, and requires that the served way served something.
 
+### Served VGA stores
+
+The successful plain-memory store has its own entry before general port and
+RAM-window dispatch. When no RAM window is installed, that entry also drops the
+unused guest-RAM capability before calling devices. General dispatch stays in a
+separate call frame; admission and the small bus helpers stay inline. Each store
+still resolves its device, checks its current plain-memory classification and
+DMA wiring, charges the same retired steps and synchronizes the device at the
+same time. No route or VGA register classification is cached. Plane masks,
+Graphics Controller window selection and VBE bank changes therefore keep their
+existing paths. Failed plain accesses use general failure completion, including
+counter accounting and deadline invalidation. No additional settle is skipped.
+
+`pc-harness/examples/served_vga_stores.rs` builds a project-owned flat protected
+mode ROM, programs mode 13h directly, unchains the sequencer and CRTC, rotates
+Sequencer Map Mask through all four planes and executes 33,554,432 byte/word
+store instructions. Build it with `cargo build --offline --release -p pc-harness
+--example served_vga_stores`; the binary accepts `interpreter` (the default) or
+`jit`. Run the binary under `/usr/bin/time -l`, separately from the build. The
+Bochs VBE linear framebuffer needs no served-store probe: assembly maps it as
+CPU RAM, outside this path (`crates/assembly/src/bochs_vbe_map.rs`).
+
+Measured in release, with three paired runs per engine, baseline `5d8551c4`
+against the separate store entry. Every run retired **83,899,827** guest
+instructions and served all **33,554,432** stores, **33,553,146** of them
+through the plain-memory path. The VGA snapshot hash was identical across both
+engines and both versions. Host instructions retired come from `/usr/bin/time
+-l`, for the whole process, setup included; the three-run spread is under
+0.2 %.
+
+| Engine | Host instructions before | After | Change | Saved per store |
+|---|---:|---:|---:|---:|
+| Interpreter | 95.71 G | 93.70 G | −2.1 % | about 60 |
+| JIT | 31.85 G | 29.83 G | −6.3 % | about 60 |
+
+The mean JIT wall time fell 5.45 %. The interpreter's wall time varied too much
+between runs to show its change. Even after this change, a served store on the
+JIT costs about 890 host instructions, most of them outside this entry.
+The CPU adapter's request conversion, panic boundary and dynamic dispatch are
+unchanged; batching CPU requests would require a separate CPU-seam change.
+
 ## Determinism and future consumers
 
 The execution state consists of CPU architectural state/retirement, scheduler

@@ -525,7 +525,9 @@ impl Bus {
     /// access dependents (an access would synchronize them as well), its next
     /// event is cached, it classifies the access as plain memory
     /// ([`Device::plain_mmio`]) and `accept` admits its index. Nothing is
-    /// accessed or synchronized.
+    /// accessed or synchronized. Admission stays inline so separating the
+    /// machine's general dispatch does not add a helper call per byte store.
+    #[inline(always)]
     pub fn plain_mmio_device(
         &self,
         addr: u64,
@@ -551,6 +553,7 @@ impl Bus {
     /// not change, and it is not marked for [`Bus::settle_accessed`], whose
     /// second synchronization at the same clock would change nothing. Pins
     /// are marked for sampling at the next clock, as after any access.
+    #[inline]
     pub fn plain_mmio(
         &mut self,
         index: usize,
@@ -642,6 +645,7 @@ impl Bus {
     /// before `now`: [`Bus::tick_due`] would then tick nothing and refill no
     /// answer. Pins changed by earlier accesses stay marked for the next
     /// [`Bus::tick_due`], whose answer about them the machine does not use.
+    #[inline]
     pub fn advance_quiet(&mut self, now: VClock) {
         let previous = self.now.get();
         debug_assert!(now >= previous, "bus time must not move backwards");

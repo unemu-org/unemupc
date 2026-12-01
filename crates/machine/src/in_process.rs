@@ -292,6 +292,7 @@ impl InProcess<'_> {
     /// `Machine::advance_to` would only move the clocks (`Bus::tick_due`
     /// visits nothing due and refills no answer, IRQ sampling finds no change
     /// since the last sample, and no DMA becomes due).
+    #[inline]
     fn advance(&mut self, steps: u64) -> Result<(), MachineError> {
         *self.completed_steps = self
             .completed_steps
@@ -370,6 +371,7 @@ impl InProcess<'_> {
     /// access's charge stays short of the next deadline, and the bus admits
     /// it ([`Bus::plain_mmio_device`]) for a device that is no DMA party.
     /// Nothing changes here.
+    #[inline(always)]
     fn plain_device(&self, access: &DeviceAccess) -> Option<usize> {
         if access.space != AccessSpace::Mmio || access.delivery || !self.settled {
             return None;
@@ -485,8 +487,60 @@ impl cpu::DeviceAccessHandler for InProcess<'_> {
 }
 
 impl InProcess<'_> {
-    /// Serve one access as the loop would; see the module docs.
+    /// Without a RAM window, the RAM capability is unused. Separate the
+    /// entry so it need not stay live across device calls on every store.
+    #[inline]
     fn serve(
+        &mut self,
+        access: &DeviceAccess,
+        control: &mut AccessControl,
+        ram: Option<&mut dyn cpu::GuestRam>,
+    ) -> AccessResult {
+        if self.ram_window.is_none() {
+            self.serve_without_window(access, control)
+        } else {
+            self.serve_regular(access, control, ram)
+        }
+    }
+
+    /// Serve a validated plain-memory store without entering the general
+    /// port and RAM-window dispatch frame. Classification is repeated for
+    /// every access: live Sequencer Map Mask and Graphics Controller registers
+    /// still govern the device write (IBM VGA Technical Reference, CPU Access
+    /// to Display Memory). The same charge, synchronization and failure
+    /// completion apply; no additional settle or deadline work is skipped.
+    fn serve_without_window(
+        &mut self,
+        access: &DeviceAccess,
+        control: &mut AccessControl,
+    ) -> AccessResult {
+        if access.write {
+            if let Some(index) = self.plain_device(access) {
+                let Some(charge) = access.steps.checked_sub(self.outcome.charged) else {
+                    return AccessResult::Fallback;
+                };
+                if let Err(error) = self.advance(charge) {
+                    return self.fail(error);
+                }
+                let result =
+                    self.bus
+                        .plain_mmio(index, access.address, access.size, Some(access.value));
+                if let Ok(value) = result {
+                    self.record_access(access, true);
+                    #[cfg(debug_assertions)]
+                    self.check_plain();
+                    return AccessResult::Handled(value);
+                }
+                return self.finish_access(access, control, result);
+            }
+        }
+        self.serve_regular(access, control, None)
+    }
+
+    /// Serve other accesses in the loop's original order. Keeping this frame
+    /// separate avoids reserving its RAM and port temporaries on every store.
+    #[inline(never)]
+    fn serve_regular(
         &mut self,
         access: &DeviceAccess,
         control: &mut AccessControl,
@@ -531,8 +585,38 @@ impl InProcess<'_> {
         if let Err(error) = self.advance(charge - u64::from(port)) {
             return self.fail(error);
         }
-        let result = match (plain, access.space, access.write) {
-            (None, AccessSpace::Mmio, write) if in_ram.is_some() => {
+        if let Some(index) = plain {
+            let result = self.bus.plain_mmio(
+                index,
+                access.address,
+                access.size,
+                access.write.then_some(access.value),
+            );
+            if let Ok(value) = result {
+                self.record_access(access, true);
+                #[cfg(debug_assertions)]
+                self.check_plain();
+                return AccessResult::Handled(value);
+            }
+            return self.finish_access(access, control, result);
+        }
+        self.serve_device(access, control, ram, in_ram)
+    }
+
+    /// Keep general device dispatch out of the plain-memory access's call frame.
+    /// A VGA memory write still applies the Sequencer Map Mask and Graphics
+    /// Controller registers inside the device (IBM VGA Technical Reference,
+    /// CPU Access to Display Memory); only the already-proven plain-memory
+    /// completion above avoids this frame and the general dispatch branches.
+    fn serve_device(
+        &mut self,
+        access: &DeviceAccess,
+        control: &mut AccessControl,
+        ram: Option<&mut dyn cpu::GuestRam>,
+        in_ram: Option<u64>,
+    ) -> AccessResult {
+        let result = match (access.space, access.write) {
+            (AccessSpace::Mmio, write) if in_ram.is_some() => {
                 let (Some(base), Some(ram)) = (in_ram, ram) else {
                     return AccessResult::Fallback;
                 };
@@ -549,32 +633,31 @@ impl InProcess<'_> {
                     Ok(u64::from_le_bytes(bytes) & (u64::MAX >> (64 - 8 * len)))
                 }
             }
-            (Some(index), _, write) => self.bus.plain_mmio(
-                index,
-                access.address,
-                access.size,
-                write.then_some(access.value),
-            ),
-            (None, AccessSpace::Port, true) => self
+            (AccessSpace::Port, true) => self
                 .bus
                 .port_write(access.address as u16, access.size, access.value as u32)
                 .map(|()| 0),
-            (None, AccessSpace::Port, false) => self
+            (AccessSpace::Port, false) => self
                 .bus
                 .port_read(access.address as u16, access.size)
                 .map(u64::from),
-            (None, AccessSpace::Mmio, true) => self
+            (AccessSpace::Mmio, true) => self
                 .bus
                 .mmio_write(access.address, access.size, access.value)
                 .map(|()| 0),
-            (None, AccessSpace::Mmio, false) => self.bus.mmio_read(access.address, access.size),
+            (AccessSpace::Mmio, false) => self.bus.mmio_read(access.address, access.size),
         };
+        self.finish_access(access, control, result)
+    }
+
+    #[inline]
+    fn record_access(&mut self, access: &DeviceAccess, plain: bool) {
+        let port = access.space == AccessSpace::Port;
         if port {
             self.outcome.served.ports += 1;
         } else {
             self.outcome.served.mmio += 1;
         }
-        let plain = plain.is_some() && result.is_ok();
         self.outcome.served.plain_mmio += u64::from(plain);
         #[cfg(feature = "host-profile")]
         {
@@ -588,14 +671,18 @@ impl InProcess<'_> {
             profile.event(event);
             profile.access(space, access.address, true);
         }
-        // A plain-memory access left the state the last full path settled;
-        // the work below would find it again. A failed one ends the run
-        // through the full path's failure handling.
-        if plain {
-            #[cfg(debug_assertions)]
-            self.check_plain();
-            return AccessResult::Handled(result.unwrap_or_default());
-        }
+    }
+
+    /// Complete a general access in the loop's original order, including
+    /// failed accesses attempted through the plain-memory path.
+    fn finish_access(
+        &mut self,
+        access: &DeviceAccess,
+        control: &mut AccessControl,
+        result: Result<u64, bus::BusError>,
+    ) -> AccessResult {
+        let port = access.space == AccessSpace::Port;
+        self.record_access(access, false);
         // Known again only once this access's full path ends without a stop.
         self.settled = false;
         // What the loop does after the access, in its order.
@@ -713,6 +800,9 @@ mod tests {
             }
             Ok(())
         }
+        fn plain_mmio(&self, _: u64, _: u8, _: bool) -> bool {
+            true
+        }
         fn tick(&mut self, _: VClock) {}
         fn next_event(&self, _: VClock) -> NextEvent {
             NextEvent::Dormant
@@ -769,7 +859,7 @@ mod tests {
     /// Serve one store to the window, rejected or not, and report whether
     /// it was handled and how often the bystander was asked from the store
     /// until the next deadline query after it.
-    fn store(reject: bool) -> (bool, u64) {
+    fn store(reject: bool, settled: bool) -> (bool, u64) {
         let queries = Rc::new(Cell::new(0));
         let mut bus = Bus::new(
             vec![
@@ -806,8 +896,8 @@ mod tests {
             ram_window: None,
             irq_stop_armed: false,
             budget: 100,
-            deadline_at: None,
-            settled: false,
+            deadline_at: settled.then_some(100),
+            settled,
             outcome: ServedRun::default(),
         };
         let before = queries.get();
@@ -825,6 +915,20 @@ mod tests {
         );
         let handled = matches!(result, AccessResult::Handled(_));
         assert_eq!(handled, !handler.outcome.failed);
+        assert_eq!(handler.outcome.served.mmio, 1);
+        assert_eq!(
+            handler.outcome.served.plain_mmio,
+            u64::from(settled && !reject)
+        );
+        assert_eq!(handler.outcome.failed, reject);
+        assert_eq!(handler.outcome.finish, reject);
+        assert_eq!(handler.outcome.charged, 2);
+        assert_eq!(*handler.completed_steps, 2);
+        assert_eq!(*handler.clock, VClock(2));
+        if reject {
+            assert!(!handler.settled);
+            assert!(handler.deadline_at.is_none());
+        }
         bus.next_event();
         (handled, queries.get() - before)
     }
@@ -836,10 +940,27 @@ mod tests {
     fn a_failed_served_store_drops_every_cached_deadline() {
         // Debug builds ask every device once more after a completed store,
         // to check the answers kept.
-        assert_eq!(store(false), (true, u64::from(cfg!(debug_assertions))));
-        let (handled, queries) = store(true);
+        assert_eq!(
+            store(false, false),
+            (true, u64::from(cfg!(debug_assertions)))
+        );
+        let (handled, queries) = store(true, false);
         assert!(!handled);
         assert!(queries >= 1, "{queries} queries after the failed store");
+    }
+
+    /// Even an opted-in device can fail. The compact path must count the
+    /// attempted access once, invalidate all deadlines and leave completion
+    /// of the instruction to the loop, just like general device dispatch.
+    #[test]
+    fn a_failed_plain_access_uses_general_failure_completion() {
+        assert_eq!(
+            store(false, true),
+            (true, u64::from(cfg!(debug_assertions)))
+        );
+        let (handled, queries) = store(true, true);
+        assert!(!handled);
+        assert!(queries >= 1);
     }
 
     const SIGNAL: u64 = 0xC0000;
@@ -931,6 +1052,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Op {
         Store(u64, u8),
+        StoreWide(u64, u8, u64),
         Out(u16, u16),
     }
 
@@ -1062,6 +1184,7 @@ mod tests {
         for (index, &(steps, op)) in ops.iter().enumerate() {
             let (space, address, size, value) = match op {
                 Op::Store(address, value) => (AccessSpace::Mmio, address, 1, u64::from(value)),
+                Op::StoreWide(address, size, value) => (AccessSpace::Mmio, address, size, value),
                 Op::Out(port, value) => (AccessSpace::Port, u64::from(port), 2, u64::from(value)),
             };
             let mut control = AccessControl::default();
@@ -1180,6 +1303,33 @@ mod tests {
             plain.served.levels[5..],
             [Some(false), Some(true), Some(true)]
         );
+    }
+
+    /// IBM VGA Technical Reference, Sequencer Map Mask / Memory Mode and
+    /// Graphics Controller Miscellaneous: every access uses the current plane
+    /// mask and window selection, including a word that crosses plane offsets.
+    #[test]
+    fn plain_stores_follow_live_plane_masks_and_aperture_selection() {
+        let ops = [
+            Op::Out(0x3C4, 0x0604),
+            Op::Out(0x3CE, 0x4005),
+            Op::Out(0x3CE, 0x0506),
+            Op::Out(0x3CE, 0xFF08),
+            Op::Out(0x3C4, 0x0102),
+            Op::Store(WINDOW, 0x11),
+            Op::StoreWide(WINDOW + 1, 2, 0x3322),
+            Op::Out(0x3C4, 0x0202),
+            Op::StoreWide(WINDOW, 2, 0x5544),
+            Op::Out(0x3CE, 0x0D06),
+            Op::Store(WINDOW, 0x66),
+            Op::StoreWide(0xB8000, 2, 0x8877),
+            Op::Out(0x3CE, 0x0506),
+            Op::Store(WINDOW + 3, 0x99),
+        ];
+        let plain = serve_spaced(Box::new(devices::Vga::new()), &ops);
+        let full = serve_spaced(Box::new(Withheld(devices::Vga::new())), &ops);
+        assert_eq!(plain.plain, 6);
+        assert_eq!(plain.served, full.served);
     }
 
     /// An 8259A initialized as the master (ICW1 11h, ICW2 08h, ICW3 04h,
