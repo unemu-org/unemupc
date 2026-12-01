@@ -2957,7 +2957,7 @@ checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 [[package]]
 name = "x86jit-core"
 version = "0.4.0"
-source = "git+https://github.com/unemu-org/x86jit?rev=42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58#42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58"
+source = "git+https://github.com/unemu-org/x86jit?rev=42311a4e48f1eb4b2ef6edb342e7297e85e392db#42311a4e48f1eb4b2ef6edb342e7297e85e392db"
 dependencies = [
  "iced-x86",
 ]
@@ -2965,7 +2965,7 @@ dependencies = [
 [[package]]
 name = "x86jit-cranelift"
 version = "0.4.0"
-source = "git+https://github.com/unemu-org/x86jit?rev=42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58#42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58"
+source = "git+https://github.com/unemu-org/x86jit?rev=42311a4e48f1eb4b2ef6edb342e7297e85e392db#42311a4e48f1eb4b2ef6edb342e7297e85e392db"
 dependencies = [
  "cranelift",
  "cranelift-module",
@@ -2981,7 +2981,7 @@ dependencies = [
 [[package]]
 name = "x86jit-cranelift-jit"
 version = "0.135.8"
-source = "git+https://github.com/unemu-org/x86jit?rev=42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58#42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58"
+source = "git+https://github.com/unemu-org/x86jit?rev=42311a4e48f1eb4b2ef6edb342e7297e85e392db#42311a4e48f1eb4b2ef6edb342e7297e85e392db"
 dependencies = [
  "anyhow",
  "cranelift-codegen",
