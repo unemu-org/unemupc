@@ -18,6 +18,14 @@ sha2.workspace = true
 thiserror.workspace = true
 unemu-core-api.workspace = true
 
+# SHA-256 of large base images dominates closing a machine. On AArch64 sha2
+# uses the processor's SHA-2 instructions only with its "asm" feature, about
+# six times faster than its portable code. Cargo unifies the feature for every
+# crate that hashes. x86 and x86-64 already pick SHA-NI at run time, and the
+# assembly sources of sha2-asm do not build with the MSVC toolchain.
+[target.'cfg(all(target_arch = "aarch64", not(target_env = "msvc")))'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }
+
 [features]
 test-support = []
 

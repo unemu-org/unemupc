@@ -33,6 +33,7 @@ emulation: typenum (run): type-level numbers for generic-array; pure Rust, no ho
 emulation: cfg-if (run): sha2's conditional compilation macro; pure Rust, no host access
 emulation: cpufeatures (run): sha2 asks the processor once which SHA instructions it has; no file, no clock, no thread
 emulation: libc (run): declarations of the host C library, reached through cpufeatures on AArch64 Linux, Android, Apple and LoongArch64 Linux targets (one capability query)
+emulation: sha2-asm (run): sha2's "asm" feature, enabled for AArch64 only (crates/journal/Cargo.toml) so sha2 uses the processor's SHA-2 instructions; assembly code, no host access
 
 # The PC config codec: pc-config reads the machine schema and, from S4,
 # reads and writes the stored PC config, both TOML (core-contract.md §14.2.1).
@@ -58,6 +59,12 @@ emulation: quote (build): code generation for the derive macros
 emulation: syn (build): Rust syntax for the derive macros; two versions, version 3 through serde_derive for the PC config codec
 emulation: unicode-ident (build): identifier tables for proc-macro2
 emulation: version_check (build): generic-array's build script reads the compiler version
+emulation: cc (build): sha2-asm's build script assembles its sources
+emulation: shlex (build): cc splits compiler flags from the environment
+emulation: jobserver (build): cc shares Cargo's parallel job limit
+emulation: getrandom (build): jobserver names its pipe on the build host
+emulation: r-efi (build): in cargo metadata's resolve through getrandom's UEFI target; not compiled for the core
+emulation: find-msvc-tools (build): cc locates the MSVC toolchain on Windows build hosts
 
 # Only the application may link host presentation and I/O.
 application: machine-view (run): shared host session, keys, pointer capture, pacing and audio
