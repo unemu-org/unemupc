@@ -361,6 +361,9 @@ def main(argv):
                                     env.pop(key)
                             if workload == "open":
                                 command = [bins[label][name]]
+                                # This probe takes its engine as an argument, not from the environment.
+                                if name == "served_vga_stores":
+                                    command.append(engine)
                             else:
                                 env.update(UNEMUPC_USER_WIN95_DIR=str(media / "win95/osr2-cd/windows95b.iso"),
                                            UNEMUPC_USER_DOS_FLOPPY=str(media / "win95/osr2-floppy/Boot.img"))
