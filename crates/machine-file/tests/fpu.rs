@@ -271,7 +271,7 @@ fn at_suspended_wait_survives_device_restore_and_resumes_without_idle_ticks() {
 fn at_numeric_errors_reach_irq13_and_wait_keeps_device_time_running() {
     use cpu::Cpu;
     assert!(
-        include_str!("../../../Cargo.lock").contains("#ed6e439f20e4c558bf9d21ce35a10205ddafaac7")
+        include_str!("../../../Cargo.lock").contains("#42b0a72fa5c1261c3bd07d8dfb806c8fa372fd58")
     );
     let started = std::time::Instant::now();
     let mut config = bios(
