@@ -1684,9 +1684,12 @@ Order, each a series of small beads under the same rules as §7.5:
      short); a `Storage` failure while the guest halts, and a failure of
      `reset` itself, leave the status `Halted` rather than `Failed`, which
      the session relies on to still finish a halted machine's media.
+   - Current PC behavior: routed VGA displays now support retrace frame stops
+     and retain the captured boundary picture; legacy text-only cards keep
+     capture-on-request behavior. See [observation §Frame stops](observation.md#frame-stops).
    - **`Features::frame_stops`**, a new field: `RunLimit::stop_on_frame`
      is honoured only by a machine that lists it and refused with
-     `Unsupported` otherwise. The PC does not list it.
+     `Unsupported` otherwise. The PC now lists it for routed VGA retrace stops (see the current behavior above).
    - **Where a run ends.** `PcMachine::run` ends at the retired-instruction
      cap a deadline gives, as each window chunk did; when halted time leaves
      `now()` a fraction of a tick short of `until`, it still answers
@@ -4632,7 +4635,7 @@ the window split, if the beads that edit one file are ordered.
 | `no_std` | It would replace `thiserror`, the maps, `Rc` and the I/O traits in every core crate and in x86jit, for no target that exists. `std` without its host interfaces is what the checks of §12.3 enforce | A target without `std`: bare metal, a console SDK. The checks make the remaining distance small and known |
 | A build for a host without an operating system, such as `wasm32-unknown-unknown`, in CI | It needs a second target in the devShell and proves little more than the two checks while `media` is still linked | After step 11, as the cheap proof that nothing needs a C library: one `cargo build -p unemu-pc-core --target …` in the gate |
 | A C ABI | No embedder is written in another language | When one is. It is a wrapper crate (a `cdylib`) over the contract; the contract is object-safe and generic-free so that the wrapper is mechanical |
-| A libretro wrapper | libretro assumes one core instance per process, a frame-stepped console and one save file. The PC needs a keyboard and a mouse, media catalogues and journals, and it has no frame stops yet (§8 step 2) | After contract 1.0, first for the NES core, whose machine is what libretro models. For the PC only on request (§12.13 Q3) |
+| A libretro wrapper | libretro assumes one core instance per process, a frame-stepped console and one save file. The PC needs a keyboard and a mouse, media catalogues and journals, and its VGA frame stops follow programmed CRTC timing rather than a fixed console cadence (see observation.md §Frame stops) | After contract 1.0, first for the NES core, whose machine is what libretro models. For the PC only on request (§12.13 Q3) |
 | Cores loaded at run time | Out of scope since §1: cores are compiled in at pinned versions | With the C ABI, if ever |
 
 ### 12.13. Questions answered by the maintainer

@@ -500,6 +500,45 @@ impl Vga {
         u8::from(column >= hdisplay || line >= vdisplay || retrace) | (u8::from(retrace) << 3)
     }
 
+    /// Next vertical retrace start strictly after `after`, using the same
+    /// raster as Input Status 1, including DISPI linear scanout and the
+    /// assumed pre-CRTC raster. IBM VGA/XGA Technical Reference Manual,
+    /// Input Status 1 and CRT Controller Registers, Vertical Retrace Start.
+    /// See `backlog/docs/design/observation.md` §Frame stops.
+    pub fn next_frame_after(&self, after: VClock) -> Option<VClock> {
+        let timing = self.raster_timing(after);
+        timing.next_edge(timing.retrace.0)
+    }
+
+    /// Whether a write can change the Input Status 1 raster. IBM VGA/XGA
+    /// Technical Reference Manual, Clocking Mode, Miscellaneous Output and
+    /// CRT Controller Registers; DISPI mode registers retain that raster.
+    /// The scheduler uses this before serving an access so a timing change
+    /// cannot leave its previously calculated frame deadline in force.
+    pub fn changes_frame_timing(&self, port: u16, size: u8, value: u32) -> bool {
+        if Self::dispi_access(port, size).is_some() && self.vbe.is_some() {
+            return true;
+        }
+        let mut crtc = self.crtc_index;
+        let mut sequencer = self.seq_index;
+        for byte in 0..size.min(4) {
+            let port = port.wrapping_add(u16::from(byte));
+            let value = (value >> (byte * 8)) as u8;
+            if port == self.active_crtc() {
+                crtc = value & 31;
+            } else if port == self.active_crtc() + 1 {
+                if matches!(crtc, 0 | 1 | 6 | 7 | 0x10 | 0x11 | 0x12) {
+                    return true;
+                }
+            } else if port == 0x3c2 || (port == 0x3c5 && sequencer == 1) {
+                return true;
+            } else if port == 0x3c4 {
+                sequencer = value & 7;
+            }
+        }
+        false
+    }
+
     /// Whether the start-address bundle and the pixel panning differ from
     /// what the display last latched at retrace (see [`Device::tick`]).
     fn pending_latches(&self) -> (bool, bool) {
@@ -1362,6 +1401,9 @@ impl Device for Vga {
     fn take_trace(&mut self) -> Vec<TraceEvent> {
         self.trace.take()
     }
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
     fn as_any_mut(&mut self) -> Option<&mut dyn core::any::Any> {
         Some(self)
     }
@@ -1476,5 +1518,102 @@ mod clock_domain_regressions {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod frame_deadline_tests {
+    use super::*;
+    use testkit::MockBus;
+
+    #[test]
+    fn frame_deadlines_match_status_edges_and_do_not_accumulate_rounding() {
+        for (total, start, overflow, end, display) in [
+            (525_u64, 490_u64, 0x3e, 0x0b, 0xdf),
+            (449, 412, 0x1f, 0xbf, 0x8f),
+        ] {
+            let mut bus = MockBus::new(Box::new(Vga::new()));
+            bus.port_write(0x3c2, 1, 1).unwrap();
+            for (port, index, value) in [
+                (0x3c4, 1, 1),
+                (0x3d4, 0, 95),
+                (0x3d4, 1, 79),
+                (0x3d4, 6, end),
+                (0x3d4, 7, overflow),
+                (0x3d4, 0x10, start as u32 & 255),
+                (0x3d4, 0x11, (start as u32 + 2) & 15),
+                (0x3d4, 0x12, display),
+            ] {
+                bus.port_write(port, 2, index | value << 8).unwrap();
+            }
+            for frame in 0..4 {
+                let expected = VGA_25.edge_at((frame * total + start) * 800);
+                let card: &mut Vga = bus
+                    .device_mut()
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut()
+                    .unwrap();
+                assert_eq!(
+                    card.next_frame_after(VClock(expected.0 - 1)),
+                    Some(expected)
+                );
+                assert_eq!(
+                    card.next_frame_after(expected),
+                    Some(VGA_25.edge_at(((frame + 1) * total + start) * 800))
+                );
+                let now = bus.clock().0;
+                bus.tick(expected.0 - 1 - now);
+                assert_eq!(bus.port_read(0x3da, 1).unwrap() & 8, 0);
+                bus.tick(1);
+                assert_eq!(bus.port_read(0x3da, 1).unwrap() & 9, 9);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_timing_write_selection_keeps_memory_and_non_timing_registers_served() {
+        let mut bus = MockBus::new(Box::new(Vga::new()));
+        bus.port_write(0x3c2, 1, 1).unwrap();
+        let changes = |bus: &mut MockBus, port, size, value| {
+            bus.device_mut()
+                .as_any_mut()
+                .unwrap()
+                .downcast_mut::<Vga>()
+                .unwrap()
+                .changes_frame_timing(port, size, value)
+        };
+        assert!(changes(&mut bus, 0x3d4, 2, 0x0010));
+        assert!(changes(&mut bus, 0x3c2, 1, 0x63));
+        assert!(changes(&mut bus, 0x3c4, 2, 0x0101));
+        assert!(!changes(&mut bus, 0x3d4, 2, 0x0013));
+        assert!(!changes(&mut bus, 0x3c4, 2, 0x0f02));
+        assert!(!changes(&mut bus, 0x3c9, 1, 63));
+        bus.port_write(0x3d4, 1, 0x10).unwrap();
+        assert!(changes(&mut bus, 0x3d5, 1, 0));
+        bus.port_write(0x3d4, 1, 0x0c).unwrap();
+        assert!(!changes(&mut bus, 0x3d5, 1, 0));
+        bus.port_write(0x3c4, 1, 1).unwrap();
+        assert!(changes(&mut bus, 0x3c5, 1, 1));
+    }
+
+    #[test]
+    fn frame_deadline_fallback_and_exhaustion_are_explicit() {
+        let mut bus = MockBus::new(Box::new(Vga::new()));
+        let card: &mut Vga = bus
+            .device_mut()
+            .as_any_mut()
+            .unwrap()
+            .downcast_mut()
+            .unwrap();
+        assert_eq!(
+            card.next_frame_after(VClock(0)),
+            Some(PIT.edge_at(38 * 412))
+        );
+        assert_eq!(
+            card.next_frame_after(PIT.edge_at(38 * 412)),
+            Some(PIT.edge_at(38 * (449 + 412)))
+        );
+        assert_eq!(card.next_frame_after(VClock(u64::MAX)), None);
     }
 }

@@ -291,7 +291,7 @@ fn the_picture_is_the_rasterised_text_of_the_completed_boundary() {
             .unwrap(),
         Stop::Halted
     );
-    assert!(!machine.description().features.frame_stops);
+    assert!(machine.description().features.frame_stops);
     assert_eq!(
         machine.frame(DisplayId(1)).unwrap_err().kind,
         ErrorKind::Usage

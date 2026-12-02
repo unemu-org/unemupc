@@ -515,6 +515,44 @@ impl Observation {
         &self.routes
     }
 
+    /// Whether a routed clocked display can change its raster on this write.
+    /// IBM VGA/XGA Technical Reference Manual, CRT Controller Registers and
+    /// Clocking Mode. See `backlog/docs/design/observation.md` §Frame stops.
+    pub fn changes_frame_timing(&self, bus: &Bus, port: u16, size: u8, value: u32) -> bool {
+        self.routes
+            .iter()
+            .filter(|route| route.output == OutputKind::TextScanout)
+            .any(|route| {
+                bus.device(route.device_index)
+                    .and_then(|card| card.as_any())
+                    .and_then(|card| card.downcast_ref::<devices::Vga>())
+                    .is_some_and(|card| card.changes_frame_timing(port, size, value))
+            })
+    }
+
+    /// Earliest routed VGA retrace strictly after `after`, without decoding
+    /// registers here. IBM VGA/XGA Technical Reference Manual, Input Status 1
+    /// and Vertical Retrace Start; DISPI retains that raster. Legacy text-only
+    /// cards have no clocked raster and keep capture-on-request behavior.
+    /// See `backlog/docs/design/observation.md` §Frame stops.
+    pub fn next_frame_after(
+        &self,
+        bus: &Bus,
+        after: device::VClock,
+    ) -> Option<(DeviceId, device::VClock)> {
+        self.routes
+            .iter()
+            .filter(|route| route.output == OutputKind::TextScanout)
+            .filter_map(|route| {
+                let card = bus
+                    .device(route.device_index)?
+                    .as_any()?
+                    .downcast_ref::<devices::Vga>()?;
+                card.next_frame_after(after).map(|at| (route.device, at))
+            })
+            .min_by_key(|(_, at)| *at)
+    }
+
     /// Render one selected display and fan out the owned frame to its capture
     /// sink, then external subscribers in subscription order. Failed captures
     /// feed no sink. This does not execute or synchronize hardware.

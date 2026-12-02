@@ -173,6 +173,13 @@ pub enum MemoryMapSync {
     Flush,
 }
 
+type DeadlineWrite<'a> = dyn Fn(&Bus, u16, u8, u32) -> bool + 'a;
+
+struct RunDeadline<'a> {
+    next: &'a mut dyn FnMut(&mut Bus, VClock, bool) -> Option<VClock>,
+    changes: &'a DeadlineWrite<'a>,
+}
+
 type MemoryMapHook<C> = Box<dyn FnMut(&mut C, MemoryMapSync) -> Result<(), CpuError>>;
 
 /// A trapped window whose bytes live in guest RAM elsewhere (§4.2), such as
@@ -971,7 +978,34 @@ impl<C: Cpu> Machine<C> {
             .bus
             .profile()
             .span(device::profile::ProfilePhase::Scheduler);
-        let outcome = self.run_until(cap);
+        let outcome = self.run_until(cap, None);
+        let flushed = self.sync_memory_map(MemoryMapSync::Flush);
+        let outcome = outcome?;
+        flushed?;
+        Ok(outcome)
+    }
+
+    /// Run to a live virtual deadline as well as an absolute step cap.
+    /// Writes selected by `changes` return to the scheduler and invalidate
+    /// the deadline at the access time, before charging their own step. Other
+    /// device accesses retain in-process service. `until` receives `true`
+    /// at that write boundary and `false` at ordinary scheduler boundaries.
+    /// Stops retain instruction precision and complete the same bus/DMA
+    /// effects as `run_bounded`.
+    /// See `backlog/docs/design/scheduler.md` §Frame deadlines.
+    pub fn run_bounded_until(
+        &mut self,
+        cap: Option<u64>,
+        changes: impl Fn(&Bus, u16, u8, u32) -> bool,
+        mut until: impl FnMut(&mut Bus, VClock, bool) -> Option<VClock>,
+    ) -> Result<RunOutcome, MachineError> {
+        let outcome = self.run_until(
+            cap,
+            Some(RunDeadline {
+                next: &mut until,
+                changes: &changes,
+            }),
+        );
         let flushed = self.sync_memory_map(MemoryMapSync::Flush);
         let outcome = outcome?;
         flushed?;
@@ -1003,15 +1037,16 @@ impl<C: Cpu> Machine<C> {
         .into())
     }
 
-    fn run_until(&mut self, cap: Option<u64>) -> Result<RunOutcome, MachineError> {
-        if self.served_ranges != Some(self.in_process_devices) {
-            let ranges: &[cpu::ServedRange] = if self.in_process_devices {
-                &SERVED_RANGES
-            } else {
-                &[]
-            };
+    fn run_until(
+        &mut self,
+        cap: Option<u64>,
+        mut until: Option<RunDeadline<'_>>,
+    ) -> Result<RunOutcome, MachineError> {
+        let in_process = self.in_process_devices;
+        if self.served_ranges != Some(in_process) {
+            let ranges: &[cpu::ServedRange] = if in_process { &SERVED_RANGES } else { &[] };
             self.cpu.set_served_ranges(ranges)?;
-            self.served_ranges = Some(self.in_process_devices);
+            self.served_ranges = Some(in_process);
         }
         self.sync_a20();
         self.sync_memory_map(MemoryMapSync::Apply)?;
@@ -1031,6 +1066,16 @@ impl<C: Cpu> Machine<C> {
             {
                 self.reset_pending = true;
                 return self.reset_requested(false);
+            }
+            let deadline = if completing {
+                None
+            } else {
+                until
+                    .as_mut()
+                    .and_then(|until| (until.next)(&mut self.bus, self.clock, false))
+            };
+            if !completing && deadline.is_some_and(|at| self.clock >= at) {
+                return Ok(RunOutcome::RetiredCapReached);
             }
             if !completing {
                 // Policy observations and hard caps win over a new INTA.
@@ -1070,6 +1115,9 @@ impl<C: Cpu> Machine<C> {
                         let mut clocks = limit - self.idle_clocks;
                         if let Some(deadline) = self.next_deadline()? {
                             clocks = clocks.min(deadline.0 - self.clock.0);
+                        }
+                        if let Some(at) = deadline {
+                            clocks = clocks.min(at.0.saturating_sub(self.clock.0));
                         }
                         let (inactive, inactive_credit) = self.inactive_halted_credit();
                         if let Some(cap) = cap {
@@ -1125,6 +1173,15 @@ impl<C: Cpu> Machine<C> {
             let mut budget = cap
                 .map_or(u64::MAX, |cap| cap - self.virtual_time())
                 .min(self.step_limit.get());
+            if let Some(at) = deadline {
+                budget = budget.min(steps_until(
+                    at,
+                    self.clock,
+                    self.clock_remainder,
+                    self.cpu_rate_numerator,
+                    self.cpu_tick_denominator,
+                ));
+            }
             let options = cpu::StepRunOptions {
                 stop_when_irq_ready: self.pic.poll().is_some() && !self.cpu.irq_ready(),
             };
@@ -1167,7 +1224,7 @@ impl<C: Cpu> Machine<C> {
             let before = self.cpu.completed_steps();
             // The reference engine visits every device at every clock, which
             // the handler's quiet charges do not reproduce: it never serves.
-            let serving = self.in_process_devices && self.engine == SchedulerEngine::Deadline;
+            let serving = in_process && self.engine == SchedulerEngine::Deadline;
             // An IRQ the guest takes in this slice is the one queued.
             let irq_bases = self.queued_irq_bases.filter(|_| self.cpu.has_pending_irq());
             #[cfg(feature = "host-profile")]
@@ -1200,6 +1257,7 @@ impl<C: Cpu> Machine<C> {
                             (Some(_), None) => in_process::ObservedPorts::All,
                             (Some(_), Some(ports)) => in_process::ObservedPorts::Only(ports),
                         },
+                        deadline_write: until.as_ref().map(|until| until.changes),
                         ram_window: self.ram_window.as_ref(),
                         irq_stop_armed: options.stop_when_irq_ready
                             && !self.cpu.has_pending_irq()
@@ -1375,7 +1433,15 @@ impl<C: Cpu> Machine<C> {
             let mut map_result = Ok(());
             let access_result = match stop {
                 CpuStop::PortOut { port, size, value } => {
+                    let changes = until
+                        .as_ref()
+                        .is_some_and(|until| (until.changes)(&self.bus, port, size, value as u32));
                     let result = self.bus.port_write(port, size, value as u32);
+                    if changes {
+                        if let Some(until) = &mut until {
+                            (until.next)(&mut self.bus, self.clock, true);
+                        }
+                    }
                     self.sync_a20();
                     map_result = self.sync_memory_map(MemoryMapSync::Apply);
                     result

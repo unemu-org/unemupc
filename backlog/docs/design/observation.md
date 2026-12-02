@@ -40,6 +40,53 @@ unchanged. Normal machine polling and acknowledge remain atomic; this does not
 model the physical INTR-to-INTA race interval. See
 [scheduler interrupt contract](scheduler.md#pic-state-must-follow-cpu-acceptance).
 
+## Frame stops
+
+`PcMachine` advertises `Features::frame_stops`. With
+`RunLimit::stop_on_frame`, it stops at the next routed VGA display's vertical
+retrace start and returns `Stop::Frame(DisplayId)`. Text, planar graphics,
+chain-4 graphics and Bochs VBE/DISPI linear output share the VGA raster used by
+Input Status 1 at 3DAh (3BAh with monochrome decode). IBM VGA/XGA Technical
+Reference Manual, Input Status 1 and CRT Controller Registers, Horizontal
+Total, Vertical Total/Overflow and Vertical Retrace Start/End define that
+raster. Before the CRTC has usable totals, the existing assumed raster is
+38 PIT clocks per line, 449 lines per frame, retrace starting at line 412.
+DISPI changes pixel storage and geometry, not this status raster. The legacy
+`VgaText` and MDA devices have per-read status phases rather than clocked
+rasters; their output retains capture-on-request behavior and produces no frame
+stop. Machines without a routed clocked display still accept the flag and run
+to the other limits or a natural stop.
+
+The observation facade asks the card for its next edge; it does not duplicate
+CRTC decoding. The scheduler converts this live virtual deadline into an
+instruction budget with its carried clock fraction. The next edge stays cached
+until a raster-affecting write returns to the existing scheduler access boundary.
+It is recomputed strictly after the write time, before charging the write's
+own step; moving retrace into the past cannot invent a frame. All other
+accesses retain the ordinary in-process service, including VGA stores and
+status reads. There is no CPU-core hook, wall clock, per-pixel beam or new
+raster anchoring. Machines without a clocked display use the ordinary run path. Active execution completes the instruction that
+crosses the rounded virtual-tick edge, including its bus/DMA effects: the stop
+is less than one instruction period late (rounded up to a virtual tick).
+During HLT the scheduler can stop on the exact edge tick. Every query excludes
+the last completed boundary, so successive calls report each edge once.
+A resumed run with the same caller deadline retains its original absolute
+instruction-equivalent cap: rounding a fresh budget after every frame would
+add instructions at fractional CPU rates. A different deadline or an ordinary
+run starts a new budget; a completed deadline or guest reset releases the
+retained cap. Reset then recomputes it exactly as an ordinary run does.
+An earlier deadline or step limit wins; simultaneous frame, deadline and step
+limits choose the frame, after natural halt and execution failures.
+
+At a frame stop the existing `AssembledMachine::capture_text` path renders and
+owns the picture before `run` returns. Subsequent `frame()` calls reuse it,
+including after later framebuffer writes. A run without `stop_on_frame`
+restores capture-now behavior, preserving existing observation harnesses and
+viewers. This is a whole-frame observation at retrace, not a reconstruction of
+pixels scanned before it; mid-frame pixel/palette changes retain the existing
+frame approximation. See [scheduler § Frame deadlines](scheduler.md#frame-deadlines)
+for the scheduling seam and determinism checks.
+
 ## Window pacing
 
 Only the host frontend reads `std::time::Instant`: the shell measures cadence

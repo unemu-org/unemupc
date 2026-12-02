@@ -2,6 +2,7 @@
 //! Contract lifecycle and boundary regressions over synthetic PC programs.
 
 use super::*;
+use cpu::Cpu;
 use unemu_core_api::{Key, KeyState, PadControl, WriteTarget};
 
 fn pc(program: Vec<u8>) -> PcMachine {
@@ -281,17 +282,14 @@ fn contract_halt_takes_precedence_over_a_simultaneous_step_limit() {
 }
 
 #[test]
-fn contract_unsupported_frame_stop_preserves_pending_input() {
+fn contract_frame_stop_accepts_reached_steps_and_delivers_pending_input() {
     let mut machine = pc(vec![0xEB, 0xFE]);
     machine.input(press()).unwrap();
     assert_eq!(
-        machine
-            .run(RunLimit::steps(0).with_stop_on_frame(true))
-            .unwrap_err()
-            .kind,
-        ErrorKind::Unsupported
+        machine.run(RunLimit::steps(0).with_stop_on_frame(true)),
+        Ok(Stop::Steps)
     );
-    assert_eq!(machine.keyboard.pending_events(), 1);
+    assert_eq!(machine.keyboard.pending_events(), 0);
     assert_eq!((machine.now(), machine.steps()), (Ticks(0), 0));
 }
 
@@ -359,5 +357,484 @@ fn contract_reset_releases_buttons_already_delivered_to_real_mice() {
                 .is_empty());
             assert_eq!(buttons(&mut machine), 0);
         }
+    }
+}
+
+fn raster_pc(program: Vec<u8>, mode_480: bool, graphics: bool, rate: (u64, u64)) -> PcMachine {
+    raster_pc_with_vbe(program, mode_480, graphics, rate, false)
+}
+
+fn raster_pc_with_vbe(
+    program: Vec<u8>,
+    mode_480: bool,
+    graphics: bool,
+    rate: (u64, u64),
+    linear: bool,
+) -> PcMachine {
+    let mut config = assembly::at_vga_text(program);
+    config.clock.retired_per_pit_clock = rate.0;
+    config.clock.retired_per_pit_clock_denominator = rate.1;
+    config.memory.address_space_bytes = 0xc0000;
+    config.memory.ram = vec![assembly::RamRegion::new(0, 0xa0000)];
+    config.memory.mmio = vec![assembly::MmioWindow::new(0xa0000, 0x20000, DeviceId::Vga)];
+    let card = config
+        .devices
+        .iter_mut()
+        .find(|card| card.id == DeviceId::Vga)
+        .unwrap();
+    card.kind = DeviceKind::VgaRegisters(assembly::VgaCfg {});
+    card.ports = assembly::VgaCfg::port_windows();
+    if linear {
+        card.kind = DeviceKind::BochsVbe(assembly::BochsVbeCfg { memory_mib: 4 });
+        card.ports = assembly::BochsVbeCfg::port_windows();
+        config.cpu.chip = assembly::CpuChip::I80386;
+    }
+    let mut machine =
+        PcMachine::from_assembled(&config, super::tests::observed(&config, DeviceId::Vga)).unwrap();
+    let bus = machine.assembled.machine.bus_mut();
+    bus.port_write(0x3c2, 1, 0x63).unwrap();
+    let (total, overflow, start, end, display) = if mode_480 {
+        (0x0b, 0x3e, 0xea, 0x0c, 0xdf)
+    } else {
+        (0xbf, 0x1f, 0x9c, 0x0e, 0x8f)
+    };
+    for (port, index, value) in [
+        (0x3c4, 1, 1),
+        (0x3c4, 2, 15),
+        (0x3c4, 4, if mode_480 { 6 } else { 14 }),
+        (0x3ce, 5, if graphics && !mode_480 { 0x40 } else { 0 }),
+        (0x3ce, 6, if graphics { 5 } else { 4 }),
+        (0x3ce, 8, 255),
+        (0x3d4, 0, 95),
+        (0x3d4, 1, 79),
+        (0x3d4, 6, total),
+        (0x3d4, 7, overflow),
+        (0x3d4, 9, if mode_480 { 0 } else { 0x41 }),
+        (0x3d4, 0x10, start),
+        (0x3d4, 0x11, end),
+        (0x3d4, 0x12, display),
+        (0x3d4, 0x13, 0x28),
+        (0x3d4, 0x14, if mode_480 { 0 } else { 0x40 }),
+        (0x3d4, 0x17, 0xa3),
+    ] {
+        bus.port_write(port, 2, index | value << 8).unwrap();
+    }
+    for index in 0..16 {
+        bus.port_read(0x3da, 1).unwrap();
+        bus.port_write(0x3c0, 1, index).unwrap();
+        bus.port_write(0x3c0, 1, index).unwrap();
+    }
+    for (index, value) in [
+        (
+            0x10,
+            if graphics {
+                if mode_480 {
+                    1
+                } else {
+                    0x41
+                }
+            } else {
+                0
+            },
+        ),
+        (0x12, 15),
+    ] {
+        bus.port_read(0x3da, 1).unwrap();
+        bus.port_write(0x3c0, 1, index).unwrap();
+        bus.port_write(0x3c0, 1, value).unwrap();
+    }
+    bus.port_read(0x3da, 1).unwrap();
+    bus.port_write(0x3c0, 1, 0x20).unwrap();
+    bus.port_write(0x3c6, 1, 255).unwrap();
+    for (index, rgb) in [(1, [63, 0, 0]), (2, [0, 63, 0])] {
+        bus.port_write(0x3c8, 1, index).unwrap();
+        for component in rgb {
+            bus.port_write(0x3c9, 1, component).unwrap();
+        }
+    }
+    machine
+}
+
+fn raster_edge(mode_480: bool, frame: u64) -> u64 {
+    let (total, start) = if mode_480 { (525, 490) } else { (449, 412) };
+    device::clock::VGA_25
+        .edge_at((frame * total + start) * 800)
+        .0
+}
+
+#[test]
+fn contract_frame_stops_report_each_programmed_retrace_once_in_text_and_graphics() {
+    for (mode_480, graphics) in [(true, true), (false, true), (false, false)] {
+        let mut machine = raster_pc(vec![0xeb, 0xfe], mode_480, graphics, (2, 5));
+        assert!(machine.description().features.frame_stops);
+        for frame in 0..4 {
+            assert_eq!(
+                machine.run(RunLimit::steps(0).with_steps(None).with_stop_on_frame(true)),
+                Ok(Stop::Frame(DisplayId(0)))
+            );
+            let edge = raster_edge(mode_480, frame);
+            assert!(machine.now().0 >= edge);
+            assert!(machine.now().0 - edge < (5 * TICKS_PER_PIT_CLOCK).div_ceil(2));
+            assert_eq!(
+                machine
+                    .assembled
+                    .machine
+                    .bus_mut()
+                    .port_read(0x3da, 1)
+                    .unwrap()
+                    & 8,
+                8
+            );
+            machine.frame(DisplayId(0)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn contract_frame_stops_respect_earlier_limits_and_win_simultaneous_limits() {
+    let edge = raster_edge(false, 0);
+    let mut machine = raster_pc(vec![0xeb, 0xfe], false, true, (1, 1));
+    let before = edge - 10 * TICKS_PER_PIT_CLOCK;
+    assert_eq!(
+        machine.run(RunLimit::until(Ticks(before)).with_stop_on_frame(true)),
+        Ok(Stop::Deadline)
+    );
+    assert!(machine.now().0 < edge);
+    let steps = machine.steps() + 1;
+    assert_eq!(
+        machine.run(RunLimit::steps(steps).with_stop_on_frame(true)),
+        Ok(Stop::Steps)
+    );
+    assert!(machine.now().0 < edge);
+    let boundary_step = edge.div_ceil(TICKS_PER_PIT_CLOCK);
+    assert_eq!(
+        machine.run(
+            RunLimit::until(Ticks(edge))
+                .with_steps(Some(boundary_step))
+                .with_stop_on_frame(true)
+        ),
+        Ok(Stop::Frame(DisplayId(0)))
+    );
+    assert_eq!(machine.steps(), boundary_step);
+    assert_eq!(
+        machine.run(RunLimit::until(Ticks(edge)).with_stop_on_frame(true)),
+        Ok(Stop::Deadline)
+    );
+    assert_eq!(
+        machine.run(RunLimit::until(Ticks(raster_edge(false, 1))).with_stop_on_frame(true)),
+        Ok(Stop::Frame(DisplayId(0)))
+    );
+}
+
+#[test]
+fn contract_frame_picture_is_owned_at_retrace_and_ordinary_runs_capture_now() {
+    let mut machine = raster_pc(vec![0xeb, 0xfe], false, true, (1, 1));
+    machine
+        .assembled
+        .machine
+        .bus_mut()
+        .mmio_write(0xa0000, 1, 1)
+        .unwrap();
+    let expected = machine.frame(DisplayId(0)).unwrap().pixels.to_vec();
+    assert_eq!(
+        machine.run(RunLimit::until(Ticks(raster_edge(false, 1))).with_stop_on_frame(true)),
+        Ok(Stop::Frame(DisplayId(0)))
+    );
+    machine
+        .assembled
+        .machine
+        .bus_mut()
+        .mmio_write(0xa0000, 1, 2)
+        .unwrap();
+    assert!(
+        machine.frame(DisplayId(0)).unwrap().pixels == expected,
+        "the boundary picture changed"
+    );
+    assert!(
+        machine.frame(DisplayId(0)).unwrap().pixels == expected,
+        "the boundary picture changed"
+    );
+    machine.run(RunLimit::steps(machine.steps() + 1)).unwrap();
+    assert!(
+        machine.frame(DisplayId(0)).unwrap().pixels != expected,
+        "ordinary runs must capture current pixels"
+    );
+}
+
+#[test]
+fn contract_frame_stops_only_partition_execution() {
+    use sha2::{Digest, Sha256};
+    // CLI; DS=0; INC [0500h]; IN AL,DX; JMP to INC.
+    let program = vec![
+        0xfa, 0x31, 0xc0, 0x8e, 0xd8, 0xba, 0xda, 3, 0xff, 6, 0, 5, 0xec, 0xeb, 0xf9,
+    ];
+    for program in [program, vec![0xfb, 0xf4, 0xeb, 0xfd]] {
+        for rate in [(1, 1), (5, 2), (2, 5)] {
+            let mut plain = raster_pc(program.clone(), false, true, rate);
+            let mut stopped = raster_pc(program.clone(), false, true, rate);
+            let until = Ticks(raster_edge(false, 3) + 101 * TICKS_PER_PIT_CLOCK);
+            assert_eq!(plain.run(RunLimit::until(until)), Ok(Stop::Deadline));
+            let mut frames = 0;
+            loop {
+                match stopped
+                    .run(RunLimit::until(until).with_stop_on_frame(true))
+                    .unwrap()
+                {
+                    Stop::Frame(DisplayId(0)) => {
+                        frames += 1;
+                        stopped.frame(DisplayId(0)).unwrap();
+                    }
+                    Stop::Deadline => break,
+                    other => panic!("unexpected stop: {other:?}"),
+                }
+            }
+            assert_eq!(frames, 4);
+            plain.assembled.machine.bus_mut().settle();
+            stopped.assembled.machine.bus_mut().settle();
+            assert_eq!(
+                (
+                    plain.now(),
+                    plain.steps(),
+                    plain.assembled.machine.cpu().retired()
+                ),
+                (
+                    stopped.now(),
+                    stopped.steps(),
+                    stopped.assembled.machine.cpu().retired()
+                )
+            );
+            assert_eq!(
+                plain.assembled.machine.cpu().diagnostic_state(),
+                stopped.assembled.machine.cpu().diagnostic_state()
+            );
+            let hash = |machine: &PcMachine| {
+                let mut hash = Sha256::new();
+                for region in machine.memory_image().unwrap().regions {
+                    hash.update(region.bytes);
+                }
+                hash.finalize()
+            };
+            assert_eq!(hash(&plain), hash(&stopped));
+            let states = |machine: &PcMachine| {
+                (0..)
+                    .map_while(|i| machine.assembled.machine.bus().device(i).map(|d| d.save()))
+                    .collect::<Vec<_>>()
+            };
+            assert!(
+                states(&plain) == states(&stopped),
+                "synchronized device states differ at rate {rate:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contract_frame_stops_recheck_timing_written_by_the_guest() {
+    // Switch horizontal total from 100 to 110 characters, then spin.
+    let program = vec![0xba, 0xd4, 3, 0xb8, 0, 105, 0xef, 0xeb, 0xfe];
+    let mut machine = raster_pc(program, false, true, (1, 1));
+    assert_eq!(
+        machine.run(RunLimit::steps(0).with_steps(None).with_stop_on_frame(true)),
+        Ok(Stop::Frame(DisplayId(0)))
+    );
+    let edge = device::clock::VGA_25.edge_at(412 * 110 * 8).0;
+    assert!(machine.now().0 >= edge && machine.now().0 - edge < TICKS_PER_PIT_CLOCK);
+    assert_eq!(
+        machine
+            .assembled
+            .machine
+            .bus_mut()
+            .port_read(0x3da, 1)
+            .unwrap()
+            & 8,
+        8
+    );
+}
+
+fn assert_same_execution(plain: &mut PcMachine, stopped: &mut PcMachine) {
+    plain.assembled.machine.bus_mut().settle();
+    stopped.assembled.machine.bus_mut().settle();
+    assert_eq!(
+        (
+            plain.now(),
+            plain.steps(),
+            plain.assembled.machine.cpu().retired()
+        ),
+        (
+            stopped.now(),
+            stopped.steps(),
+            stopped.assembled.machine.cpu().retired()
+        )
+    );
+    assert_eq!(
+        plain.assembled.machine.cpu().diagnostic_state(),
+        stopped.assembled.machine.cpu().diagnostic_state()
+    );
+    let memory = |machine: &PcMachine| {
+        machine
+            .memory_image()
+            .unwrap()
+            .regions
+            .into_iter()
+            .map(|region| (region.base, region.bytes))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(memory(plain), memory(stopped));
+    let devices = |machine: &PcMachine| {
+        (0..)
+            .map_while(|index| {
+                machine
+                    .assembled
+                    .machine
+                    .bus()
+                    .device(index)
+                    .map(|device| device.save())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        devices(plain) == devices(stopped),
+        "synchronized device states differ"
+    );
+}
+
+#[test]
+fn contract_frame_stops_do_not_report_retrace_before_a_late_timing_write() {
+    // LOOP delays the write until tick 12002, after the newly selected edge.
+    let program = vec![
+        0xb9, 0xdf, 0x2e, 0xe2, 0xfe, 0xba, 0xd4, 3, 0xb8, 0x10, 0, 0xef, 0xeb, 0xfe,
+    ];
+    let mut machine = raster_pc(program, false, true, (1, 1));
+    assert_eq!(
+        machine.run(RunLimit::until(Ticks(30_000)).with_stop_on_frame(true)),
+        Ok(Stop::Frame(DisplayId(0)))
+    );
+    let expected = device::clock::VGA_25.edge_at((449 + 256) * 800).0;
+    assert_eq!(machine.now().0, expected);
+    assert_eq!(
+        machine
+            .assembled
+            .machine
+            .bus_mut()
+            .port_read(0x3da, 1)
+            .unwrap()
+            & 8,
+        8
+    );
+}
+
+#[test]
+fn contract_frame_stops_preserve_fractional_deadline_after_one_guest_reset() {
+    let make = || {
+        // Two NOPs, MOV and OUT request one reset after four steps.
+        let template = raster_pc(
+            vec![0x90, 0x90, 0xb0, 0xfe, 0xe6, 0x64],
+            false,
+            true,
+            (5, 2),
+        );
+        let mut config = template.config.clone();
+        config.memory.address_space_bytes = 0x100000;
+        let mut rom = vec![0; 0x8000];
+        rom[0x7ff0..0x7ff6].copy_from_slice(&[0xff, 6, 0, 5, 0xeb, 0xfa]);
+        config.images.push(assembly::LoadImage {
+            base: 0xf8000,
+            source: assembly::ImageSource::Inline(rom),
+            kind: assembly::ImageKind::Rom,
+            provides: Vec::new(),
+        });
+        PcMachine::from_assembled(&config, super::tests::observed(&config, DeviceId::Vga)).unwrap()
+    };
+    let mut plain = make();
+    let mut stopped = make();
+    assert_eq!(plain.run(RunLimit::until(Ticks(100))), Ok(Stop::Deadline));
+    assert_eq!(
+        stopped.run(RunLimit::until(Ticks(100)).with_stop_on_frame(true)),
+        Ok(Stop::Deadline)
+    );
+    assert_eq!((plain.cpu_resets(), stopped.cpu_resets()), (1, 1));
+    assert_eq!(plain.steps(), 252);
+    assert_same_execution(&mut plain, &mut stopped);
+}
+
+#[test]
+fn contract_frame_stops_keep_vram_and_status_accesses_served() {
+    // CLI; DS=A000h; DX=3DAh; store, status read, repeat.
+    let program = vec![
+        0xfa, 0xb8, 0, 0xa0, 0x8e, 0xd8, 0xba, 0xda, 3, 0xc6, 6, 0, 0, 1, 0xec, 0xeb, 0xf8,
+    ];
+    let mut plain = raster_pc(program.clone(), false, true, (1, 1));
+    let mut stopped = raster_pc(program, false, true, (1, 1));
+    assert_eq!(
+        plain.run(RunLimit::until(Ticks(12_000))),
+        Ok(Stop::Deadline)
+    );
+    assert_eq!(
+        stopped.run(RunLimit::until(Ticks(12_000)).with_stop_on_frame(true)),
+        Ok(Stop::Deadline)
+    );
+    let served = stopped.assembled.machine.served_accesses();
+    assert!(served.mmio > 3900 && served.ports > 3900, "{served:?}");
+    assert_eq!(served, plain.assembled.machine.served_accesses());
+    assert_same_execution(&mut plain, &mut stopped);
+}
+
+#[test]
+fn contract_halted_cpu_reaches_retrace_without_retiring_more_instructions() {
+    let mut machine = raster_pc(vec![0xfb, 0xf4, 0xeb, 0xfd], false, true, (2, 5));
+    for frame in 0..3 {
+        assert_eq!(
+            machine.run(RunLimit::steps(0).with_steps(None).with_stop_on_frame(true)),
+            Ok(Stop::Frame(DisplayId(0)))
+        );
+        assert_eq!(machine.now().0, raster_edge(false, frame));
+        assert_eq!(machine.assembled.machine.cpu().retired(), 2);
+    }
+}
+
+#[test]
+fn contract_dispi_linear_frames_use_the_vga_status_raster_and_keep_boundary_pixels() {
+    use devices::bochs_vbe::{DATA_PORT, ENABLED, INDEX_PORT, LFB_BASE, LFB_ENABLED};
+    for mode_480 in [false, true] {
+        let program = vec![
+            0xfa, 0xb8, 0, 0xa0, 0x8e, 0xd8, 0x66, 0xc7, 0x06, 0, 0, 0x33, 0x55, 0x77, 0, 0xb9,
+            0x20, 0x4e, 0xe2, 0xfe, 0x66, 0xc7, 0x06, 0, 0, 0x11, 0x22, 0x44, 0, 0xeb, 0xfe,
+        ];
+        let mut machine = raster_pc_with_vbe(program, mode_480, true, (1, 1), true);
+        let bus = machine.assembled.machine.bus_mut();
+        for (index, value) in [(1, 640), (2, 480), (3, 32), (4, ENABLED | LFB_ENABLED)] {
+            bus.port_write(INDEX_PORT, 2, index).unwrap();
+            bus.port_write(DATA_PORT, 2, u32::from(value)).unwrap();
+        }
+        assert_eq!(
+            machine.run(RunLimit::steps(0).with_steps(None).with_stop_on_frame(true)),
+            Ok(Stop::Frame(DisplayId(0)))
+        );
+        assert_eq!(machine.now().0, raster_edge(mode_480, 0));
+        assert_eq!(
+            machine
+                .assembled
+                .machine
+                .bus_mut()
+                .port_read(0x3da, 1)
+                .unwrap()
+                & 8,
+            8
+        );
+        assert_eq!(
+            machine.run(RunLimit::steps(25_000).with_stop_on_frame(true)),
+            Ok(Stop::Steps)
+        );
+        let mut current = [0; 4];
+        machine
+            .assembled
+            .machine
+            .cpu()
+            .read_mem(LFB_BASE, &mut current)
+            .unwrap();
+        assert_eq!(current, [0x11, 0x22, 0x44, 0]);
+        let frame = machine.frame(DisplayId(0)).unwrap();
+        assert_eq!((frame.width, frame.height), (1280, 960));
+        assert_eq!(frame.pixels[0], 0x775533);
     }
 }

@@ -782,6 +782,12 @@ pub trait Device {
         Vec::new()
     }
 
+    /// Read-only host inspection of a concrete device without synchronizing
+    /// it or invalidating the bus's cached deadlines. Defaults to `None`.
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
+
     /// Downcast escape hatch for host-side driving of a concrete device, when the
     /// machine core only holds `&mut dyn Device`. It exists for out-of-band traffic
     /// the bus cannot express — e.g. the frontend injecting keyboard scancodes

@@ -1439,3 +1439,37 @@ An adversarial review accepted the direction with changes; the accepted form is
 - Bead 2 (CPU ratio) folds into the time-model bead; the legacy outer loop stays
   untouched until adoption; a golden comparator normalises the documented
   systematic shifts before corrected timing is reviewed.
+
+## Frame deadlines
+
+`Machine::run_bounded_until` adds a live virtual deadline to the existing
+absolute policy cap. It queries at the existing scheduler boundaries, limits
+active execution with `steps_until` and the carried clock remainder, and limits
+HLT jumps by the same edge. Reaching it returns `RetiredCapReached`; the PC
+facade distinguishes frame edges from the caller's other limits and captures
+the display. Both paths retain in-process device service, including plain VGA
+memory and CPU-held linear framebuffer storage. A write predicate sends only
+raster-affecting register writes back to the existing scheduler access path.
+The deadline callback receives an invalidation at the write's actual virtual
+time, before its own step is charged. The PC facade discards an unreached edge
+and queries strictly after that time, so new registers never fabricate an
+edge before the write. CRTC timing, Sequencer Clocking Mode, Miscellaneous
+Output and DISPI writes use this boundary; reset already returns to the
+facade. There is no CPU change or per-instruction callback. Machines without
+a routed clocked display use `run_bounded` directly.
+
+The VGA card computes the edge using exactly the Input Status 1 raster;
+observation only routes the query. IBM VGA/XGA Technical Reference Manual,
+CRT Controller Registers, Vertical Retrace Start, specifies the selected
+boundary. Timing changes are reconsidered before further execution, and the
+next query starts after the timing write or the last reported edge. Active stops complete the
+crossing instruction; halted jumps stop at the edge's exact virtual tick.
+Frame stops split execution without resetting the scheduler's fractions or
+clock epoch. The PC facade retains the original absolute policy cap across
+frame returns to the same caller deadline, avoiding repeated ceiling conversion
+of fractional-rate budgets. A guest reset releases the retained cap, matching
+the ordinary run's budget recalculation with its preserved clock fraction.
+The PC contract regressions compare RAM SHA-256, CPU registers,
+retired count, clock and synchronized device snapshots against an uninterrupted
+run, including fractional CPU rates. See
+[observation § Frame stops](observation.md#frame-stops).

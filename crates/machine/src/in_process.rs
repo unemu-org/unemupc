@@ -246,6 +246,8 @@ pub(crate) struct InProcess<'a> {
     /// The board A20 line and the change count the CPU last saw.
     pub a20_line: Option<(A20Line<'a>, u64)>,
     pub reset_signal: Option<&'a Cell<bool>>,
+    /// Writes that can invalidate the run deadline must return to the loop.
+    pub deadline_write: Option<&'a crate::DeadlineWrite<'a>>,
     /// The port writes an attached memory-map hook must observe; those are
     /// left to the loop, which applies the hook after each.
     pub memory_map: ObservedPorts<'a>,
@@ -547,6 +549,19 @@ impl InProcess<'_> {
         ram: Option<&mut dyn cpu::GuestRam>,
     ) -> AccessResult {
         let port = access.space == AccessSpace::Port;
+        if port
+            && access.write
+            && self.deadline_write.is_some_and(|changes| {
+                changes(
+                    self.bus,
+                    access.address as u16,
+                    access.size,
+                    access.value as u32,
+                )
+            })
+        {
+            return AccessResult::Fallback;
+        }
         // An access the RAM window maps reaches guest RAM, as in the loop;
         // without RAM at hand it returns to the loop.
         let in_ram = (!port)
@@ -892,6 +907,7 @@ mod tests {
             dma_channel_wirings: &[],
             a20_line: None,
             reset_signal: None,
+            deadline_write: None,
             memory_map: ObservedPorts::None,
             ram_window: None,
             irq_stop_armed: false,
@@ -1171,6 +1187,7 @@ mod tests {
             dma_channel_wirings: &[],
             a20_line: None,
             reset_signal: None,
+            deadline_write: None,
             memory_map: ObservedPorts::None,
             ram_window: None,
             irq_stop_armed: false,

@@ -47,10 +47,11 @@ pub(crate) const KEYBOARD_PORT: PortId = PortId(0);
 /// The pointing device's input port.
 pub(crate) const POINTER_PORT: PortId = PortId(1);
 
-/// What one PC can do: the reset button and floppy changes while it runs.
+/// What one PC can do: reset, floppy changes and clocked VGA frame stops.
 pub(crate) const PC_FEATURES: Features = Features::NONE
     .with_resets(&[ResetKind::Soft])
-    .with_media_changes(true);
+    .with_media_changes(true)
+    .with_frame_stops(true);
 
 /// One boundary's delivered keyboard bytes, for replay at that virtual time:
 /// the virtual time, the bytes and the keyboard-owned sequences among them.
@@ -82,6 +83,7 @@ struct Display {
     device: DeviceId,
     sink: RasterSink,
     picture: Option<PixelFrame>,
+    boundary_picture: bool,
 }
 
 /// A running PC behind the contract: an assembled machine and the host-side
@@ -97,6 +99,10 @@ pub struct PcMachine {
     keyboard: HostKeyboard,
     mouse: PcMouse,
     rate: CpuRate,
+    /// Keep a split run's absolute budget: rounding again after each frame
+    /// would add instructions at fractional CPU rates.
+    frame_deadline_cap: Option<(Ticks, u64)>,
+    clocked_display: bool,
     status: Status,
     /// Drive busy state at any boundary since the last look, as A:, B:, C:, D:.
     activity: [bool; 4],
@@ -181,6 +187,7 @@ impl PcMachine {
                 device,
                 sink,
                 picture: None,
+                boundary_picture: false,
             });
         }
         let audio = PulledAudio::default();
@@ -258,6 +265,10 @@ impl PcMachine {
         .with_inputs(inputs)
         .with_slots(slots)
         .with_features(PC_FEATURES);
+        let clocked_display = assembled
+            .observation
+            .next_frame_after(assembled.machine.bus(), assembled.machine.clock())
+            .is_some();
         Ok(Self {
             config: config.clone(),
             contract_failure: None,
@@ -269,6 +280,8 @@ impl PcMachine {
             keyboard: HostKeyboard::default(),
             mouse: PcMouse::default(),
             rate,
+            frame_deadline_cap: None,
+            clocked_display,
             status: Status::Ready,
             activity: [false; 4],
             messages,
@@ -571,8 +584,17 @@ impl Machine for PcMachine {
         self.status
     }
 
-    /// One bounded run per pass, as the desktop always ran its chunks; the PC
-    /// lists no frame stops, so `stop_on_frame` is refused. A
+    /// Run to the earliest limit or routed VGA vertical retrace start when
+    /// `stop_on_frame` is requested. Retrace uses the programmed CRTC raster
+    /// (also for DISPI) seen through Input Status 1, and captures the picture
+    /// before returning `Stop::Frame`. Timing writes move the live deadline.
+    /// Frame returns to the same caller deadline retain its original absolute
+    /// cap, so repeated ceiling conversion cannot add fractional-rate steps.
+    /// A frame stop completes the crossing instruction and its bus/DMA effects;
+    /// active-time precision is one retired instruction, while HLT reaches the
+    /// exact virtual tick. IBM VGA/XGA Technical Reference Manual, Input Status
+    /// 1 and CRT Controller Registers, Vertical Retrace Start. See
+    /// `backlog/docs/design/observation.md` §Frame stops. A
     /// deadline becomes a retired-instruction cap at the machine's configured
     /// rate; reaching the cap ends the run with [`Stop::Deadline`], even when
     /// halted time leaves the clock a fraction of a tick short of `until` (the
@@ -593,11 +615,17 @@ impl Machine for PcMachine {
             Status::Off => return Ok(Stop::PoweredOff),
             _ => {}
         }
-        if limit.stop_on_frame {
-            return Err(Error::new(
-                ErrorKind::Unsupported,
-                "a PC run cannot stop at the end of a frame",
-            ));
+        if !limit.stop_on_frame
+            || self
+                .frame_deadline_cap
+                .is_some_and(|(until, _)| Some(until) != limit.until)
+        {
+            self.frame_deadline_cap = None;
+        }
+        if !limit.stop_on_frame {
+            for display in &mut self.displays {
+                display.boundary_picture = false;
+            }
         }
         if let Err(failure) = self.assembled.check_persistence() {
             return Err(self.storage(failure));
@@ -609,9 +637,18 @@ impl Machine for PcMachine {
             let mut cap = u64::MAX;
             if let Some(until) = limit.until {
                 if clock >= until.0 {
+                    self.frame_deadline_cap = None;
                     return Ok(Stop::Deadline);
                 }
-                cap = run_cap(until.0, clock, time, self.rate);
+                cap = if let Some((_, cap)) = self.frame_deadline_cap {
+                    cap
+                } else {
+                    let cap = run_cap(until.0, clock, time, self.rate);
+                    if limit.stop_on_frame {
+                        self.frame_deadline_cap = Some((until, cap));
+                    }
+                    cap
+                };
             }
             if let Some(steps) = limit.steps {
                 if time >= steps {
@@ -626,7 +663,39 @@ impl Machine for PcMachine {
             if let Err(failure) = self.assembled.check_persistence() {
                 return Err(self.storage(failure));
             }
-            let mut outcome = self.assembled.machine.run_bounded(Some(cap));
+            let mut frame_edge = None;
+            let observation = &self.assembled.observation;
+            let mut next_frame = (limit.stop_on_frame && self.clocked_display)
+                .then(|| {
+                    observation
+                        .next_frame_after(self.assembled.machine.bus(), device::VClock(clock))
+                })
+                .flatten();
+            let mut outcome = if next_frame.is_some() {
+                self.assembled.machine.run_bounded_until(
+                    Some(cap),
+                    |bus, port, size, value| {
+                        observation.changes_frame_timing(bus, port, size, value)
+                    },
+                    |bus, now, changed| {
+                        // Preserve an edge already reached before the write;
+                        // new timing only governs edges after the write.
+                        if changed && next_frame.is_none_or(|(_, at)| at > now) {
+                            next_frame = observation.next_frame_after(bus, now);
+                        }
+                        if let Some((device, at)) = next_frame {
+                            if at <= now && limit.until.is_none_or(|until| at.0 <= until.0) {
+                                frame_edge = Some(device);
+                            }
+                            Some(at)
+                        } else {
+                            None
+                        }
+                    },
+                )
+            } else {
+                self.assembled.machine.run_bounded(Some(cap))
+            };
             if matches!(outcome, Ok(RunOutcome::RetiredCapReached))
                 && self.assembled.machine.halted()
                 && !cpu::Cpu::interrupts_enabled(self.assembled.machine.cpu())
@@ -648,7 +717,22 @@ impl Machine for PcMachine {
             match outcome {
                 Ok(RunOutcome::RetiredCapReached) => {
                     self.take_speaker_trace();
+                    if let Some(device) = frame_edge {
+                        if let Err(failure) = self.assembled.capture_text(device) {
+                            self.status = Status::Failed;
+                            return Err(error(ErrorKind::Guest, failure));
+                        }
+                        if let Some(index) = self
+                            .displays
+                            .iter()
+                            .position(|display| display.device == device)
+                        {
+                            self.displays[index].boundary_picture = true;
+                            return Ok(Stop::Frame(DisplayId(index as u8)));
+                        }
+                    }
                     if limit.until.is_some_and(|until| self.now() >= until) {
+                        self.frame_deadline_cap = None;
                         return Ok(Stop::Deadline);
                     }
                     if limit.steps.is_some_and(|steps| self.steps() >= steps) {
@@ -658,9 +742,11 @@ impl Machine for PcMachine {
                         self.status = Status::Failed;
                         return Err(Error::new(ErrorKind::Guest, "virtual counter exhausted"));
                     }
+                    self.frame_deadline_cap = None;
                     return Ok(Stop::Deadline);
                 }
                 Ok(RunOutcome::ResetRequested) => {
+                    self.frame_deadline_cap = None;
                     if let Err(failure) = self.assembled.before_cpu_reset() {
                         return Err(self.storage(failure));
                     }
@@ -703,8 +789,11 @@ impl Machine for PcMachine {
         }
     }
 
-    /// Captures the display at the completed boundary and rasterises it with
-    /// the bundled fonts; after an error the last picture stays readable.
+    /// Return the picture captured by the last frame stop, rasterised with
+    /// the bundled fonts. Later framebuffer writes cannot change that picture.
+    /// Runs without `stop_on_frame` retain capture-now behavior, including
+    /// legacy text-only cards without a clocked raster. After an error the
+    /// last picture stays readable. See observation.md §Frame stops.
     fn frame(&mut self, display: DisplayId) -> Result<Frame<'_>, Error> {
         if self.displays.is_empty() {
             return Err(Error::new(ErrorKind::Unsupported, "no picture output"));
@@ -715,9 +804,11 @@ impl Machine for PcMachine {
             .get(index)
             .ok_or_else(|| Error::new(ErrorKind::Usage, "no such display"))?
             .device;
-        self.assembled
-            .capture_text(device)
-            .map_err(|e| error(ErrorKind::Unsupported, e))?;
+        if !self.displays[index].boundary_picture {
+            self.assembled
+                .capture_text(device)
+                .map_err(|e| error(ErrorKind::Unsupported, e))?;
+        }
         let display = &mut self.displays[index];
         if let Some(picture) = display.sink.latest.borrow_mut().take() {
             // An idle screen rasterises to the same pixels on every capture;
