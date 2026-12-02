@@ -136,7 +136,10 @@ pub fn prepare(bytes: &[u8], uses: &[BindingUse]) -> std::result::Result<Launch,
                 }
             }
             let mut ids = Vec::new();
-            let catalogue_mode = drive.media.is_some() || drive.empty == Some(true);
+            let cdrom = drive.drive_type == Some(schema::DriveType::AtapiCdrom);
+            let catalogue_mode = drive.media.is_some()
+                || drive.empty == Some(true)
+                || (cdrom && drive.image.is_none());
             let sources: Vec<_> = if let Some(list) = &drive.media {
                 list.iter()
                     .enumerate()
@@ -150,7 +153,7 @@ pub fn prepare(bytes: &[u8], uses: &[BindingUse]) -> std::result::Result<Launch,
                         )
                     })
                     .collect()
-            } else if drive.empty == Some(true) {
+            } else if drive.empty == Some(true) || (cdrom && drive.image.is_none()) {
                 Vec::new()
             } else {
                 vec![(
@@ -220,7 +223,11 @@ pub fn prepare(bytes: &[u8], uses: &[BindingUse]) -> std::result::Result<Launch,
                         "generated medium id collides with a preserved medium",
                     ));
                 }
-                let policy = match mode.unwrap_or(schema::WriteMode::Volatile) {
+                let policy = match mode.unwrap_or(if cdrom {
+                    schema::WriteMode::ReadOnly
+                } else {
+                    schema::WriteMode::Volatile
+                }) {
                     schema::WriteMode::ReadOnly => Policy::Readonly,
                     schema::WriteMode::Volatile => Policy::Volatile,
                     schema::WriteMode::Journal => Policy::Journal,
@@ -252,7 +259,9 @@ pub fn prepare(bytes: &[u8], uses: &[BindingUse]) -> std::result::Result<Launch,
                         item.size,
                     )
                 };
-                let geometry = if kind == "ide" {
+                let geometry = if drive.drive_type == Some(schema::DriveType::AtapiCdrom) {
+                    Geometry::of_medium(assembly::DriveKind::AtapiCdrom, size)?
+                } else if kind == "ide" {
                     let g = table
                         .get("geometry")
                         .and_then(toml::Value::as_table)
@@ -275,6 +284,9 @@ pub fn prepare(bytes: &[u8], uses: &[BindingUse]) -> std::result::Result<Launch,
                         schema::DriveType::Hd12 => assembly::FloppyGeometry::HD_1_2,
                         schema::DriveType::Dd720 => assembly::FloppyGeometry::DD_720K,
                         schema::DriveType::Dd360 => assembly::FloppyGeometry::DD_360K,
+                        schema::DriveType::AtapiCdrom => {
+                            return Err(invalid("CD-ROM requires IDE"))
+                        }
                     };
                     Geometry::of_medium(assembly::DriveKind::Floppy { geometry }, size)?
                 };

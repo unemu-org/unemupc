@@ -49,6 +49,8 @@ pub enum DeviceId {
     Sb16,
     /// ATA PIO channel.
     Ide,
+    /// Secondary ISA IDE channel (170h/376h, IRQ15).
+    IdeSecondary,
     /// 8237 DMA controller.
     Dma,
     /// AT word DMA controller, system channels 4–7 (local 0–3).

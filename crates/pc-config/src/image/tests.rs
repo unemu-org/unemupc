@@ -310,3 +310,22 @@ fn bochs_vbe_card_survives_projection_defaults_and_image_roundtrip() {
         crate::compat::Release(0, 0, 6)
     );
 }
+
+#[test]
+fn review_stored_cdrom_document_requires_core_release_six() {
+    let document = crate::parse_toml("probe.toml", "schema=1\n[board]\nmodel='ibm-5170'\n[[card]]\nkind='ide'\n[[card.drives]]\nchannel='master'\ntype='atapi-cdrom'\n").unwrap();
+    let image = Config {
+        schema: 1,
+        platform: "ibm-pc".into(),
+        machine: encode::machine(&document),
+        firmware: vec![],
+        media: vec![],
+        slots: vec![],
+        nvram: None,
+    };
+    let stored = image.encode().unwrap();
+    assert_eq!(
+        crate::compat::machine(&stored.parse().unwrap()).unwrap(),
+        crate::compat::Release(0, 0, 6)
+    );
+}

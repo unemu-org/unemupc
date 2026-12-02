@@ -328,11 +328,12 @@ pub fn serial_mouse(value: schema::SerialMouseModel) -> AppVersion {
     }
 }
 
-/// The release that first reads a floppy drive type.
+/// The release that first reads a removable drive type.
 pub fn drive_type(value: schema::DriveType) -> AppVersion {
     use schema::DriveType::*;
     match value {
         Hd144 | Hd12 | Dd720 | Dd360 => BASELINE,
+        AtapiCdrom => Release(0, 0, 6),
     }
 }
 
@@ -692,6 +693,7 @@ mod tests {
                 DriveType::Hd12,
                 DriveType::Dd720,
                 DriveType::Dd360,
+                DriveType::AtapiCdrom,
             ]
             .map(drive_type),
         );

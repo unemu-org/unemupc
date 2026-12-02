@@ -116,9 +116,11 @@ impl HardDiskGeometry {
     }
 }
 
-/// Whether a drive is a floppy or a fixed disk, with its geometry (§7.7).
+/// Floppy, fixed disk or ATAPI CD-ROM hardware (§7.7).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DriveKind {
+    /// Removable read-only CD medium with 2048-byte cooked sectors.
+    AtapiCdrom,
     /// A removable floppy disk.
     Floppy {
         /// The floppy's geometry.
@@ -135,11 +137,12 @@ pub enum DriveKind {
 }
 
 impl DriveKind {
-    /// The backing-image size this drive's own geometry implies, in bytes.
+    /// The fixed geometry's image size, or zero for variable-capacity CD media.
     pub fn image_bytes(&self) -> u64 {
         match self {
             DriveKind::Floppy { geometry } => geometry.image_bytes(),
             DriveKind::HardDisk { geometry } => geometry.image_bytes(),
+            DriveKind::AtapiCdrom => 0,
         }
     }
 
@@ -154,6 +157,9 @@ impl DriveKind {
         let fits = match self {
             DriveKind::Floppy { geometry } => geometry.medium_for_len(actual).is_some(),
             DriveKind::HardDisk { geometry } => geometry.image_bytes() == actual,
+            DriveKind::AtapiCdrom => {
+                actual > 0 && actual.is_multiple_of(2048) && actual / 2048 <= u64::from(u32::MAX)
+            }
         };
         if fits {
             return Ok(());
@@ -164,7 +170,7 @@ impl DriveKind {
             actual,
             drive_type: match self {
                 DriveKind::Floppy { geometry } => crate::descriptors::floppy_type_name(*geometry),
-                DriveKind::HardDisk { .. } => None,
+                DriveKind::HardDisk { .. } | DriveKind::AtapiCdrom => None,
             },
         })
     }
@@ -180,7 +186,7 @@ impl DriveKind {
 pub struct DriveConfig {
     /// Optional removable-media catalogue; replaces the legacy image/write fields.
     pub media: Option<FloppyMediaList>,
-    /// Floppy or hard disk, with geometry.
+    /// Drive hardware; floppy and hard disks carry their geometry.
     pub kind: DriveKind,
     /// Where the drive's contents come from.
     pub image: ImageSource,
@@ -227,7 +233,8 @@ impl WriteMode {
     }
 }
 
-/// Ordered floppy media and the power-on door state (machine-files.md § Drives).
+/// Ordered removable media and power-on door state (machine-files.md § Drives).
+/// Floppies and readonly CD-ROMs share the same catalogue shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FloppyMediaList {
     /// Each image must be a medium the drive type takes; entries may differ.

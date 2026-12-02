@@ -421,12 +421,6 @@ fn reserved_fields_values_and_outside_options_are_recognised() {
         ("[[card]]", "rom", "{}", (3, 7)),
         ("[[card]]", "mmio", "0xB0000", (3, 8)),
         ("[[card]]\n[[card.drives]]", "type", "\"2.88M\"", (4, 8)),
-        (
-            "[[card]]\n[[card.drives]]",
-            "type",
-            "\"atapi-cdrom\"",
-            (4, 8),
-        ),
         ("[[card]]\n[[card.drives]]", "image", "\"blank\"", (4, 9)),
         ("[[card]]\n[[card.drives]]", "geometry", "\"auto\"", (4, 12)),
     ] {

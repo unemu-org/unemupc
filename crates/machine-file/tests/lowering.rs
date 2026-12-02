@@ -1161,10 +1161,15 @@ fn ide_lowering_binds_geometry_media_and_splits_fdc_for_primary_only() {
             IDE.replace("kind='ide'", &format!("kind='ide'\nport={port}"))
         );
         let config = ide_lower(&input).unwrap();
+        let controller = if port == 0x170 {
+            DeviceId::IdeSecondary
+        } else {
+            DeviceId::Ide
+        };
         let ide = config
             .devices
             .iter()
-            .find(|device| device.id == DeviceId::Ide)
+            .find(|device| device.id == controller)
             .unwrap();
         assert_eq!(
             ide.kind,
@@ -1176,7 +1181,7 @@ fn ide_lowering_binds_geometry_media_and_splits_fdc_for_primary_only() {
         );
         assert_eq!(ide.irq, Some(irq));
         assert_eq!(ide.dma, None);
-        assert_eq!(config.drives[0].controller, DeviceId::Ide);
+        assert_eq!(config.drives[0].controller, controller);
         assert_eq!(config.drives[0].unit, 0);
         assert_eq!(
             config.drives[0].kind,

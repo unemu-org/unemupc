@@ -625,7 +625,7 @@ general decode, resource and drive-binding validation still runs.
 
 ```rust
 DriveConfig {
-    kind: DriveKind,             // Floppy or HardDisk, with geometry
+    kind: DriveKind,             // Floppy, HardDisk or AtapiCdrom
     image: ImageSource,
     controller: DeviceId,        // named device, never a global slot number
     unit: u8,                   // unit local to that controller
@@ -634,7 +634,7 @@ DriveConfig {
 ```
 
 A binding must name an existing device (`DriveControllerMissing`) of the right
-kind (`DriveControllerKind`): `Floppy` on `DeviceKind::Fdc`, or `HardDisk` on
+kind (`DriveControllerKind`): `Floppy` on `DeviceKind::Fdc`, or `HardDisk` / `AtapiCdrom` on
 `DeviceKind::Ide`. The unit must be below the controller's declared slot count
 and hardware limit (four for FDC, two for IDE; `DriveUnitUnavailable`). Two drives
 cannot bind to the same `(controller, unit)` (`DuplicateDriveUnit`). Each error
@@ -944,7 +944,7 @@ placement and controller-local unit routing are fixed here.
 
 ### The fixed-disk (IDE/HDD) attachment seam
 
-`DriveKind` is `Floppy { geometry } | HardDisk { geometry }`. The floppy side is
+`DriveKind` is `Floppy { geometry } | HardDisk { geometry } | AtapiCdrom`. The floppy side is
 wired end-to-end: the assembler routes each `Floppy` drive into the µPD765's
 drive slots by `controller` and `unit`, and the CMOS `floppy_types` nibbles and
 equipment byte are *derived* from the attached floppies, so attaching a second
@@ -1718,3 +1718,126 @@ The layer is built across task-28 … task-37. Dependencies mirror the backlog.
 | **task-35** | Shared A/B result-equality test harness (gives `BiosRun` a comparison). | task-30 |
 | **task-36** | Port `run_freedos_interactive` to config + `RunPolicy` (the scary one). | task-32 |
 | **task-37** | `DriveConfig` wiring + CMOS derived from attached drives. | task-33 |
+
+## ATAPI CD-ROM
+
+### Transport
+
+`devices::atapi::Atapi` is a master CD-ROM on a configurable ISA IDE channel,
+behind `Device`. Assembly chooses it when an IDE controller binds an
+`AtapiCdrom` drive. The secondary channel has a separate `IdeSecondary` role;
+primary ATA disks retain `Ide` and their existing device model. The packet
+channel currently has no slave; validation rejects mixed ATA/CD attachments
+instead of losing one drive. The new shipped `generic-486-cdrom.toml` extends
+the existing 486 IDE profile with the empty secondary master (170h/376h,
+IRQ15). This preserves all existing shipped profiles and golden counts.
+
+ATA/ATAPI-4 (T13/1153D revision 17), §7 Device register descriptions, §8 Command
+descriptions and §9 Protocol define the task-file signature, PACKET (A0h),
+IDENTIFY PACKET DEVICE (A1h), DEVICE RESET (08h), EXECUTE DEVICE DIAGNOSTIC
+(90h), interrupt-reason and byte-count protocol. A 12-byte command phase has
+CoD=1/IO=0, data-in blocks CoD=0/IO=1, and completion CoD=1/IO=1. The host's
+byte limit splits transfers, including within a sector. Odd final response
+bytes have one pad byte on the 16-bit bus, excluded from the byte count.
+The full signature is restored after aborted IDENTIFY DEVICE and READ SECTOR(S)
+probes (ATA/ATAPI-4 §9.1), with ABRT/ERR retained. Power-on and reset completion
+clear DRDY for the PACKET device (§7.15.6.2, §9.4); later commands set it on
+completion. Status acknowledges IRQ; alternate status does not; nIEN masks the
+line and survives DEVICE RESET and EXECUTE DEVICE DIAGNOSTIC.
+The device receives the entire CDB before rejecting DMA or validating the
+byte limit (§8.21.4, §8.21.6). No-data commands ignore the limit. Data transfers
+reject zero and reject odd limits smaller than the actual transfer; FFFFh means
+FFFEh. A final response may use an odd limit and one bus pad byte.
+Service is immediate and deterministic. No DMA, overlap, slave, mechanical
+latency or electrical timing is modelled. Snapshot state preserves partial
+packets/data blocks and sense, with mounted-medium identity checked on restore.
+
+SFF-8020i revision 2.6, Command Packet Descriptions, and SCSI-2 §§7.2, 8 and
+14 define the implemented command subset: TEST UNIT READY, INQUIRY, REQUEST
+SENSE, START STOP UNIT, PREVENT ALLOW MEDIUM REMOVAL, READ CAPACITY, READ(10),
+READ(12), SEEK, READ TOC and MODE SENSE(6)/(10). MMC READ TOC/PMA/ATIP formats
+0 and 1 return tracks and lead-out in LBA or MSF addressing. MODE SENSE returns
+readonly error-recovery (01h), CD-ROM parameters (0Dh), audio-control (0Eh)
+and CD capabilities/mechanism (2Ah) pages, separately or with page 3Fh;
+changeable masks are zero and default pages are available. Accepting the
+read-only audio-control page does not implement audio playback.
+
+Unsupported requests finish with CHECK CONDITION (ATA ERR, sense-key nibble
+in Error) and ILLEGAL REQUEST sense. REQUEST SENSE returns fixed sense data
+and clears it. An empty tray reports NOT READY / MEDIUM NOT PRESENT. Inserting
+or exchanging media posts UNIT ATTENTION / MEDIUM MAY HAVE CHANGED; INQUIRY
+and REQUEST SENSE do not consume it. Initial assembly mounts the power-on
+medium without a host media-change event. PREVENT ALLOW controls the tray lock.
+Guest eject unloads the medium while retaining the selected tray contents;
+LOAD closes that tray without choosing another catalogue entry.
+
+A CD channel does not require the fixed-disk firmware service: native packet
+drivers access the hardware directly, and fixed-disk INT 13h support says
+nothing about El Torito boot support. SeaBIOS supplies the latter.
+
+### Media
+
+`devices::atapi::CdMedia` supplies a verified SHA-256 identity, track list,
+sector count and fallible cooked-sector reads. The packet layer reaches every
+sector through this interface and streams bounded PIO blocks; a large READ(12)
+never allocates its whole transfer. `assembly::cdrom::IsoMedia` stores an
+immutable sector reader with one data track. File sources retain the open
+read-only file behind the existing verified-base and overlay interface; they
+never become whole-image buffers, including catalogue entries in an empty tray.
+Verification streams every original byte through SHA-256, regardless of size or
+whether a pin was supplied, and checks an optional expected digest. Host file
+mounts reuse that full verification during assembly; contract readers are
+verified in bounded chunks before being exposed. Runtime reader additions use
+64 KiB chunks and retain the reader; owned inline additions transfer their
+buffer without another whole-image copy.
+All bases remain read-only; there is no CD write or journal path. Future image
+formats can implement this interface with track-aware raw-sector decoding and
+sector-error lookup without changing the packet protocol. No raw reads, CD
+playback, subchannel data, error map or DPM implementation is included now.
+
+Machine-file lowering uses the existing drive and immutable-base seams, and
+CD catalogues reuse the removable-media list shape. `image` is optional and
+omission opens an empty tray. Assembly resolves catalogue bases through its
+mount, retaining content-source ownership for the frontend. The frontend uses
+optical slots: primary units map to slots 2/3 and secondary units to 4/5,
+independently of DOS-assigned drive letters. The slot reports each medium's
+name, SHA-256, byte length, `iso` format and readonly policy. Adding content
+checks the full hash before exposing it; insert/eject/next act only between
+transfers and respect the guest's tray lock. Guest execution uses no host path,
+wall clock, randomness or threads.
+
+### Validation
+
+Device isolation uses `testkit::MockBus`: signature and diagnostics, IDENTIFY
+PACKET, every packet command above, byte-count splitting, odd allocations,
+interrupt-reason transitions, alternate status/nIEN, sense clearing, tray lock,
+media changes, bounds failures, invalid accesses and snapshot continuation.
+Machine-file and frontend tests check empty drives, the secondary binding,
+readonly constraints, hash rejection, catalogue identity and host changes.
+
+`pc-harness/tests/support/iso.rs` reproducibly constructs an ISO 9660 image and
+El Torito no-emulation catalogue in memory, with only project-made content.
+Its boot program writes `UNEMU EL TORITO BOOT OK` to the firmware debug port.
+`seabios_boots_project_el_torito_iso` pins the CPU revision and boot counts.
+The fork's `src/Kconfig` enables ATA and CDROM_BOOT by default, while
+`vendor/seabios/config` leaves both enabled; the successful boot checks the
+actual shipped binary. No firmware rebuild is required.
+
+`freedos_lists_and_reads_iso_with_open_cd_driver` builds a disposable floppy
+through `vendor/freedos/fetch-cdrom.sh`, with the existing pinned FreeDOS kernel
+and shell plus FreeDOS 1.4's HIMEMX 3.38 (GPL-1.0-or-later OR Artistic-1.0, with public-domain changes), UDVD2 2022-12-12
+(freeware with source) and SHSUCDX 3.09 (freeware with source). The script
+checks each original package's SHA-256, retains the complete upstream archive
+as the source/licence reference and copies only the runtime files into the
+uncommitted floppy. Tests require cached packages (`FREEDOS_CD_OFFLINE=1`)
+and never download. The guest loads HIMEMX and UDVD2 in FDCONFIG.SYS, assigns
+D: with SHSUCDX, then runs DIR and TYPE. Serial-console capture verifies the
+directory entry, exact project file marker and completion. No proprietary
+fixture bytes are used or committed.
+
+Windows 95 acceptance remains a local user-media run: attach the CD to the
+installed 486 machine's secondary IDE channel, allow native IDE/CD detection,
+then list and read the ISO's file in Windows. Check the native protected-mode
+storage path rather than loading UDVD2 in CONFIG.SYS. Existing Windows user-media
+helpers need a multi-stage hardware-detection run; no shallow boot-only skeleton
+is added because it would not prove protected-mode CD reads.

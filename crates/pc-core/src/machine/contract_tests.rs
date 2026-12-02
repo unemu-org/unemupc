@@ -838,3 +838,191 @@ fn contract_dispi_linear_frames_use_the_vga_status_raster_and_keep_boundary_pixe
         assert_eq!(frame.pixels[0], 0x775533);
     }
 }
+
+#[test]
+fn optical_slot_adds_hashed_iso_and_inserts_ejects_between_runs() {
+    let mut config = assembly::at_keyboard(vec![0xFA, 0xF4]);
+    let ide = assembly::IdeCfg {
+        model: assembly::AtaControllerModel::Ata,
+        base: 0x170,
+        control: 0x376,
+    };
+    config.devices.push(
+        assembly::DeviceConfig::new(
+            DeviceId::IdeSecondary,
+            assembly::DeviceKind::Ide(ide),
+            ide.port_windows(),
+        )
+        .with_irq(15),
+    );
+    config.drives.push(assembly::DriveConfig {
+        media: Some(assembly::FloppyMediaList {
+            entries: vec![],
+            empty: true,
+            inserted: 0,
+        }),
+        kind: assembly::DriveKind::AtapiCdrom,
+        image: assembly::ImageSource::Blank { size: 0 },
+        expected_sha256: None,
+        controller: DeviceId::IdeSecondary,
+        unit: 0,
+        write: assembly::WriteMode::ReadOnly,
+    });
+    let mut machine =
+        PcMachine::from_assembled(&config, assembly::assemble(&config).unwrap()).unwrap();
+    assert!(machine.description().features.media_additions);
+    let slot = SlotId(4);
+    assert_eq!(
+        machine
+            .description()
+            .slots
+            .iter()
+            .find(|s| s.id == slot)
+            .unwrap()
+            .kind,
+        SlotKind::Optical
+    );
+    let bytes = vec![0xAA; 4096];
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    assert!(machine
+        .add_medium(
+            slot,
+            NewMedium::new(
+                "wrong.iso",
+                unemu_core_api::Content::Bytes(bytes.clone()),
+                [0; 32],
+                bytes.len() as u64,
+                "iso",
+                WriteTarget::ReadOnly
+            )
+        )
+        .is_err());
+    assert_eq!(
+        machine
+            .add_medium(
+                slot,
+                NewMedium::new(
+                    "disc.iso",
+                    unemu_core_api::Content::Bytes(bytes.clone()),
+                    digest,
+                    bytes.len() as u64,
+                    "iso",
+                    WriteTarget::ReadOnly
+                )
+            )
+            .unwrap(),
+        0
+    );
+    machine.change_medium(slot, MediaAction::Insert(0)).unwrap();
+    let state = machine
+        .slot_states()
+        .into_iter()
+        .find(|s| s.id == slot)
+        .unwrap();
+    assert_eq!(state.inserted, Some(0));
+    assert_eq!(state.catalogue[0].sha256, digest);
+    assert_eq!(state.catalogue[0].size, 4096);
+    machine.change_medium(slot, MediaAction::Eject).unwrap();
+    assert_eq!(
+        machine
+            .slot_states()
+            .into_iter()
+            .find(|s| s.id == slot)
+            .unwrap()
+            .inserted,
+        None
+    );
+}
+
+#[test]
+fn review_optical_reader_addition_hashes_every_byte_in_bounded_reads() {
+    use sha2::{Digest, Sha256};
+    use std::{cell::RefCell, rc::Rc};
+    use unemu_core_api::{Content, ContentReader};
+    struct Reader {
+        bytes: Vec<u8>,
+        reads: Rc<RefCell<Vec<(u64, usize)>>>,
+    }
+    impl ContentReader for Reader {
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+            assert!(buf.len() <= 65536, "ISO reads must stay bounded");
+            self.reads.borrow_mut().push((offset, buf.len()));
+            buf.copy_from_slice(&self.bytes[offset as usize..offset as usize + buf.len()]);
+            Ok(())
+        }
+    }
+    let mut config = assembly::at_keyboard(vec![0xFA, 0xF4]);
+    let ide = assembly::IdeCfg {
+        model: assembly::AtaControllerModel::Ata,
+        base: 0x170,
+        control: 0x376,
+    };
+    config.devices.push(
+        assembly::DeviceConfig::new(
+            DeviceId::IdeSecondary,
+            assembly::DeviceKind::Ide(ide),
+            ide.port_windows(),
+        )
+        .with_irq(15),
+    );
+    config.drives.push(assembly::DriveConfig {
+        media: Some(assembly::FloppyMediaList {
+            entries: vec![],
+            empty: true,
+            inserted: 0,
+        }),
+        kind: assembly::DriveKind::AtapiCdrom,
+        image: assembly::ImageSource::Blank { size: 0 },
+        expected_sha256: None,
+        controller: DeviceId::IdeSecondary,
+        unit: 0,
+        write: assembly::WriteMode::ReadOnly,
+    });
+    let mut machine =
+        PcMachine::from_assembled(&config, assembly::assemble(&config).unwrap()).unwrap();
+    let mut bytes = vec![0; 196608];
+    let last = bytes.len() - 1;
+    bytes[last] = 0x5A;
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    for corrupt in [true, false] {
+        let reads = Rc::new(RefCell::new(Vec::new()));
+        let mut content = bytes.clone();
+        if corrupt {
+            content[last] ^= 1;
+        }
+        let result = machine.add_medium(
+            SlotId(4),
+            NewMedium::new(
+                "stream.iso",
+                Content::Reader(Box::new(Reader {
+                    bytes: content,
+                    reads: reads.clone(),
+                })),
+                digest,
+                bytes.len() as u64,
+                "iso",
+                WriteTarget::ReadOnly,
+            ),
+        );
+        assert_eq!(result.is_err(), corrupt);
+        assert_eq!(
+            *reads.borrow(),
+            [(0, 65536), (65536, 65536), (131072, 65536)]
+        );
+    }
+    let cd = machine.assembled.cdrom(DeviceId::IdeSecondary).unwrap();
+    assert_eq!(cd.inserted(), None);
+    assert_eq!(cd.catalogue().count(), 1);
+    assert_eq!(
+        cd.catalogue()
+            .next()
+            .unwrap()
+            .read_cooked((last / 2048) as u32)
+            .unwrap()[2047],
+        0x5A
+    );
+}

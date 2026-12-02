@@ -288,6 +288,12 @@ impl Geometry {
                 sectors: g.sectors_per_track,
                 sector_bytes: g.bytes_per_sector,
             },
+            assembly::DriveKind::AtapiCdrom => Self {
+                cylinders: 0,
+                heads: 1,
+                sectors: 1,
+                sector_bytes: 2048,
+            },
             assembly::DriveKind::HardDisk { geometry: g } => Self {
                 cylinders: g.cylinders,
                 heads: g.heads,
@@ -312,6 +318,19 @@ impl Geometry {
                         assembly::descriptors::floppy_drive_media(geometry)
                     ))
                 }),
+            assembly::DriveKind::AtapiCdrom
+                if size > 0 && size.is_multiple_of(2048) && size / 2048 <= u64::from(u32::MAX) =>
+            {
+                Ok(Self {
+                    cylinders: (size / 2048) as u32,
+                    heads: 1,
+                    sectors: 1,
+                    sector_bytes: 2048,
+                })
+            }
+            assembly::DriveKind::AtapiCdrom => {
+                Err(invalid("ISO must contain complete 2048-byte sectors"))
+            }
             assembly::DriveKind::HardDisk { .. } => Ok(Self::of(kind)),
         }
     }
@@ -325,6 +344,12 @@ impl Geometry {
                 .accepted_media()
                 .into_iter()
                 .any(|medium| Self::of(assembly::DriveKind::Floppy { geometry: medium }) == *self),
+            assembly::DriveKind::AtapiCdrom => {
+                self.cylinders > 0
+                    && self.heads == 1
+                    && self.sectors == 1
+                    && self.sector_bytes == 2048
+            }
             assembly::DriveKind::HardDisk { .. } => Self::of(kind) == *self,
         }
     }

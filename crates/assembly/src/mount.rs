@@ -55,6 +55,38 @@ pub trait Mount {
         check_length: &dyn Fn(u64) -> Result<(), ConfigError>,
     ) -> Result<DiskBase, MountError>;
 
+    /// A CD base verified in full with bounded reads. Optical media must not
+    /// lose verification when replacing whole-image loading with sector reads.
+    /// A mount that hashes its files in `disk_base` can reuse that verification.
+    fn optical_base(
+        &self,
+        path: &Path,
+        check_length: &dyn Fn(u64) -> Result<(), ConfigError>,
+    ) -> Result<DiskBase, MountError> {
+        use journal::SectorSource;
+        use sha2::{Digest, Sha256};
+        let base = self.disk_base(path, check_length)?;
+        check_length(base.len())?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 65536];
+        let mut offset = 0;
+        while offset < base.len() {
+            let count = (base.len() - offset).min(buffer.len() as u64) as usize;
+            base.verified()
+                .read_range(offset / 512, &mut buffer[..count])?;
+            hash.update(&buffer[..count]);
+            offset += count as u64;
+        }
+        if <[u8; 32]>::from(hash.finalize()) != base.sha256() {
+            return Err(Error::new(
+                ErrorKind::Content,
+                "ISO content differs from its verified identity",
+            )
+            .into());
+        }
+        Ok(base)
+    }
+
     /// The journal of a journalled disk or of CMOS RAM. Asked when the
     /// journal opens: at assembly for a fixed disk, a single floppy and CMOS
     /// RAM, at each insert for a catalogue's medium. A record answer is held

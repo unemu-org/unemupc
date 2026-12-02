@@ -67,6 +67,14 @@ impl Mount for FileMount {
         Ok(DiskBase::from((*base).clone()).with_origin(origin))
     }
 
+    fn optical_base(
+        &self,
+        path: &Path,
+        check_length: &dyn Fn(u64) -> Result<(), ConfigError>,
+    ) -> Result<DiskBase, MountError> {
+        self.disk_base(path, check_length)
+    }
+
     fn journal(&self, path: &Path) -> Result<JournalStore, MountError> {
         let path = path.to_path_buf();
         Ok(JournalStore::new(move |base, length, status| {

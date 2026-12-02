@@ -1650,6 +1650,38 @@ sectors from an interrupted multi-sector command; a partial sector is discarded.
 The existing offline media tools derive capacity from the base image length and
 use the same format and arguments for IDE and floppy journals.
 
+An `ide` card also accepts a removable CD-ROM instead of CHS geometry:
+
+```toml
+[[card]]
+id = "ide-secondary"
+kind = "ide"
+port = 0x170
+irq = 15
+
+[[card.drives]]
+channel = "master"
+type = "atapi-cdrom"
+# image = "disc.iso"       # optional: omitted means an empty drive
+# sha256 = "..."           # optional pin; identity is always computed
+```
+
+A CD-ROM uses readonly 2048-byte cooked sectors. A nonempty image must contain
+whole sectors; `geometry`, writable modes and journals are rejected. `image`
+is optional. `media = [{ image = "one.iso" }, { image = "two.iso" }]` and
+`empty = true` use the existing removable-media catalogue shape. Every base is
+hashed in full, even without an explicit pin. The frontend optical slot reports
+that SHA-256, byte length, ISO format and readonly policy; it supports adding a
+verified ISO, inserting, ejecting and selecting the next catalogue entry at a
+completed run boundary. A guest tray lock or active transfer refuses changes.
+
+Primary and secondary IDE controllers have separate roles. Use distinct card
+ids when both are present: inheritance still merges cards by their effective
+id. The CD channel currently supports the master only, without an ATA disk on
+the same cable. `machines/generic-486-cdrom.toml` extends the existing IDE
+profile with an empty secondary-master CD-ROM at 170h/376h, IRQ15. Existing
+profiles retain their hardware and goldens. See [ATAPI CD-ROM](machine-config.md#atapi-cd-rom).
+
 No write mode modifies the base image: `volatile` keeps guest writes in
 memory, `readonly` faults them, and `journal` appends them to a separate file.
 So a `sha256` pin stays valid in every mode.
@@ -2430,7 +2462,7 @@ spike owns the board-model and firmware entries.
 | `[[card]] kind`, disks | `xt-mfm`, `xt-rll`, `xt-ide`, `xt-cf-lite` |
 | `[[card]] kind`, ports and others | `lpt`, `game-port`, `bus-mouse`, `ems`, `ne2000` |
 | `[[card]]` fields | `monitor = "green" \| "amber" \| "white" \| "color"` (display cards), `rom = { image, base }` (a card-owned ROM), `mmio` (relocation) |
-| drives | `type = "2.88M"`, `media = "none"` (an empty drive), `image = "blank"`, `geometry = "auto"`, `type = "atapi-cdrom"` on `ide` |
+| drives | `type = "2.88M"`, `media = "none"` (an empty drive), `image = "blank"`, `geometry = "auto"` |
 | `fdc-765` | `port = 0x370` (secondary controller) |
 | separate file | a run file (`*.run.toml`, `[run]`) for RunPolicy, and a presentation file |
 | rejected forever | `mhz`, `frequency`, `clock_hz`, `cycles`, `cycle_exact`, `wait_states`, `bus_mhz`, `memory_wait_states`, `timing` |

@@ -138,6 +138,7 @@ fn slot_of(controller: DeviceId, unit: u8) -> Option<SlotId> {
     match (controller, unit) {
         (DeviceId::Fdc, 0 | 1) => Some(SlotId(unit)),
         (DeviceId::Ide, 0 | 1) => Some(SlotId(2 + unit)),
+        (DeviceId::IdeSecondary, 0 | 1) => Some(SlotId(4 + unit)),
         _ => None,
     }
 }
@@ -228,20 +229,24 @@ impl PcMachine {
             .filter_map(|drive| {
                 let id = slot_of(drive.controller, drive.unit)?;
                 let floppy = drive.controller == DeviceId::Fdc;
+                let cdrom = drive.kind == assembly::DriveKind::AtapiCdrom;
                 Some(SlotDescription::new(
                     id,
-                    if floppy {
+                    if cdrom {
+                        SlotKind::Optical
+                    } else if floppy {
                         SlotKind::Floppy
                     } else {
                         SlotKind::FixedDisk
                     },
                     format!("{}:", char::from(b'A' + id.0)),
-                    floppy,
+                    floppy || cdrom,
                 ))
             })
             .collect();
         slots.sort_by_key(|slot| slot.id);
         slots.dedup_by_key(|slot| slot.id);
+        let has_cdrom = slots.iter().any(|slot| slot.kind == SlotKind::Optical);
         let description = MachineDescription::new(
             Rate::new(
                 PIT_HZ.numerator() * TICKS_PER_PIT_CLOCK,
@@ -264,7 +269,7 @@ impl PcMachine {
         ))))
         .with_inputs(inputs)
         .with_slots(slots)
-        .with_features(PC_FEATURES);
+        .with_features(PC_FEATURES.with_media_additions(has_cdrom));
         let clocked_display = assembled
             .observation
             .next_frame_after(assembled.machine.bus(), assembled.machine.clock())
@@ -927,8 +932,33 @@ impl Machine for PcMachine {
             .into_iter()
             .map(|(id, removable)| {
                 let mut state = SlotState::new(id)
-                    .with_active(activity[usize::from(id.0)])
+                    .with_active(activity.get(usize::from(id.0)).copied().unwrap_or(false))
                     .with_accepts_changes(removable && takes_changes);
+                let controller = if id.0 >= 4 {
+                    DeviceId::IdeSecondary
+                } else {
+                    DeviceId::Ide
+                };
+                if id.0 >= 2 {
+                    if let Some(cd) = self.assembled.cdrom(controller) {
+                        state = state
+                            .with_active(cd.activity())
+                            .with_catalogue(
+                                cd.catalogue()
+                                    .map(|m| {
+                                        MediumInfo::new(
+                                            m.name(),
+                                            m.sha256(),
+                                            u64::from(m.sector_count()) * 2048,
+                                            "iso",
+                                            WriteKind::ReadOnly,
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                            .with_inserted(cd.inserted());
+                    }
+                }
                 if id.0 < 2 {
                     let unit = usize::from(id.0);
                     let names = self
@@ -970,8 +1000,51 @@ impl Machine for PcMachine {
 
     /// Media join a running PC through the PC provider's own code in this
     /// stage; see [`PcMachine::assembled`].
-    fn add_medium(&mut self, _slot: SlotId, _medium: NewMedium<'_>) -> Result<usize, Error> {
+    fn add_medium(&mut self, slot: SlotId, medium: NewMedium<'_>) -> Result<usize, Error> {
         self.interactive()?;
+        if self
+            .description
+            .slots
+            .iter()
+            .any(|s| s.id == slot && s.kind == SlotKind::Optical)
+        {
+            if !matches!(medium.writes, unemu_core_api::WriteTarget::ReadOnly) {
+                return Err(Error::new(
+                    ErrorKind::Usage,
+                    "CD-ROM requires readonly media",
+                ));
+            }
+            let iso = match medium.content {
+                unemu_core_api::Content::Bytes(bytes) if bytes.len() as u64 == medium.size => {
+                    assembly::cdrom::IsoMedia::new(bytes, Some(medium.sha256), medium.name.into())
+                }
+                unemu_core_api::Content::Reader(reader) if reader.size() == medium.size => {
+                    assembly::cdrom::IsoMedia::from_reader(
+                        reader,
+                        Some(medium.sha256),
+                        medium.name.into(),
+                    )
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Content,
+                        "unsupported ISO content or size mismatch",
+                    ))
+                }
+            }
+            .map_err(|e| error(ErrorKind::Content, e))?;
+            let controller = if slot.0 >= 4 {
+                DeviceId::IdeSecondary
+            } else {
+                DeviceId::Ide
+            };
+            return self
+                .assembled
+                .cdrom(controller)
+                .ok_or_else(|| Error::new(ErrorKind::Usage, "CD-ROM unavailable"))?
+                .add_medium(Box::new(iso))
+                .map_err(|e| error(ErrorKind::Usage, e));
+        }
         Err(Error::new(
             ErrorKind::Unsupported,
             "media join a running PC through its provider",
@@ -996,6 +1069,22 @@ impl Machine for PcMachine {
             MediaAction::Next => assembly::FloppyAction::Next,
             _ => return Err(Error::new(ErrorKind::Unsupported, "unknown media action")),
         };
+        if self
+            .description
+            .slots
+            .iter()
+            .any(|s| s.id == slot && s.kind == SlotKind::Optical)
+        {
+            let controller = if slot.0 >= 4 {
+                DeviceId::IdeSecondary
+            } else {
+                DeviceId::Ide
+            };
+            return self
+                .assembled
+                .change_cdrom(controller, action)
+                .map_err(|e| error(ErrorKind::Usage, e));
+        }
         let old = self.inserted_floppy(usize::from(unit));
         let same = match action {
             assembly::FloppyAction::Insert(index) => old == Some(index),

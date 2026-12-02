@@ -235,8 +235,10 @@ impl MachineConfig {
         expanded.drives.clear();
         for (drive_index, drive) in self.drives.iter().enumerate() {
             if let Some(list) = &drive.media {
-                if !matches!(drive.kind, crate::DriveKind::Floppy { .. })
-                    || (list.entries.is_empty() && !list.empty)
+                if !matches!(
+                    drive.kind,
+                    crate::DriveKind::Floppy { .. } | crate::DriveKind::AtapiCdrom
+                ) || (list.entries.is_empty() && !list.empty)
                 {
                     return Err(ConfigError::Journal {
                         drive_index,
@@ -598,7 +600,13 @@ impl MachineConfig {
             });
         for device in &self.devices {
             for rule in requirements {
+                // CD drivers issue packets directly; fixed-disk INT 13h is not a CD boot service.
+                let packet_channel = matches!(device.kind, DeviceKind::Ide(_))
+                    && self.drives.iter().any(|d| {
+                        d.controller == device.id && d.kind == crate::DriveKind::AtapiCdrom
+                    });
                 if (rule.matches)(&device.kind)
+                    && !packet_channel
                     && (!rule.needs_bound_drive
                         || self
                             .drives
@@ -1659,6 +1667,14 @@ impl MachineConfig {
     /// silently attach media to a different device or overwrite another medium.
     fn check_journal_modes(&self) -> Result<(), ConfigError> {
         for (drive_index, drive) in self.drives.iter().enumerate() {
+            if drive.kind == crate::DriveKind::AtapiCdrom
+                && drive.write != crate::WriteMode::ReadOnly
+            {
+                return Err(ConfigError::Journal {
+                    drive_index,
+                    message: "CD-ROM media must be readonly".into(),
+                });
+            }
             if let crate::WriteMode::Journal {
                 path,
                 keep_generations,
@@ -1676,6 +1692,7 @@ impl MachineConfig {
                 } else if match drive.kind {
                     crate::DriveKind::Floppy { geometry } => geometry.bytes_per_sector != 512,
                     crate::DriveKind::HardDisk { geometry } => geometry.bytes_per_sector != 512,
+                    crate::DriveKind::AtapiCdrom => true,
                 } {
                     Some("journal mode requires 512-byte sectors")
                 } else {
@@ -1705,6 +1722,11 @@ impl MachineConfig {
             let available = match (drive.kind, &controller.kind) {
                 (crate::DriveKind::Floppy { .. }, DeviceKind::Fdc(fdc)) => fdc.drive_slots.min(4),
                 (crate::DriveKind::HardDisk { .. }, DeviceKind::Ide(_)) => 2,
+                (crate::DriveKind::AtapiCdrom, DeviceKind::Ide(ide))
+                    if ide.model == devices::ata::AtaControllerModel::Ata =>
+                {
+                    1
+                }
                 _ => {
                     return Err(ConfigError::DriveControllerKind {
                         drive_index,
@@ -1712,6 +1734,17 @@ impl MachineConfig {
                     })
                 }
             };
+            if matches!(controller.kind, DeviceKind::Ide(_))
+                && self.drives.iter().any(|d| {
+                    d.controller == drive.controller && d.kind == crate::DriveKind::AtapiCdrom
+                })
+                && (drive.unit != 0 || drive.kind != crate::DriveKind::AtapiCdrom)
+            {
+                return Err(ConfigError::DriveControllerKind {
+                    drive_index,
+                    controller: drive.controller,
+                });
+            }
             if drive.unit >= available {
                 return Err(ConfigError::DriveUnitUnavailable {
                     drive_index,

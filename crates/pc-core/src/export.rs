@@ -32,13 +32,43 @@ fn checked(
     image::drive_tables(&mut hardware, |_, kind, drive| -> image::Result<()> {
         let slot_index = drives.len();
         let binding = &launch.config.slots[slot_index];
-        let fixed = kind == "ide";
-        let id = SlotId(binding.unit + if fixed { 2 } else { 0 });
+        let optical = drive.get("type").and_then(Value::as_str) == Some("atapi-cdrom");
+        let fixed = kind == "ide" && !optical;
+        let secondary = launch
+            .config
+            .machine
+            .get("card")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|card| {
+                card.get("id")
+                    .or_else(|| card.get("kind"))
+                    .and_then(Value::as_str)
+                    == Some(binding.controller.as_str())
+                    && card.get("port").and_then(Value::as_integer) == Some(0x170)
+            });
+        let id = SlotId(
+            binding.unit
+                + if secondary {
+                    4
+                } else if kind == "ide" {
+                    2
+                } else {
+                    0
+                },
+        );
         let selected = binding
             .inserted
             .as_ref()
             .and_then(|id| launch.config.media.iter().find(|m| &m.id == id));
-        let (detail, size, chs) = if fixed {
+        let (detail, size, chs) = if optical {
+            (
+                "CD-ROM ISO (2048-byte sectors)".into(),
+                selected.map(|m| geometry_size(&m.geometry)),
+                None,
+            )
+        } else if fixed {
             let g = drive
                 .get("geometry")
                 .and_then(Value::as_table)
@@ -85,7 +115,9 @@ fn checked(
         drives.push(Drive {
             description: MediaDescription::new(SlotDescription::new(
                 id,
-                if fixed {
+                if optical {
+                    SlotKind::Optical
+                } else if fixed {
                     SlotKind::FixedDisk
                 } else {
                     SlotKind::Floppy
@@ -361,7 +393,7 @@ fn machine_document(
                 "sha256".into(),
                 image::Digest::from_sha256(output.sha256).hex().into(),
             );
-            entry.insert("write".into(), "volatile".into());
+            entry.insert("write".into(), if descriptor.description.slot.kind == SlotKind::Optical { "readonly" } else { "volatile" }.into());
             if slot.catalogue_mode {
                 let selected = launch
                     .config

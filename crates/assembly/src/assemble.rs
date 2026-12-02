@@ -509,6 +509,14 @@ pub fn assemble_preverified(
                 &base_metadata,
                 &mount,
             )?),
+            DeviceKind::Ide(cfg)
+                if config
+                    .drives
+                    .iter()
+                    .any(|d| d.controller == dc.id && d.kind == DriveKind::AtapiCdrom) =>
+            {
+                Box::new(crate::cdrom::mount(config, dc.id, cfg, &base_metadata)?)
+            }
             DeviceKind::Ide(cfg) => Box::new(
                 Ata::with_drives(mount_ide_drives(
                     config,
@@ -1172,7 +1180,7 @@ pub fn load_nvram_bases(
 /// answered it.
 #[derive(Clone, Debug)]
 pub struct DriveBase {
-    verified: Option<DiskBase>,
+    pub(crate) verified: Option<DiskBase>,
 }
 
 /// Resolve file lengths before validating placement and disk geometry. Inline
@@ -1280,7 +1288,9 @@ pub fn resolve_sources_preverified<'a>(
             continue;
         }
         if let ImageSource::File(path) = &drive.image {
-            if matches!(drive.write, WriteMode::Journal { .. }) {
+            if drive.kind == DriveKind::AtapiCdrom
+                || matches!(drive.write, WriteMode::Journal { .. })
+            {
                 let verified =
                     verify_mounted_base(mount, path, drive.expected_sha256, &drive.kind, index)?;
                 base_metadata[index] = Some(DriveBase {
@@ -1307,7 +1317,9 @@ pub fn resolve_sources_preverified<'a>(
         if let Some(list) = &mut drive.media {
             for medium in &mut list.entries {
                 let metadata = if let ImageSource::File(path) = &medium.image {
-                    if matches!(medium.write, WriteMode::Journal { .. }) {
+                    if drive.kind == DriveKind::AtapiCdrom
+                        || matches!(medium.write, WriteMode::Journal { .. })
+                    {
                         let verified = verify_mounted_base(
                             mount,
                             path,
@@ -1361,15 +1373,19 @@ pub fn verify_mounted_base(
     kind: &DriveKind,
     drive_index: usize,
 ) -> Result<DiskBase, ConfigError> {
-    let base = mount
-        .disk_base(path, &|length| kind.check_image_len(drive_index, length))
-        .map_err(|error| match error {
-            MountError::Config(error) => error,
-            MountError::Host(error) => ConfigError::ImageRead {
-                path: path.into(),
-                message: error.to_string(),
-            },
-        })?;
+    let check_length = |length| kind.check_image_len(drive_index, length);
+    let base = if *kind == DriveKind::AtapiCdrom {
+        mount.optical_base(path, &check_length)
+    } else {
+        mount.disk_base(path, &check_length)
+    }
+    .map_err(|error| match error {
+        MountError::Config(error) => error,
+        MountError::Host(error) => ConfigError::ImageRead {
+            path: path.into(),
+            message: error.to_string(),
+        },
+    })?;
     let actual = base.sha256();
     if let Some(expected) = expected {
         if actual != expected {
@@ -1820,7 +1836,7 @@ pub fn derive_cmos_layout_with_catalogue(
                     _ => {}
                 }
             }
-            DriveKind::HardDisk { .. } => {}
+            DriveKind::HardDisk { .. } | DriveKind::AtapiCdrom => {}
         }
     }
 

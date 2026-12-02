@@ -87,7 +87,7 @@ names!(ControllerModel { Ata => "ata", AtAdapter => "at-adapter" });
 names!(VgaModel { Ibm => "ibm", BochsVbe => "bochs-vbe" });
 names!(Channel { Master => "master", Slave => "slave" });
 names!(WriteMode { Volatile => "volatile", ReadOnly => "readonly", Journal => "journal" });
-names!(DriveType { Hd144 => "1.44M", Hd12 => "1.2M", Dd720 => "720K", Dd360 => "360K" });
+names!(DriveType { Hd144 => "1.44M", Hd12 => "1.2M", Dd720 => "720K", Dd360 => "360K", AtapiCdrom => "atapi-cdrom" });
 names!(FirmwareService { Floppy => "floppy", FixedDisk => "fixed-disk" });
 names!(Lane { Even => "even", Odd => "odd" });
 names!(SerialMouseModel { Microsoft => "microsoft", None => "none" });

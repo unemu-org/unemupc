@@ -43,6 +43,7 @@ mod assemble;
 mod board;
 mod bochs_vbe_map;
 pub mod capabilities;
+pub mod cdrom;
 mod clock;
 mod cpu;
 pub mod descriptors;

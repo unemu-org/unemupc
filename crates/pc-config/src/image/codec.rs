@@ -211,6 +211,7 @@ pub fn check_slot(controller: &str, kind: &str, drive: &toml::Table, slot: &Slot
         return Err(invalid("unsupported initial selection"));
     }
     if kind == "ide"
+        && drive.get("type").and_then(toml::Value::as_str) != Some("atapi-cdrom")
         && (slot.catalogue_mode || slot.catalogue.len() != 1 || slot.inserted.is_none())
     {
         return Err(invalid("IDE needs exactly one inserted medium"));
@@ -320,6 +321,7 @@ fn bind_with_selection(
     }
     drive_tables(&mut hardware, |controller, kind, drive| {
         check_media_fields(drive)?;
+        let cdrom = drive.get("type").and_then(toml::Value::as_str) == Some("atapi-cdrom");
         let slot = config
             .slots
             .get(slot_index)
@@ -366,15 +368,19 @@ fn bind_with_selection(
                 return Err(invalid("writable medium bound more than once"));
             }
             let disk_size = medium.size(rows)?;
+            if cdrom && (medium.zero.is_some() || !matches!(medium.policy, Policy::Readonly)) {
+                return Err(invalid("CD-ROM requires readonly ISO content"));
+            }
             if medium.zero.is_some() && kind != "ide" {
                 return Err(invalid("native zero medium requires an IDE drive"));
             }
             let g = &medium.geometry;
-            if g.sector_bytes != 512
+            if g.sector_bytes != if cdrom { 2048 } else { 512 }
+                || (cdrom && (g.heads != 1 || g.sectors != 1 || g.cylinders == 0))
                 || u64::from(g.cylinders)
                     .checked_mul(u64::from(g.heads))
                     .and_then(|n| n.checked_mul(u64::from(g.sectors)))
-                    .and_then(|n| n.checked_mul(512))
+                    .and_then(|n| n.checked_mul(u64::from(g.sector_bytes)))
                     != Some(disk_size)
             {
                 return Err(invalid("medium geometry differs from payload length"));
@@ -390,7 +396,7 @@ fn bind_with_selection(
             if slot.catalogue_mode != medium.name.is_some() {
                 return Err(invalid("medium name differs from catalogue shape"));
             }
-            if kind == "ide" {
+            if kind == "ide" && !cdrom {
                 let expected = toml::Table::from_iter([
                     ("cylinders".into(), i64::from(g.cylinders).into()),
                     ("heads".into(), i64::from(g.heads).into()),
@@ -405,7 +411,10 @@ fn bind_with_selection(
         // above against the row's size, and a disk is never read here. The
         // store verifies raw payloads; its resolved callback verifies a
         // layered head once.
-        if kind == "ide" {
+        if cdrom {
+            drive.insert("media".into(), Vec::<toml::Value>::new().into());
+            drive.insert("empty".into(), true.into());
+        } else if kind == "ide" {
             drive.insert("image".into(), VALIDATION_DISK.into());
             drive.insert("write".into(), "volatile".into());
             drive.insert(
@@ -541,7 +550,7 @@ pub(crate) fn finish(
                 name: m.name.clone().unwrap_or_default(),
             });
         }
-        if slot.catalogue_mode {
+        if slot.catalogue_mode || drive.kind == assembly::DriveKind::AtapiCdrom {
             drive.media = Some(assembly::FloppyMediaList {
                 entries,
                 empty: slot.inserted.is_none(),
@@ -552,7 +561,11 @@ pub(crate) fn finish(
                     .unwrap_or(0),
             });
             drive.expected_sha256 = None;
-            drive.write = assembly::WriteMode::Volatile;
+            drive.write = if drive.kind == assembly::DriveKind::AtapiCdrom {
+                assembly::WriteMode::ReadOnly
+            } else {
+                assembly::WriteMode::Volatile
+            };
             drive.image = assembly::ImageSource::Blank {
                 size: drive.kind.image_bytes(),
             };

@@ -88,7 +88,9 @@ fn synthetic(document: &mut v1::MachineFile) {
     for card in document.card.iter_mut().flatten() {
         for drive in card.drives.iter_mut().flatten() {
             drive.sha256 = None;
-            drive.write = if drive.media.is_some() || drive.empty.is_some() {
+            drive.write = if drive.drive_type == Some(v1::DriveType::AtapiCdrom) {
+                Some(v1::WriteMode::ReadOnly)
+            } else if drive.media.is_some() || drive.empty.is_some() {
                 None
             } else {
                 Some(v1::WriteMode::Volatile)
@@ -97,7 +99,11 @@ fn synthetic(document: &mut v1::MachineFile) {
             drive.keep_generations = None;
             for medium in drive.media.iter_mut().flatten() {
                 medium.sha256 = None;
-                medium.write = Some(v1::WriteMode::Volatile);
+                medium.write = Some(if drive.drive_type == Some(v1::DriveType::AtapiCdrom) {
+                    v1::WriteMode::ReadOnly
+                } else {
+                    v1::WriteMode::Volatile
+                });
                 medium.journal = None;
                 medium.keep_generations = None;
             }
@@ -225,6 +231,7 @@ fn repository_machine_file_parity() {
         ("machines/generic-386-games.toml".into(), "25968817abeb7592fd905bc5292ca785c8c96e869e8367095e300ef73e20cd1a".into()),
         ("machines/generic-386-ide.toml".into(), "057de48caa55b9248785082f3213e19d4504b7a1f50df2b98337b11f506e244d".into()),
         ("machines/generic-386-seabios.toml".into(), "cae4ed005450356d271e8dfccdf396aa28b14fa35a2a4a04cd9cb60f48a16b93".into()),
+        ("machines/generic-486-cdrom.toml".into(), "09fe3bc9acc67f0e3be0a91b7da6b2dd1ceae2412a668c5ccede0499be25b9d4".into()),
         ("machines/generic-486-freedos.toml".into(), "40e41ae75bf3a52440504b569283b2cfad05a85068d0c9395a6837806a75db8a".into()),
         ("machines/generic-486-games.toml".into(), "e39c68b001e530ac472efc9f049686fec0054bc26f8cce65b20a80594f39eed8".into()),
         ("machines/generic-486-ide.toml".into(), "6fe6491249f14166a49ee6ab80c49b566603dfad21d1376cde17196044fd9ff5".into()),

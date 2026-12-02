@@ -105,8 +105,10 @@ before already-reached limits, and return immediately in `Halted` or `Off`.
 Soft reset accepts `Ready` and `Halted`, clears host input and held controls,
 and preserves time, absolute steps and inserted media. Counter exhaustion
 fails with `Guest` before another instruction can overflow the counters.
-Floppy selection completes its opens before changing the insertion; catalogue
-additions and saved state remain unadvertised.
+Floppy selection completes its opens before changing the insertion. Floppy
+catalogue additions and saved state remain unadvertised; optical slots support
+readonly ISO additions and boundary insertion/ejection through the CD-media
+seam (machine-config.md § ATAPI CD-ROM).
 
 Journal tools and file-backed sessions use only the path-record lock domain
 (`FILE.lock`). A host supplying named `FileStorage` records must keep those

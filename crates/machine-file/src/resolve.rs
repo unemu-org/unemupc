@@ -1038,7 +1038,8 @@ fn complete(resolved: &Resolved) -> Result<(), LowerError> {
                     || drive.media.is_some()
                     || drive.empty == Some(true)
                     || drive.disk.is_some()
-                    || drive.inserted.is_some(),
+                    || drive.inserted.is_some()
+                    || drive.drive_type == Some(crate::schema::v1::DriveType::AtapiCdrom),
             );
             match card.kind {
                 Some(CardKind::Fdc765) => {
@@ -1047,6 +1048,9 @@ fn complete(resolved: &Resolved) -> Result<(), LowerError> {
                 }
                 Some(CardKind::Ide) => {
                     require(format!("{field}.channel"), drive.channel.is_some());
+                    if drive.drive_type == Some(crate::schema::v1::DriveType::AtapiCdrom) {
+                        continue;
+                    }
                     if let Some(Geometry::Chs(chs)) = &drive.geometry {
                         require(
                             format!("{field}.geometry.cylinders"),

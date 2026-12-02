@@ -235,3 +235,5 @@ pub(crate) mod trace_policy_tests {
     ring_test!(system_trace_ring, SysControl::new(), 0x61);
     off_test!(system_trace_off, SysControl::new(), 0x61);
 }
+
+pub mod atapi;

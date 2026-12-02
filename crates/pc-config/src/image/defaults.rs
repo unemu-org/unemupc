@@ -137,6 +137,9 @@ pub fn materialize(hardware: &mut Table, config: &assembly::MachineConfig) -> Re
                 "vga-text" | "vga" => DeviceId::Vga,
                 "uart-16550" => DeviceId::Uart,
                 "fdc-765" => DeviceId::Fdc,
+                "ide" if card.get("port").and_then(Value::as_integer) == Some(0x170) => {
+                    DeviceId::IdeSecondary
+                }
                 "ide" => DeviceId::Ide,
                 "sb16" => DeviceId::Sb16,
                 "lotech-ems" => DeviceId::LotechEms,

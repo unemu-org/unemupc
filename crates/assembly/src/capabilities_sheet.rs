@@ -548,6 +548,7 @@ pub fn storage_summary(draft: &Draft) -> Vec<String> {
                 DriveKind::Floppy { .. } => {
                     format!("Floppy drive {}:", char::from(b'A' + drive.unit))
                 }
+                DriveKind::AtapiCdrom => "CD-ROM".into(),
                 DriveKind::HardDisk { .. } => {
                     format!("IDE {}", if drive.unit == 0 { "master" } else { "slave" })
                 }

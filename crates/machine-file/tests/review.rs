@@ -152,7 +152,7 @@ fn inherited_ide_card_and_drive_merge_then_lower() {
     let card = config
         .devices
         .iter()
-        .find(|card| card.id == assembly::DeviceId::Ide)
+        .find(|card| card.id == assembly::DeviceId::IdeSecondary)
         .unwrap();
     assert_eq!(
         card.kind,
@@ -163,7 +163,10 @@ fn inherited_ide_card_and_drive_merge_then_lower() {
         })
     );
     assert_eq!(card.irq, Some(15));
-    assert_eq!(config.drives[0].controller, assembly::DeviceId::Ide);
+    assert_eq!(
+        config.drives[0].controller,
+        assembly::DeviceId::IdeSecondary
+    );
     assert_eq!(config.drives[0].unit, 0);
     assert_eq!(config.drives[0].write, assembly::WriteMode::ReadOnly);
     assert!(
@@ -969,5 +972,51 @@ fn ide_journal_lowers_from_toml_and_yaml_with_floppy_defaults() {
             assert!(config.drives[0].expected_sha256.is_some());
             assert!(!tree.0.join("disk.upfj").exists());
         }
+    }
+}
+
+#[test]
+fn atapi_iso_uses_secondary_channel_hash_and_empty_catalogue() {
+    let tree = Tree::new();
+    let base = BASE.replace("provides=['floppy']", "provides=['floppy','fixed-disk']");
+    let declaration = "\n[[card]]\nid='ide-secondary'\nkind='ide'\nport=0x170\n[[card.drives]]\nchannel='master'\ntype='atapi-cdrom'\n";
+    let path = tree.write("cd.toml", &(base.clone() + declaration));
+    let config = load_with_reader(&path, &mut Images::default()).unwrap();
+    assert_eq!(config.drives[0].kind, assembly::DriveKind::AtapiCdrom);
+    assert_eq!(
+        config.drives[0].controller,
+        assembly::DeviceId::IdeSecondary
+    );
+    assert!(config.drives[0].media.as_ref().unwrap().empty);
+    let pin = format!("{:x}", Sha256::digest(bytes(Path::new("disc.iso"))));
+    tree.write(
+        "cd.toml",
+        &format!("{base}{declaration}image='disc.iso'\nsha256='{pin}'\n"),
+    );
+    let config = load_with_reader(&path, &mut Images::default()).unwrap();
+    let medium = &config.drives[0].media.as_ref().unwrap().entries[0];
+    assert_eq!(medium.write, assembly::WriteMode::ReadOnly);
+    assert_eq!(
+        medium.expected_sha256,
+        Some(Sha256::digest(bytes(Path::new("disc.iso"))).into())
+    );
+    tree.write(
+        "cd.toml",
+        &format!(
+            "{base}{declaration}image='disc.iso'\nsha256='{}'\n",
+            "0".repeat(64)
+        ),
+    );
+    assert!(load_with_reader(&path, &mut Images::default())
+        .unwrap_err()
+        .to_string()
+        .contains("sha256 mismatch"));
+    for suffix in [
+        "write='volatile'\n",
+        "write='journal'\njournal='cd.upfj'\n",
+        "geometry={cylinders=1,heads=1,sectors=1}\n",
+    ] {
+        tree.write("cd.toml", &format!("{base}{declaration}{suffix}"));
+        assert!(load_with_reader(&path, &mut Images::default()).is_err());
     }
 }

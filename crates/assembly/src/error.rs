@@ -216,8 +216,8 @@ pub enum ConfigError {
         /// Canonically ordered catalogue set.
         expected: String,
     },
-    /// The single IDE role cannot identify two independent channels.
-    #[error("only one IDE channel is supported: DeviceId::Ide identifies one role, not separate primary and secondary instances")]
+    /// An IDE channel role cannot identify two independent controllers.
+    #[error("an IDE channel role can only be configured once")]
     MultipleIdeChannels,
     /// ATA decode must match the configured task/control resources exactly.
     #[error("device {device:?} IDE port windows must match IdeCfg::port_windows(): word data at base, byte task registers at base + 1..=7, and byte control at base + 0x206")]

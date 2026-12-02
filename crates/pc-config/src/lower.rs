@@ -779,8 +779,16 @@ impl<R: ImageReader> Context<'_, R> {
                     base,
                     control: base.saturating_add(0x206),
                 };
-                DeviceConfig::new(DeviceId::Ide, DeviceKind::Ide(cfg), cfg.port_windows())
-                    .with_irq(cfg.irq())
+                DeviceConfig::new(
+                    if base == 0x170 {
+                        DeviceId::IdeSecondary
+                    } else {
+                        DeviceId::Ide
+                    },
+                    DeviceKind::Ide(cfg),
+                    cfg.port_windows(),
+                )
+                .with_irq(cfg.irq())
             }
         };
         if matches!(
@@ -821,15 +829,25 @@ impl<R: ImageReader> Context<'_, R> {
         for (drive_index, drive) in ordered {
             let drive_field = format!("{field}.drives[{drive_index}]");
             let (unit, drive_kind, label) = if kind == v1::CardKind::Ide {
-                if drive.remove.is_some() || drive.unit.is_some() || drive.drive_type.is_some() {
+                if drive.remove.is_some()
+                    || drive.unit.is_some()
+                    || drive
+                        .drive_type
+                        .is_some_and(|t| t != v1::DriveType::AtapiCdrom)
+                {
                     return Err(self.error(&drive_field, "IDE drives accept channel and geometry; unit/type are floppy-only, remove is extends-only"));
                 }
                 let channel = self.required(&format!("{drive_field}.channel"), drive.channel)?;
                 let unit = u8::from(channel == v1::Channel::Slave);
-                let v1::Geometry::Chs(geometry) =
-                    self.required(&format!("{drive_field}.geometry"), drive.geometry.as_ref())?;
-                (
-                    unit,
+                let cdrom = drive.drive_type == Some(v1::DriveType::AtapiCdrom);
+                if cdrom && drive.geometry.is_some() {
+                    return Err(self.error(&drive_field, "CD-ROM does not accept a CHS geometry"));
+                }
+                let drive_kind = if cdrom {
+                    DriveKind::AtapiCdrom
+                } else {
+                    let v1::Geometry::Chs(geometry) =
+                        self.required(&format!("{drive_field}.geometry"), drive.geometry.as_ref())?;
                     DriveKind::HardDisk {
                         geometry: assembly::HardDiskGeometry {
                             cylinders: self.required(
@@ -846,7 +864,11 @@ impl<R: ImageReader> Context<'_, R> {
                             )?,
                             bytes_per_sector: 512,
                         },
-                    },
+                    }
+                };
+                (
+                    unit,
+                    drive_kind,
                     format!(
                         "{field}.drives[channel={}]",
                         if unit == 0 { "master" } else { "slave" }
@@ -863,6 +885,9 @@ impl<R: ImageReader> Context<'_, R> {
                         v1::DriveType::Hd12 => assembly::descriptors::FloppyType::HD_1_2.geometry,
                         v1::DriveType::Dd720 => assembly::descriptors::FloppyType::DD_720K.geometry,
                         v1::DriveType::Dd360 => assembly::descriptors::FloppyType::DD_360K.geometry,
+                        v1::DriveType::AtapiCdrom => {
+                            return Err(self.error(&drive_field, "CD-ROM requires an IDE card"))
+                        }
                     };
                 (
                     unit,
@@ -879,6 +904,102 @@ impl<R: ImageReader> Context<'_, R> {
                 field: drive_field.clone(),
                 label,
             });
+            if drive_kind == DriveKind::AtapiCdrom {
+                if drive.write.is_some_and(|w| w != v1::WriteMode::ReadOnly)
+                    || drive.journal.is_some()
+                    || drive.keep_generations.is_some()
+                {
+                    return Err(self.error(
+                        &drive_field,
+                        "CD-ROM media must be readonly without a journal",
+                    ));
+                }
+                let mut entries = Vec::new();
+                let mut sources: Vec<_> = drive
+                    .media
+                    .iter()
+                    .flatten()
+                    .map(|m| {
+                        (
+                            m.image.as_str(),
+                            m.sha256.as_ref(),
+                            m.write,
+                            m.journal.is_some() || m.keep_generations.is_some(),
+                        )
+                    })
+                    .collect();
+                if let Some(image) = &drive.image {
+                    if drive.media.is_some() {
+                        return Err(
+                            self.error(&drive_field, "image and media are mutually exclusive")
+                        );
+                    }
+                    sources.push((image, drive.sha256.as_ref(), drive.write, false));
+                } else if drive.sha256.is_some() {
+                    return Err(self.error(&drive_field, "sha256 requires image"));
+                }
+                for (index, (image, pin, write, journal)) in sources.into_iter().enumerate() {
+                    if journal || write.is_some_and(|w| w != v1::WriteMode::ReadOnly) {
+                        return Err(self.error(
+                            &drive_field,
+                            "CD-ROM media must be readonly without a journal",
+                        ));
+                    }
+                    let field = if drive.image.is_some() {
+                        drive_field.clone()
+                    } else {
+                        format!("{drive_field}.media[{index}]")
+                    };
+                    let (source, digest) = if self.metadata {
+                        (
+                            ImageSource::File(
+                                self.origins.image_path(&format!("{field}.image"), image),
+                            ),
+                            pin.map(metadata_pin),
+                        )
+                    } else {
+                        let (bytes, digest) = self.image(
+                            &format!("{field}.image"),
+                            Some(image),
+                            pin,
+                            &format!("{field}.sha256"),
+                            false,
+                        )?;
+                        drive_kind
+                            .check_image_len(drives.len(), bytes.len() as u64)
+                            .map_err(|e| self.validation_error(e))?;
+                        (ImageSource::Inline(bytes), Some(digest))
+                    };
+                    entries.push(assembly::FloppyMedium {
+                        image: source,
+                        expected_sha256: digest,
+                        write: assembly::WriteMode::ReadOnly,
+                        name: Path::new(image)
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    });
+                }
+                let empty = drive.empty.unwrap_or(entries.is_empty());
+                if entries.is_empty() && !empty {
+                    return Err(self.error(&drive_field, "empty=false requires an image"));
+                }
+                drives.push(DriveConfig {
+                    media: Some(assembly::FloppyMediaList {
+                        entries,
+                        empty,
+                        inserted: 0,
+                    }),
+                    controller: device.id,
+                    unit,
+                    kind: drive_kind,
+                    image: ImageSource::Blank { size: 0 },
+                    expected_sha256: None,
+                    write: assembly::WriteMode::ReadOnly,
+                });
+                continue;
+            }
             if drive.media.is_some() || drive.empty.is_some() {
                 if kind == v1::CardKind::Ide
                     || drive.image.is_some()

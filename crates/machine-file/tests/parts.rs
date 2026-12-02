@@ -642,6 +642,7 @@ fn repository_machine_cpu_regions_cover_the_full_firmware_board_space() {
             "generic-386-games.toml",
             "generic-386-ide.toml",
             "generic-386-seabios.toml",
+            "generic-486-cdrom.toml",
             "generic-486-freedos.toml",
             "generic-486-games.toml",
             "generic-486-ide.toml",
@@ -785,7 +786,7 @@ fn repository_machine_cpu_regions_cover_the_full_firmware_board_space() {
         }
     }
     assert_eq!(
-        checked, 17,
+        checked, 18,
         "every machine file and both preset BIOS variants"
     );
 }

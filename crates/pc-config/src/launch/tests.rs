@@ -924,3 +924,89 @@ fn a_launch_selects_a_kept_disk_without_reordering_its_catalogue() {
         .contains("unsupported initial selection"));
     assert!(lower(&launch, &content, Default::default()).is_err());
 }
+
+#[test]
+fn readonly_optical_catalogue_lowers_without_reading_iso_and_preserves_identity() {
+    let Some((mut launch, blobs)) = fixture("image") else {
+        return;
+    };
+    let card: toml::Table = "kind='ide'\nid='ide-secondary'\nport=368\n[[drives]]\nchannel='master'\ntype='atapi-cdrom'\n".parse().unwrap();
+    launch
+        .config
+        .machine
+        .insert("card".into(), vec![toml::Value::Table(card)].into());
+    for medium in &mut launch.config.media {
+        medium.policy = Policy::Readonly;
+        medium.name = Some(format!("{}.iso", medium.id));
+        medium.geometry = image::Geometry {
+            cylinders: 180,
+            heads: 1,
+            sectors: 1,
+            sector_bytes: 2048,
+        };
+    }
+    let mut slot = launch.config.slots[0].clone();
+    slot.controller = "ide-secondary".into();
+    slot.catalogue_mode = true;
+    slot.catalogue = vec!["a".into(), "b".into()];
+    slot.inserted = Some("a".into());
+    launch.config.slots = vec![slot];
+    launch.records.clear();
+    let options = assembly::AssemblyOptions::default();
+    check(&launch, options).unwrap();
+    let content = Counting::new(blobs.iter().map(Vec::as_slice));
+    let lowered = lower(&launch, &content, options).unwrap();
+    let drive = &lowered.machine.drives[0];
+    assert_eq!(drive.controller, assembly::DeviceId::IdeSecondary);
+    assert_eq!(drive.kind, assembly::DriveKind::AtapiCdrom);
+    assert_eq!(drive.write, assembly::WriteMode::ReadOnly);
+    let media = drive.media.as_ref().unwrap();
+    assert_eq!(media.entries.len(), 2);
+    assert_eq!(
+        media.entries[0].expected_sha256,
+        Some(Digest::of(&blobs[1]).sha256())
+    );
+    assert!(!content
+        .opened()
+        .iter()
+        .any(|(hash, _)| hash == &Digest::of(&blobs[1]).sha256()));
+    launch.config.media[0].policy = Policy::Volatile;
+    assert!(check(&launch, options).is_err());
+}
+
+#[test]
+fn review_prepare_optical_package_catalogue_defaults_to_readonly() {
+    use unemu_core_api::{BindingItem, BindingKind, BindingUse};
+    let Some((mut launch, blobs)) = fixture("image") else {
+        return;
+    };
+    let card: toml::Table = "kind='ide'\nid='ide-secondary'\nport=368\n[[drives]]\nchannel='master'\ntype='atapi-cdrom'\nmedia=[{use='discs',medium='first'},{use='discs',medium='second'}]\n".parse().unwrap();
+    launch
+        .config
+        .machine
+        .insert("card".into(), vec![toml::Value::Table(card)].into());
+    launch.config.media.clear();
+    launch.config.slots.clear();
+    launch.records.clear();
+    launch
+        .content
+        .retain(|row| row.digest != Digest::of(&blobs[1]) && row.digest != Digest::of(&blobs[2]));
+    let uses = [BindingUse::new(
+        "discs",
+        "opaque:discs",
+        vec![
+            BindingItem::new("first", BindingKind::Medium, 8192, [0x11; 32]),
+            BindingItem::new("second", BindingKind::Medium, 8192, [0x11; 32]),
+        ],
+    )];
+    let prepared = prepare(&encode(&launch).unwrap(), &uses).unwrap();
+    assert_eq!(prepared.config.media.len(), 2);
+    assert!(prepared
+        .config
+        .media
+        .iter()
+        .all(|m| m.policy == Policy::Readonly));
+    assert_eq!(prepared.config.slots[0].catalogue.len(), 2);
+    assert!(prepared.records.is_empty());
+    check(&prepared, Default::default()).unwrap();
+}

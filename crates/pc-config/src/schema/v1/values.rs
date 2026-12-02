@@ -178,11 +178,10 @@ named_values! {
 }
 
 named_values! {
-    /// Implemented floppy geometry spellings.
+    /// Implemented floppy geometries and the removable ATAPI CD-ROM.
     DriveType, "drive type" {
-        Hd144 => assembly::descriptors::FloppyType::HD_1_44.name, Hd12 => assembly::descriptors::FloppyType::HD_1_2.name, Dd720 => assembly::descriptors::FloppyType::DD_720K.name, Dd360 => assembly::descriptors::FloppyType::DD_360K.name,
-    } reserved { "2.88M" => "needs a 2.88 MB floppy geometry model",
-        "atapi-cdrom" => "needs an ATAPI CD-ROM device model" }
+        Hd144 => assembly::descriptors::FloppyType::HD_1_44.name, Hd12 => assembly::descriptors::FloppyType::HD_1_2.name, Dd720 => assembly::descriptors::FloppyType::DD_720K.name, Dd360 => assembly::descriptors::FloppyType::DD_360K.name, AtapiCdrom => "atapi-cdrom",
+    } reserved { "2.88M" => "needs a 2.88 MB floppy geometry model" }
 }
 
 named_values! {

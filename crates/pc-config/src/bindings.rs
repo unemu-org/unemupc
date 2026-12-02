@@ -460,7 +460,8 @@ fn plan_with_prefix(
                     base: None,
                     offset: None,
                     drive_kind: Some(kind),
-                    readonly: drive.write == Some(WriteMode::ReadOnly),
+                    readonly: drive.write == Some(WriteMode::ReadOnly)
+                        || (kind == assembly::DriveKind::AtapiCdrom && drive.write.is_none()),
                 });
             }
             if let Some(selector) = &drive.inserted {
@@ -489,17 +490,21 @@ fn plan_with_prefix(
                     base: None,
                     offset: None,
                     drive_kind: Some(kind),
-                    readonly: drive.write == Some(WriteMode::ReadOnly),
+                    readonly: drive.write == Some(WriteMode::ReadOnly)
+                        || (kind == assembly::DriveKind::AtapiCdrom && drive.write.is_none()),
                 });
             }
             for (k, medium) in drive.media.iter().flatten().enumerate() {
                 let Some(use_id) = &medium.use_id else {
                     continue;
                 };
-                if card.kind != Some(CardKind::Fdc765) {
+                if card.kind != Some(CardKind::Fdc765)
+                    && !(card.kind == Some(CardKind::Ide)
+                        && kind == assembly::DriveKind::AtapiCdrom)
+                {
                     return Err(error(
                         &field,
-                        "media catalogue requires a floppy controller".into(),
+                        "media catalogue requires a floppy or ATAPI controller".into(),
                     ));
                 }
                 let id = format!("{field}.media[{k}]");
@@ -519,7 +524,8 @@ fn plan_with_prefix(
                     base: None,
                     offset: None,
                     drive_kind: Some(kind),
-                    readonly: medium.write == Some(WriteMode::ReadOnly),
+                    readonly: medium.write == Some(WriteMode::ReadOnly)
+                        || (kind == assembly::DriveKind::AtapiCdrom && medium.write.is_none()),
                 });
             }
         }
@@ -573,6 +579,9 @@ fn plan_with_prefix(
 fn drive_kind(card: &Card, drive: &Drive) -> Result<assembly::DriveKind, String> {
     match card.kind {
         Some(CardKind::Ide) => {
+            if drive.drive_type == Some(DriveType::AtapiCdrom) {
+                return Ok(assembly::DriveKind::AtapiCdrom);
+            }
             let Some(Geometry::Chs(chs)) = &drive.geometry else {
                 return Err("explicit IDE geometry is required".into());
             };
@@ -603,6 +612,7 @@ fn drive_kind(card: &Card, drive: &Drive) -> Result<assembly::DriveKind, String>
                 Some(DriveType::Hd12) => F::HD_1_2.geometry,
                 Some(DriveType::Dd720) => F::DD_720K.geometry,
                 Some(DriveType::Dd360) => F::DD_360K.geometry,
+                Some(DriveType::AtapiCdrom) => return Err("CD-ROM requires IDE".into()),
                 None => return Err("floppy type is required".into()),
             };
             Ok(assembly::DriveKind::Floppy { geometry })

@@ -4090,7 +4090,10 @@ mod tests {
         config.devices.push(
             DeviceConfig::new(DeviceId::Ide, DeviceKind::Ide(cfg), cfg.port_windows()).with_irq(15),
         );
-        assert_eq!(config.validate_host().unwrap_err().to_string(), "only one IDE channel is supported: DeviceId::Ide identifies one role, not separate primary and secondary instances");
+        assert_eq!(
+            config.validate_host().unwrap_err().to_string(),
+            "an IDE channel role can only be configured once"
+        );
     }
 }
 
@@ -4216,3 +4219,101 @@ fn build_fdc_drives(
 
 #[path = "image_source_tests.rs"]
 mod image_source_tests;
+
+#[cfg(test)]
+mod optical_reader_tests {
+    use super::*;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[test]
+    fn review_file_iso_mount_retains_sector_reader_and_verifies_last_byte() {
+        let temp = crate::test_support::TempDir::new("optical-reader");
+        let path = temp.path().join("disc.iso");
+        let size = std::env::var("UNEMU_TEST_ISO_MIB")
+            .ok()
+            .map(|s| s.parse::<u64>().unwrap())
+            .unwrap_or(2)
+            * 1024
+            * 1024;
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        file.seek(SeekFrom::Start(size - 1)).unwrap();
+        file.write_all(&[0x5A]).unwrap();
+        drop(file);
+        let mut file = std::fs::File::open(&path).unwrap();
+        let mut hash = Sha256::new();
+        let mut buf = [0; 65536];
+        loop {
+            let n = file.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        let digest: [u8; 32] = hash.finalize().into();
+        let mut config = assembly::at_boot(vec![0xF4]);
+        let ide = IdeCfg {
+            model: AtaControllerModel::Ata,
+            base: 0x170,
+            control: 0x376,
+        };
+        config.devices.push(
+            DeviceConfig::new(
+                DeviceId::IdeSecondary,
+                DeviceKind::Ide(ide),
+                ide.port_windows(),
+            )
+            .with_irq(15),
+        );
+        config.drives.push(DriveConfig {
+            controller: DeviceId::IdeSecondary,
+            unit: 0,
+            kind: DriveKind::AtapiCdrom,
+            image: ImageSource::Blank { size: 0 },
+            expected_sha256: None,
+            write: WriteMode::ReadOnly,
+            media: Some(FloppyMediaList {
+                entries: vec![FloppyMedium {
+                    name: "disc.iso".into(),
+                    image: ImageSource::File(path.clone()),
+                    expected_sha256: Some(digest),
+                    write: WriteMode::ReadOnly,
+                }],
+                empty: true,
+                inserted: 0,
+            }),
+        });
+        let before = journal_files::hash_passes();
+        let mut machine = assemble(&config).unwrap();
+        assert_eq!(
+            journal_files::hash_passes() - before,
+            1,
+            "file ISO is hashed once, not again during mounting"
+        );
+        let cd = machine.cdrom(DeviceId::IdeSecondary).unwrap();
+        assert_eq!(cd.inserted(), None);
+        let disc = cd.catalogue().next().unwrap();
+        assert_eq!(disc.sha256(), digest);
+        assert_eq!(
+            disc.read_cooked((size / 2048 - 1) as u32).unwrap()[2047],
+            0x5A
+        );
+        let (resolved, _) = resolve_file_sources(&config, AssemblyOptions::default()).unwrap();
+        assert!(
+            matches!(
+                resolved.drives[0].media.as_ref().unwrap().entries[0].image,
+                ImageSource::File(_)
+            ),
+            "ISO must remain a file-backed sector source, including in an empty tray"
+        );
+        drop(machine);
+        drop(resolved);
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.seek(SeekFrom::Start(size - 1)).unwrap();
+        file.write_all(&[0xA5]).unwrap();
+        assert!(
+            assemble(&config).is_err(),
+            "the full hash must detect a changed final byte"
+        );
+    }
+}

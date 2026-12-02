@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+schema = 1
+extends = "generic-486-ide.toml"
+name = "generic-486-cdrom"
+description = "Intel486 ISA board with FreeDOS, IDE C: and an empty secondary-master ATAPI CD-ROM"
+
+[[card]]
+id = "ide-secondary"
+kind = "ide"
+port = 0x170
+irq = 15
+
+[[card.drives]]
+channel = "master"
+type = "atapi-cdrom"
