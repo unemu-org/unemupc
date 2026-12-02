@@ -16,10 +16,10 @@ fn second(meter: &mut RateMeter, from: Duration, percent: u128, changed: impl Fn
         if frame > 0 && changed(frame) {
             picture += 1;
         }
+        meter.presented(Some(picture));
         meter.observe(Sample {
             elapsed,
             ticks: (virtual_ticks(elapsed, PIT) * percent / 100) as u64,
-            picture: Some(picture),
         });
     }
 }
@@ -74,18 +74,66 @@ fn fps_counts_only_frames_whose_picture_changed() {
 }
 
 #[test]
+fn publications_without_presentation_report_zero_fps() {
+    let mut meter = RateMeter::new(PIT);
+    for seconds in 0..=1 {
+        let elapsed = Duration::from_secs(seconds);
+        meter.observe(Sample {
+            elapsed,
+            ticks: virtual_ticks(elapsed, PIT) as u64,
+        });
+    }
+    assert_eq!(meter.reading().map(|reading| reading.fps), Some(0));
+}
+
+#[test]
+fn counts_every_presented_change_between_status_publications() {
+    let mut meter = RateMeter::new(PIT);
+    meter.presented(Some(0));
+    meter.observe(Sample {
+        elapsed: Duration::ZERO,
+        ticks: 0,
+    });
+    for serial in [1, 1, 2, 3, 3] {
+        meter.presented(Some(serial));
+    }
+    meter.observe(Sample {
+        elapsed: Duration::from_secs(1),
+        ticks: virtual_ticks(Duration::from_secs(1), PIT) as u64,
+    });
+    assert_eq!(meter.reading().map(|reading| reading.fps), Some(3));
+}
+
+#[test]
 fn no_reading_before_the_first_full_window() {
     let mut meter = RateMeter::new(PIT);
     assert_eq!(meter.reading(), None);
     for millis in [0u64, 500, 999] {
         let elapsed = Duration::from_millis(millis);
+        meter.presented(Some(millis));
         meter.observe(Sample {
             elapsed,
             ticks: virtual_ticks(elapsed, PIT) as u64,
-            picture: Some(millis),
         });
         assert_eq!(meter.reading(), None, "at {millis} ms");
     }
+}
+
+#[test]
+fn reset_preserves_the_presented_picture_across_the_first_snapshot() {
+    let mut meter = RateMeter::new(PIT);
+    meter.presented(Some(7));
+    meter.reset();
+    meter.observe(Sample {
+        elapsed: Duration::ZERO,
+        ticks: 0,
+    });
+    meter.presented(Some(7));
+    meter.observe(Sample {
+        elapsed: Duration::from_secs(1),
+        ticks: virtual_ticks(Duration::from_secs(1), PIT) as u64,
+    });
+    assert_eq!(meter.reading().map(|reading| reading.fps), Some(0));
 }
 
 #[test]
@@ -103,10 +151,10 @@ fn reset_forgets_the_reading_and_the_paused_interval() {
     for frame in 0..=60 {
         let elapsed = resumed + Duration::from_nanos(frame * 1_000_000_000 / 60);
         picture += 1;
+        meter.presented(Some(picture));
         meter.observe(Sample {
             elapsed,
             ticks: (virtual_ticks(elapsed, PIT) - stood) as u64,
-            picture: Some(picture),
         });
         if frame < 60 {
             assert_eq!(meter.reading(), None, "frame {frame}");
@@ -135,10 +183,10 @@ fn the_next_window_starts_where_the_last_one_closed() {
         if frame % 2 == 0 {
             picture += 1;
         }
+        meter.presented(Some(picture));
         meter.observe(Sample {
             elapsed,
             ticks: (base + virtual_ticks(elapsed - start, PIT) / 2) as u64,
-            picture: Some(picture),
         });
         if frame < 60 {
             assert_eq!(meter.reading(), first, "frame {frame}");

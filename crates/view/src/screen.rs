@@ -24,6 +24,24 @@ pub fn apply_update(cache: &mut Option<Picture>, update: PictureUpdate) -> bool 
     }
 }
 
+/// A timeline Keep never requests a redraw, even before the first paint.
+/// Platform exposure and resize requests can still paint the cached picture.
+pub fn apply_presentation(
+    cache: &mut Option<Picture>,
+    painted: &mut Option<Shown>,
+    update: PictureUpdate,
+    width: u32,
+    height: u32,
+) -> bool {
+    if matches!(update, PictureUpdate::Keep) {
+        return false;
+    }
+    if apply_update(cache, update) {
+        *painted = None;
+    }
+    needs_paint(*painted, cache.as_ref(), width, height)
+}
+
 pub fn geometry(picture: &Picture, width: u32, height: u32) -> Option<ScreenLayout> {
     layout(
         &machine_view::Picture {
@@ -162,6 +180,57 @@ mod tests {
             serial: 0,
             visible: FrameArea::new(0, 0, 2, 2),
         }
+    }
+
+    #[test]
+    fn timeline_keep_never_redraws_and_replace_or_clear_only_redraws_changes() {
+        let mut cache = None;
+        let mut painted = None;
+        assert!(!apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Keep,
+            2,
+            2
+        ));
+        let first = picture();
+        assert!(apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Replace(first.clone()),
+            2,
+            2
+        ));
+        painted = Some(Shown::new(cache.as_ref(), 2, 2));
+        assert!(!apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Replace(first),
+            2,
+            2
+        ));
+        assert!(!apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Keep,
+            2,
+            2
+        ));
+        assert!(apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Clear,
+            2,
+            2
+        ));
+        painted = Some(Shown::new(None, 2, 2));
+        assert!(!apply_presentation(
+            &mut cache,
+            &mut painted,
+            PictureUpdate::Clear,
+            2,
+            2
+        ));
     }
 
     #[test]

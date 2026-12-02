@@ -72,12 +72,23 @@ loader, including resolved names and firmware warnings, then calls
 `LoadedMachine::assemble` and wraps `PcMachine` as `dyn Machine`. Construction,
 `Session`, audio production, pacing, core calls and finish all live on the
 named emulation thread. The winit thread forwards `SessionCommand`s and
-handles proxy user events by taking the latest owned snapshot and picture.
-It never advances the session or reads the machine; `about_to_wait` only
-retries taking a publication before sleeping, with no pacing deadline.
+handles proxy user events by taking owned status snapshots and diagnostics.
+It never advances the session or reads the machine. Picture selection uses
+the independent frame timeline: cores advertising frame stops publish each
+completed guest frame with its paced host instant plus a fixed **40 ms**
+presentation latency. The window selects the newest due picture through
+`take_picture_at`, retaining future frames. Winit's monitor refresh rate
+(60 Hz fallback) drives epoch-anchored refresh ticks; `ControlFlow::WaitUntil`
+waits for the earlier of the next tick and the next picture deadline. Proxy
+wakes also retry selection, so late pictures and Clear operations are handled
+promptly. Keep requests no redraw, and unchanged pictures retain the displayed
+buffer. Paused, occluded and halted windows sleep without refresh polling once
+pending pictures are drained. Cores without frame stops, unlimited speed and
+held fast-forward use the API's immediate latest-picture fallback.
 Pictures use Keep/Replace/Clear semantics, so a load before the first picture
 also clears the window. The title's speed meter reads published virtual ticks,
-host elapsed time, effective speed and picture serials. Shutdown joins the
+host elapsed time and effective speed; FPS counts changed pictures only after
+successful window presentation. Shutdown joins the
 worker and reports its errors, panics and finish diagnostics.
 
 The contract is external. `scripts/crate-boundaries.sh` checks every declared

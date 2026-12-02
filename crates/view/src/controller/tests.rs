@@ -598,6 +598,84 @@ fn state_replies_own_bytes_and_load_restores_tick_and_picture_state() {
 }
 
 #[test]
+fn timeline_survives_status_reads_and_load_clears_in_all_presentation_modes() {
+    use machine_view::threaded::PictureUpdate;
+    fn select(
+        c: &Controller,
+        wakes: &Receiver<()>,
+        now: Duration,
+    ) -> machine_view::presentation::Presentation {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(presentation) = c.take_picture_at(now) {
+                return presentation;
+            }
+            wakes
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .unwrap();
+        }
+    }
+    for (features, speed, fast_forward) in [
+        ("", Speed::Normal, false),
+        ("frame-stops", Speed::Normal, false),
+        ("frame-stops", Speed::Unlimited, false),
+        ("frame-stops", Speed::Normal, true),
+    ] {
+        let (mut c, _, wakes) = controller(&format!("{features}\nat 100 halt"), speed);
+        let initial = c
+            .threaded()
+            .request(SessionCommand::SaveState)
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        c.send(SessionCommand::FastForward(fast_forward));
+        c.occlude(false);
+        wait_for(&mut c, &wakes, |snapshot| snapshot.halted);
+        assert!(!c.presentation_active());
+        let between_ticks = crate::refresh::plan(
+            Duration::from_millis(70),
+            crate::refresh::period(Some(60_000)),
+            Duration::from_millis(83),
+            None,
+            false,
+        );
+        let immediate = select(&c, &wakes, between_ticks.select_at);
+        if features == "frame-stops" && speed != Speed::Unlimited && !fast_forward {
+            assert_eq!(immediate.picture, PictureUpdate::Keep);
+            assert!(immediate.next_due.is_some());
+        } else {
+            assert!(matches!(immediate.picture, PictureUpdate::Replace(_)));
+        }
+        assert!(matches!(
+            if immediate.next_due.is_some() {
+                select(&c, &wakes, Duration::MAX).picture
+            } else {
+                immediate.picture
+            },
+            PictureUpdate::Replace(_)
+        ));
+        let empty = select(&c, &wakes, Duration::MAX);
+        assert_eq!(empty.picture, PictureUpdate::Keep);
+        assert_eq!(empty.next_due, None);
+        c.occlude(true);
+        c.threaded()
+            .request(|reply| SessionCommand::LoadState(initial, reply))
+            .unwrap()
+            .recv()
+            .unwrap()
+            .unwrap();
+        wait_for(&mut c, &wakes, |snapshot| {
+            snapshot.ticks == Ticks(0) && snapshot.occluded
+        });
+        let loaded = select(&c, &wakes, between_ticks.select_at);
+        assert_eq!(loaded.picture, PictureUpdate::Clear);
+        assert_eq!(loaded.next_due, None);
+        c.close(&mut Vec::new()).unwrap();
+    }
+}
+
+#[test]
 fn published_counters_drive_rates_and_speed_pause_occlusion_reset_them() {
     let (mut c, _, _) = controller("", Speed::Normal);
     let mut sample = c.snapshot.clone();
@@ -605,7 +683,7 @@ fn published_counters_drive_rates_and_speed_pause_occlusion_reset_them() {
     for frame in 0..=60 {
         sample.elapsed = Duration::from_nanos((frame * 1_000_000_000u64).div_ceil(60));
         sample.ticks = Ticks(frame * 100);
-        c.picture_serial = Some(frame * 18 / 60);
+        c.presented(Some(frame * 18 / 60));
         c.observe(&sample);
     }
     assert_eq!(c.window_title("game"), "game — 100% · 18 fps");
@@ -804,6 +882,9 @@ fn app_focus_return_resends_stationary_pointer_and_allows_recapture() {
         let (controller, trace, _) =
             controller(if absolute { "# absolute" } else { "" }, Speed::Normal);
         let mut app = crate::App {
+            next_refresh: Duration::ZERO,
+            next_picture: None,
+            check_picture: true,
             picture: None,
             captured: false,
             pointer_position: None,

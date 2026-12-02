@@ -6,6 +6,7 @@
 use crate::meter::{RateMeter, Sample};
 use machine_view::{
     pacing::Speed,
+    presentation::Presentation,
     threaded::{SessionCommand, SessionSnapshot, SessionUpdate, ThreadError},
     Session, ThreadedSession,
 };
@@ -14,6 +15,7 @@ use std::{
     error::Error,
     io::Write,
     sync::mpsc::{Receiver, TryRecvError},
+    time::Duration,
 };
 use unemu_core_api::ResetKind;
 use winit::{
@@ -76,7 +78,6 @@ pub struct Controller {
     pointer_release: Option<Receiver<std::result::Result<SessionSnapshot, ThreadError>>>,
     meter: RateMeter,
     metered: Speed,
-    picture_serial: Option<u64>,
 }
 
 impl Controller {
@@ -90,7 +91,6 @@ impl Controller {
         Ok(Self {
             meter: RateMeter::new(snapshot.clock),
             metered: snapshot.effective_speed,
-            picture_serial: None,
             capture_requested: snapshot.pointer_captured,
             snapshot,
             session: Some(session),
@@ -181,13 +181,6 @@ impl Controller {
         let update = self.threaded().take_update();
         if let Some(update) = &update {
             write!(warnings, "{}", update.warnings)?;
-            match &update.picture {
-                machine_view::threaded::PictureUpdate::Keep => {}
-                machine_view::threaded::PictureUpdate::Replace(picture) => {
-                    self.picture_serial = Some(picture.serial)
-                }
-                machine_view::threaded::PictureUpdate::Clear => self.picture_serial = None,
-            }
             self.observe(&update.snapshot);
         }
         if let Some(error) = self.snapshot.error.clone().or(self.transport_error.take()) {
@@ -196,6 +189,22 @@ impl Controller {
         }
         self.poll_replies(warnings)?;
         Ok(update)
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.threaded().elapsed()
+    }
+
+    pub fn take_picture_at(&self, now: Duration) -> Option<Presentation> {
+        self.threaded().take_picture_at(now)
+    }
+
+    pub fn presentation_active(&self) -> bool {
+        self.snapshot.running && !self.paused && !self.snapshot.paused && !self.snapshot.occluded
+    }
+
+    pub fn presented(&mut self, serial: Option<u64>) {
+        self.meter.presented(serial);
     }
 
     fn observe(&mut self, snapshot: &SessionSnapshot) {
@@ -224,7 +233,6 @@ impl Controller {
             self.meter.observe(Sample {
                 elapsed: snapshot.elapsed,
                 ticks: snapshot.ticks.0,
-                picture: self.picture_serial,
             });
         }
         self.snapshot = snapshot.clone();

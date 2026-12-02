@@ -5,6 +5,7 @@
 mod args;
 mod controller;
 mod meter;
+mod refresh;
 mod screen;
 
 use args::Args;
@@ -13,12 +14,16 @@ use machine_view::{
     threaded::{PublishedPicture, SessionCommand},
     Session,
 };
-use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use std::{
+    num::NonZeroU32,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
     event::{DeviceEvent, DeviceId, WindowEvent},
-    event_loop::{ActiveEventLoop, EventLoop},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::PhysicalKey,
     window::{CursorGrabMode, Window, WindowId},
 };
@@ -41,10 +46,13 @@ struct App {
     surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
     failure: Option<String>,
     cursor: Option<(f32, f32)>,
-    /// What the last paint put in the window. Publications repaint only when it
+    /// What the last paint put in the window. Timeline selections repaint only when it
     /// changed ([`screen::needs_paint`]); a redraw the platform asks for
     /// (exposure, resize) always paints.
     painted: Option<screen::Shown>,
+    next_refresh: Duration,
+    next_picture: Option<Duration>,
+    check_picture: bool,
 }
 
 impl App {
@@ -160,6 +168,8 @@ impl App {
             .present()
             .map_err(|e| anyhow::anyhow!("present: {e}"))?;
         self.painted = Some(screen::Shown::new(picture, size.width, size.height));
+        self.controller
+            .presented(picture.map(|picture| picture.serial));
         Ok(())
     }
 }
@@ -280,30 +290,77 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        if let Some(update) = update {
-            if screen::apply_update(&mut self.picture, update.picture) {
-                self.painted = None;
-            }
+        if update.is_some() {
+            // Status is independent of the timeline: the legacy picture can
+            // already be newer than the one the display is due to show.
             if let Err(error) = self.sync_capture() {
                 self.fail(error, event_loop);
                 return;
             }
             self.pointer();
-            if let Some(window) = &self.window {
-                let size = window.inner_size();
-                if screen::needs_paint(self.painted, self.picture.as_ref(), size.width, size.height)
-                {
-                    window.request_redraw();
-                }
-            }
         }
+        self.check_picture = true;
         self.update_title();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // A publication can briefly hold the slot while a wake is handled.
-        // Retry before sleeping without choosing any emulation deadline.
-        self.user_event(event_loop, UserEvent::SessionUpdate);
+        if event_loop.exiting() {
+            return;
+        }
+        // A proxy wake can race a publication lock. Retry status before
+        // sleeping; picture selection below has its own refresh retry.
+        match self.controller.take_update(&mut std::io::stderr()) {
+            Ok(Some(_)) => self.check_picture = true,
+            Ok(None) => {}
+            Err(error) => {
+                self.fail(error, event_loop);
+                return;
+            }
+        }
+        let period = refresh::period(self.window.as_ref().and_then(|window| {
+            window
+                .current_monitor()
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+        }));
+        let now = self.controller.elapsed();
+        let active = self.window.is_some() && self.controller.presentation_active();
+        let plan = refresh::plan(now, period, self.next_refresh, self.next_picture, active);
+        self.next_refresh = plan.next_refresh;
+        if self.check_picture || plan.select {
+            self.check_picture = false;
+            if let Some(presentation) = self.controller.take_picture_at(plan.select_at) {
+                self.next_picture = presentation.next_due;
+                let size = self
+                    .window
+                    .as_ref()
+                    .map(|window| window.inner_size())
+                    .unwrap_or_default();
+                let redraw = screen::apply_presentation(
+                    &mut self.picture,
+                    &mut self.painted,
+                    presentation.picture,
+                    size.width,
+                    size.height,
+                );
+                self.pointer();
+                if redraw {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            } else {
+                self.next_picture = Some(self.next_refresh);
+            }
+        }
+        if let Err(error) = self.sync_capture() {
+            self.fail(error, event_loop);
+            return;
+        }
+        self.update_title();
+        let plan = refresh::plan(now, period, self.next_refresh, self.next_picture, active);
+        event_loop.set_control_flow(plan.wake.map_or(ControlFlow::Wait, |wake| {
+            ControlFlow::WaitUntil(Instant::now() + wake.saturating_sub(self.controller.elapsed()))
+        }));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -436,6 +493,9 @@ fn run(args: Args) -> anyhow::Result<()> {
         failure: None,
         cursor: None,
         painted: None,
+        next_refresh: Duration::ZERO,
+        next_picture: None,
+        check_picture: true,
     };
     let result = event_loop.run_app(&mut app);
     let finished = app.controller.close(&mut std::io::stderr());

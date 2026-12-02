@@ -155,9 +155,20 @@ both through `pkg-config` and `alsa-lib`.
 Emulation runs on its own thread through `machine-view::ThreadedSession`.
 The machine and session are constructed there; that thread owns pacing,
 audio and finish. The window forwards input and operations as commands and
-presents the latest picture on a winit proxy user event. Window work never
-advances the session. Slow presentation replaces pending pictures instead
-of queuing frames; warnings accumulate until read. A load with no completed
+presents the newest due picture from the independent frame timeline. Cores
+advertising frame stops publish every completed guest frame with a host
+presentation instant derived from pacing and speed, plus **40 ms** latency.
+The window uses its monitor's refresh rate from winit (60 Hz fallback) and
+waits for the earlier of the next refresh tick and the next picture deadline.
+It selects through the non-blocking `take_picture_at` API and redraws only
+when the picture changes; Keep retains the displayed buffer. The bounded
+timeline retains future frames and can skip intermediate frames if the host
+falls behind. Cores without frame stops, unlimited speed and held fast-forward
+retain immediate latest-picture presentation. Proxy user events still handle
+status, errors, warnings, title changes and immediate picture operations.
+Paused, occluded and halted windows do not poll at the refresh rate once
+pending pictures are drained. Window work never advances the session;
+warnings accumulate until read. A load with no completed
 picture clears the window. Worker errors and panics use the error path and
 a failing exit code, including when close arrives before their user event.
 Host scheduling can change the virtual boundary at which live input arrives;
@@ -184,7 +195,8 @@ doom-486-local — unlimited · 214% · 31 fps
   number therefore says nothing about how busy the guest is.
 - **fps**: presented frames whose picture changed since the previous
   presented frame, per host second: the guest's redraw rate, at most the
-  window's 60 Hz paint rate. A still screen reads `0 fps`.
+  monitor's refresh rate. Only successful presentations count, including
+  changes between status publications. A still screen reads `0 fps`.
 
 Pausing shows `— paused` and no numbers. Each of these clears the numbers,
 and the title then shows only the name and speed label until a full second

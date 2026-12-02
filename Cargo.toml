@@ -38,8 +38,8 @@ publish = false
 gdbstub = { version = "=0.7.10", default-features = false, features = ["std"] }
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "intel"] }
 unemupc = { path = "crates/unemupc", version = "0.0.5" }
-machine-view = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "d98cd448fb2b8accce518611ecd3e03d4cd21d3b" }
-unemu-test-core = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "d98cd448fb2b8accce518611ecd3e03d4cd21d3b" }
+machine-view = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "5d36854ce6d9474adba6fd36b86dca28c0a3b05b" }
+unemu-test-core = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "5d36854ce6d9474adba6fd36b86dca28c0a3b05b" }
 winit = "0.30"
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 # The viewer's macOS window colour space, at the version machine-view already uses.

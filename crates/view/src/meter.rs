@@ -5,13 +5,14 @@
 //! § Viewing a machine.
 //!
 //! Host durations and counters come from the emulation thread's publications;
-//! the meter describes the machine and never drives it.
+//! picture changes are counted only after the window presents successfully.
+//! The meter describes the machine and never drives it.
 
 use machine_view::pacing::virtual_ticks;
 use std::{fmt, time::Duration};
 use unemu_core_api::Rate;
 
-/// The machine's counters at one presented frame.
+/// The machine's counters at one publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     /// Host time since the session started.
@@ -20,9 +21,6 @@ pub struct Sample {
     /// halted waiting for an interrupt still passes on this clock, so it
     /// counts as kept time.
     pub ticks: u64,
-    /// The serial of the presented picture, which changes only when its
-    /// pixels do; `None` before the first picture.
-    pub picture: Option<u64>,
 }
 
 /// The rates of the latest completed window.
@@ -66,19 +64,14 @@ impl RateMeter {
         }
     }
 
-    /// Record one presented frame; closes the window once it spans
+    /// Record one publication; closes the window once it spans
     /// [`Self::WINDOW`], and the next window starts at this sample.
     pub fn observe(&mut self, sample: Sample) {
         let Some(start) = self.start else {
             self.start = Some(sample);
-            self.last_picture = sample.picture;
             self.changed_frames = 0;
             return;
         };
-        if sample.picture != self.last_picture {
-            self.last_picture = sample.picture;
-            self.changed_frames += 1;
-        }
         let window = sample.elapsed.saturating_sub(start.elapsed);
         if window < Self::WINDOW {
             return;
@@ -97,12 +90,21 @@ impl RateMeter {
         self.changed_frames = 0;
     }
 
+    /// Count changes the display actually received, including several paints
+    /// between status publications. Exposure repaints of a serial count once.
+    pub fn presented(&mut self, picture: Option<u64>) {
+        if picture != self.last_picture {
+            self.last_picture = picture;
+            self.changed_frames += 1;
+        }
+    }
+
     /// Forget the current window and the shown rates, when the machine stops
     /// advancing (paused, hidden, stopped) or its pace changes, so the next
-    /// reading covers only time it ran at one pace.
+    /// reading covers only time it ran at one pace. Retain the shown picture
+    /// so exposure repaints still count as the same presentation.
     pub fn reset(&mut self) {
         self.start = None;
-        self.last_picture = None;
         self.changed_frames = 0;
         self.reading = None;
     }
