@@ -10,11 +10,14 @@ use crate::device::DeviceId;
 /// See `backlog/docs/design/machine-config.md` §MemoryConfig.
 pub const IBM5170_MAX_EXTENDED_KIB: u32 = 15232;
 
-/// Shared generic 386/486 board policy: 63 MiB extended, 64 MiB RAM ceiling.
+/// Shared generic 386/486 board policy: 255 MiB extended, 256 MiB RAM ceiling.
 /// Intel 80386 Programmer's Reference Manual, §2.1 Memory Organization permits
-/// a 4 GiB physical bus; this smaller population bounds the configured guest RAM population.
+/// a 4 GiB physical bus. This population policy accommodates large period 486
+/// boards while leaving ample space below the Bochs VBE linear framebuffer at
+/// E0000000h (Bochs VBE DISPI interface, LFB mode) and the pristine high BIOS
+/// copy at FFFE0000h (Intel 80386 PRM, §10.1 Initialization).
 /// See `backlog/docs/design/machine-files.md` §Generic 386 ISA board.
-pub const GENERIC386_MAX_EXTENDED_KIB: u32 = 63 * 1024;
+pub const GENERIC386_MAX_EXTENDED_KIB: u32 = 255 * 1024;
 pub(crate) const I386_HIGH_BIOS_BASE: u64 = 0xFFFE0000;
 pub(crate) const I386_PHYSICAL_END: u64 = 1 << 32;
 

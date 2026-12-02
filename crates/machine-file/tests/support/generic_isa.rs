@@ -329,7 +329,15 @@ pub fn toml_yaml_defaults_and_memory_limits_match(chip: CpuChip) {
     )
     .unwrap();
     assert_eq!(yaml_config, config);
-    for (extended, valid) in [(15360, true), (64512, true), (64576, false), (15361, false)] {
+    for (extended, valid) in [
+        (15360, true),
+        (64512, true),
+        (130048, true),
+        (260096, true),
+        (261120, true),
+        (261184, false),
+        (15361, false),
+    ] {
         let input = toml.replace(
             "extended_kib = 15360",
             &format!("extended_kib = {extended}"),
@@ -633,7 +641,7 @@ pub fn seabios_int15_memory_matches_e820(chip: CpuChip) {
     let Some(shipped) = shipped(chip) else {
         return;
     };
-    for extended in [15360u32, 3072] {
+    for extended in [15360u32, 3072, 127 * 1024, 254 * 1024, 255 * 1024] {
         let file = "machines/generic-386-seabios.toml";
         let input = template(chip).replace(
             "extended_kib = 15360",
@@ -647,6 +655,24 @@ pub fn seabios_int15_memory_matches_e820(chip: CpuChip) {
         .unwrap();
         add_floppy(&mut config, include_bytes!("../fixtures/seabios-int15.bin"));
         let mut assembled = machine_file::assemble(&config).unwrap();
+        let legacy = (extended.min(u32::from(u16::MAX)) as u16).to_le_bytes();
+        let above_16m = (extended.saturating_sub(15 * 1024) / 64) as u16;
+        let high = above_16m.to_le_bytes();
+        for (index, expected) in [
+            (0x17, legacy[0]),
+            (0x18, legacy[1]),
+            (0x30, legacy[0]),
+            (0x31, legacy[1]),
+            (0x34, high[0]),
+            (0x35, high[1]),
+            (0x5B, 0),
+            (0x5C, 0),
+            (0x5D, 0),
+        ] {
+            let bus = assembled.machine.bus_mut();
+            bus.port_write(0x70, 1, index).unwrap();
+            assert_eq!(bus.port_read(0x71, 1).unwrap(), u32::from(expected));
+        }
         assembled.machine.enable_delivery_log().unwrap();
         let started = std::time::Instant::now();
         let outcome = assembled
@@ -714,12 +740,14 @@ pub fn seabios_int15_memory_matches_e820(chip: CpuChip) {
             ]
         );
         assert_eq!(ram_end, configured_end);
-        let expected_kib = ((ram_end - 1024 * 1024) / 1024) as u16;
-        assert_eq!(word(0), expected_kib);
+        let expected_88 = extended.min(63 * 1024) as u16;
+        let expected_low = extended.min(15 * 1024) as u16;
+        let expected_high = (extended.saturating_sub(15 * 1024) / 64) as u16;
+        assert_eq!(word(0), expected_88);
         assert_eq!(word(2) & 1, 0, "AH=88h returned CF");
         assert_eq!(
             [word(4), word(6), word(8), word(10)],
-            [expected_kib, 0, expected_kib, 0]
+            [expected_low, expected_high, expected_low, expected_high]
         );
         assert_eq!(word(12) & 1, 0, "E801h returned CF");
         for index in [0x30, 0x31] {

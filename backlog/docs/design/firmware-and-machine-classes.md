@@ -581,6 +581,33 @@ translation at 39h (`block.c:84–90`) and century at 32h (`clock.c:47–48`).
 from romfiles. `CONFIG_CSM` returns from `handle_post` immediately
 (`post.c:321ff`). Neither is the board's target.
 
+The generic 386/486 ISA boards accept up to **255 MiB extended RAM**
+(`extended_kib = 261120`, 256 MiB total extent). This population policy
+accommodates large period 486 configurations while remaining below the
+Bochs VBE framebuffer at E0000000h and the pristine BIOS at FFFE0000h.
+Shipped profiles retain 16 MiB. Assembly's fw_cfg supplies console/video files,
+not an E820 file or RAM-size entry, so the pinned SeaBIOS uses CMOS sizing:
+17h/18h and 30h/31h saturate at 65535 KiB extended; 34h/35h carry all RAM
+above 16 MiB in 64 KiB units; 5Bh–5Dh are zero. The project-owned INT 15h
+probe checks 128, 255 and 256 MiB: E820 exposes the full extent, E801h returns
+15360 KiB plus 1792/3824/3840 blocks respectively, while AH=88h caps at
+64512 KiB. See [machine files §Generic 386 ISA board](machine-files.md#generic-386-isa-board).
+Explicit NVRAM images are preserved verbatim and must describe matching RAM.
+
+The Kiselev Xi8088 and unemu AT BIOS profiles remain IBM-5170-only (READ:
+`assembly/src/firmware.rs`, `KISELEV_XI8088.boards`, inherited by the unemu AT
+entries). Xi8088 has no AT extended-memory services; unemu AT uses 286
+24-bit descriptors and stops its memory probe at FE0000h, reporting at most
+15,232 KiB extended through CMOS 30h/31h and INT 15h AH=88h. Its configured
+CMOS 17h/18h fallback caps at 15 MiB (READ: unemu AT BIOS
+`at_extmem.inc`, `bm_size_end`, `ext_mem_max`, `ext_mem_size_init`). Neither
+is a route to RAM above 64 MiB. The IBM 5170 limit is unchanged.
+
+Sparse backing reserves 4 GiB but maps only populated regions. In the pinned
+x86jit, mapping also zeroes every configured region, so that RAM is touched
+at assembly time; only unpopulated holes avoid host commitment. Demand-zero
+mapped RAM needs a CPU-core change, not a larger board policy limit.
+
 Without fw_cfg, a read of FFh at 511h ends the probe
 (`paravirt.c:664–689`). RAM falls back to 16 MiB + CMOS 34h/35h × 64 KiB
 when those bytes are nonzero, otherwise 1 MiB + CMOS 30h/31h KiB; bytes

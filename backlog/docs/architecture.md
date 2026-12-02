@@ -12,7 +12,7 @@ The hardware specification is [`design/spec.md`](design/spec.md).
 `assembly::BoardModel::Generic386Isa` composes the AT peripherals with an
 80386DX CPU selected through x86jit's `CpuModel::I80386`, a 128-byte CMOS RTC,
 port 92h and emulator-only fw_cfg and debug console. Its own validation
-requires these resources, 640 KiB conventional RAM, and up to 63 MiB of
+requires these resources, 640 KiB conventional RAM, and up to 255 MiB of
 extended RAM in 64 KiB steps. Firmware shadow RAM covers C0000h–FFFFFh;
 the Listed SeaBIOS ISA image is preloaded at E0000h and separately mapped
 read-only at FFFE0000h–FFFFFFFFh. Reset retains both memories independently.

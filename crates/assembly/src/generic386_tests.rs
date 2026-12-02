@@ -34,7 +34,7 @@ fn board() -> MachineConfig {
 
 #[test]
 fn generic386_sparse_backing_maps_only_the_populated_regions() {
-    for extended in [0, 15 << 20, 63 << 20] {
+    for extended in [0, 15 << 20, 63 << 20, 127 << 20, 254 << 20, 255 << 20] {
         for video_window in [false, true] {
             let mut config = board();
             config.memory.address_space_bytes = 1 << 32;
@@ -81,7 +81,7 @@ fn generic386_sparse_backing_maps_only_the_populated_regions() {
             // Every boundary is 64 KiB aligned, so supported host pages fit exactly.
             assert_eq!(committed, mapped_bytes);
             assert!(committed <= populated + video_bytes);
-            assert!(committed < stats.reserved_bytes / 32);
+            assert!(committed < stats.reserved_bytes / 8);
             eprintln!(
                 "extended={extended} video={video_window}: {stats:?}, mapped_bytes={mapped_bytes}"
             );
@@ -157,15 +157,48 @@ fn generic386_board_accepts_its_devices_and_requires_fixed_wiring() {
 #[test]
 fn generic386_memory_validation_bounds_ram_and_reserves_pristine_copy() {
     let config = board();
-    for (size, valid) in [
-        (63 << 20, true),
-        ((63 << 20) + 65536, false),
-        ((15 << 20) + 1, false),
+    for (board, chip, fpu) in [
+        (BoardModel::Generic386Isa, CpuChip::I80386, FpuChip::None),
+        (
+            BoardModel::Generic486Isa,
+            CpuChip::I80486Dx,
+            FpuChip::Integrated,
+        ),
     ] {
-        let mut changed = config.clone();
-        changed.memory.address_space_bytes = 1 << 32;
-        changed.memory.ram[2].size = size;
-        assert_eq!(changed.validate().is_ok(), valid);
+        for (size, valid) in [
+            (63 << 20, true),
+            (127 << 20, true),
+            (254 << 20, true),
+            (255 << 20, true),
+            ((255 << 20) + 65536, false),
+            ((15 << 20) + 1, false),
+        ] {
+            let mut changed = config.clone();
+            changed.board = board;
+            changed.cpu.chip = chip;
+            changed.cpu.fpu = fpu;
+            changed.memory.address_space_bytes = 1 << 32;
+            changed.memory.ram[2].size = size;
+            assert_eq!(changed.validate().is_ok(), valid, "{board:?} size={size}");
+            if size > 255 << 20 {
+                let error = changed.validate().unwrap_err();
+                assert_eq!(
+                    error,
+                    ConfigError::ExtendedRamLimit {
+                        board: board.id(),
+                        max_kib: 261120,
+                        addr: 0x10000000,
+                    }
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "board \"{}\" extended RAM exceeds 261120 KiB at 0x10000000",
+                        board.id()
+                    )
+                );
+            }
+        }
     }
     let mut missing_shadow = config.clone();
     missing_shadow.memory.ram.remove(1);

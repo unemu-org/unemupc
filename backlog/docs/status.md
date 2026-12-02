@@ -1,5 +1,24 @@
 # Status
 
+## Generic ISA boards accept up to 256 MiB RAM (2026-12-02)
+
+`generic-386-isa` and `generic-486-isa` now accept `extended_kib` through
+261120 (255 MiB extended, 256 MiB total extent), in 64 KiB steps. For a
+128 MiB machine use 130048; for 255 MiB use 260096. Shipped defaults remain
+16 MiB and the IBM 5170 ceiling remains 15,232 KiB extended.
+
+The project-owned SeaBIOS INT 15h probe covers 128, 255 and 256 MiB on the
+386 and both 486 models: E820 and E801h report the full population; AH=88h
+retains SeaBIOS's 63 MiB extended cap. The assembled RTC exposes matching
+QEMU CMOS fields, including 34h/35h above 16 MiB. A synthetic protected-mode
+BIOS writes and reads the last RAM dword directly and through paging on both
+CPU engines. See [machine files §Generic 386 ISA board](design/machine-files.md#generic-386-isa-board).
+
+Sparse backing still reserves 4 GiB and leaves holes unmapped. **READ:** the
+pinned x86jit mapper zeroes configured RAM at assembly time, so that RAM is
+already touched before guest access; demand-zero mapped RAM requires a
+CPU-core change. No CPU dependency or firmware pin changes here.
+
 ## SeaBIOS fork v1.17.0-unemu5: generic ISA ROM shadows lock after POST (2026-12-02)
 
 The shipped SeaBIOS machine files and firmware catalogue now pin release `v1.17.0-unemu5`, commit `af26c0657df76c20d61fe6d203bc973ebda4fd0f`, as `seabios-1.17.0-unemu5-isa` (SHA-256 `c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73`). Its only firmware change is the fallback to the generic ISA boards' shadow RAM control at 51Ch–51Fh: POST protects the option-ROM shadows and F0000h–FFFFFh, and reboot unlocks them before restoring the pristine BIOS. This prevents guest writes from damaging SeaVGABIOS. The i440FX/Q35 PAM paths are unchanged. Both SeaVGABIOS ROMs keep their `v1.17.0-unemu4` bytes and catalogue IDs; all three entries pin release source archive `bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf`. JemmEx now reports system memory only in the unlocked 16 KiB granule (`ec00-efff`), instead of treating `c000-ffff` as writable RAM; the option-ROM and system-BIOS shadows are protected after POST. See [firmware design §3.6](design/firmware-and-machine-classes.md#36-phase-b-firmware-requirements-seabios-on-generic-386-isa) and [the fixture recipe](../../vendor/seabios/README.md).

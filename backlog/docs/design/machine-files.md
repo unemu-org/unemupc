@@ -315,10 +315,13 @@ register-level `vga` card with the Listed SeaVGABIOS standard-VGA ROM. The share
 source can enable A20. No selectable chipset or shadow-register model is added.
 
 Conventional RAM is 640 KiB. Extended RAM starts at 1 MiB, in 64 KiB
-steps, from zero through **64,512 KiB (63 MiB)**. The chosen population cap
-bounds guest RAM at 64 MiB and covers the first ISA board's needs; it is an
-emulator policy, not an 80386DX bus limit. The CPU has 32 physical address
-lines. C0000h–FFFFFh is writable RAM, with the 128 KiB BIOS preloaded at
+steps, from zero through **261,120 KiB (255 MiB)**, for a 256 MiB total
+address extent. For 128 MiB total, set `extended_kib = 130048`; for 255 MiB
+total, use `260096`. The ceiling accommodates large period 486 RAM populations
+and leaves ample space below the Bochs VBE linear framebuffer at E0000000h
+and the high BIOS copy. It is an emulator population policy, not an 80386DX
+bus limit: the CPU has 32 physical address lines. Shipped defaults stay at
+16 MiB. C0000h–FFFFFh is writable RAM, with the 128 KiB BIOS preloaded at
 E0000h–FFFFFh. A separate, guest-read-only copy lives at
 FFFE0000h–FFFFFFFFh. CPU resets retain both shadow RAM contents and this
 pristine copy; firmware can copy the pristine bytes back during reboot.
@@ -330,7 +333,7 @@ regions commit backing: conventional and configured extended RAM, the
 256 KiB shadow, the separate 128 KiB high BIOS copy, and configured trapped
 device windows. Unpopulated holes remain uncommitted and guest-unmapped;
 reservation alone does not populate guest RAM. Host-page rounding can add a
-small amount of commitment. The 64 MiB low-memory population cap is independent
+small amount of commitment. The 256 MiB low-memory population cap is independent
 of the 32-bit address reservation. Adapter diagnostics expose the sparse backing
 kind, reserved span and numeric committed-byte count. Regression tests bound
 commitment by the populated regions, including the high ROM copy and device
@@ -338,6 +341,10 @@ windows, and verify that unpopulated gaps have no mapping. The tested board
 regions are all 64 KiB aligned, so host-page rounding adds no bytes on supported
 hosts; their committed-byte count equals the exact mapped-byte total.
 Host commitment is separate from RSS and excludes tracking metadata.
+The pinned x86jit mapper zeroes each mapped region during assembly; sparse
+backing therefore avoids allocating the unpopulated holes, but configured
+RAM is touched immediately rather than deferred until the guest accesses it.
+Demand-zero mapped RAM requires a CPU-core change.
 
 Linux/macOS reserve inaccessible pages and commit mapped ranges with page
 protection changes; Windows reserves and commits with VirtualAlloc. Reservation
@@ -444,22 +451,39 @@ The project-owned `seabios-int15` floppy boot sector calls INT 15h after
 POST. Its source and 512-byte image live under
 `crates/machine-file/tests/fixtures/`; rebuild with the NASM command in the
 source. The test pads it into a read-only 1.44 MiB in-memory floppy.
-It tests the shipped 16 MiB configuration and a derived 4 MiB configuration.
-The guest clears CMOS 30h/31h before the calls. Both sizes still follow
+It tests the shipped 16 MiB configuration and derived 4, 128, 255 and 256 MiB configurations.
+The guest clears CMOS 30h/31h before the calls. All tested sizes still follow
 E820, rather than that CMOS word:
 
 | Total memory | AH=88h AX, CF | E801h AX/CX | E801h BX/DX, CF | Highest E820 RAM end |
 | --- | --- | --- | --- | --- |
 | 16 MiB | 15360 KiB, clear | 15360 KiB | 0, clear | 01000000h |
 | 4 MiB | 3072 KiB, clear | 3072 KiB | 0, clear | 00400000h |
+| 128 MiB | 64512 KiB, clear | 15360 KiB | 1792, clear | 08000000h |
+| 255 MiB | 64512 KiB, clear | 15360 KiB | 3824, clear | 0FF00000h |
+| 256 MiB | 64512 KiB, clear | 15360 KiB | 3840, clear | 10000000h |
 
 The E820 test checks all five entries, SMAP signatures, returned lengths,
 CF and continuation tokens through the final zero token. Only the extended
 RAM entry changes with memory size. **READ:** SeaBIOS rel-1.17.0
 `malloc.c:476–491,565` sets `LegacyRamSize` from the highest RAM/ACPI entry
 end below 4 GiB. `system.c:170–180` caps AH=88h at 63 MiB above 1 MiB;
-`system.c:260–286` splits E801h at 16 MiB. These two configurations do not
-exercise those upper caps.
+`system.c:260–286` splits E801h at 16 MiB. The larger configurations exercise
+both caps. Assembly supplies no fw_cfg RAM-size entry or `etc/e820` file;
+SeaBIOS constructs E820 from derived QEMU CMOS instead. CMOS 17h/18h and
+30h/31h saturate at 65535 KiB of extended RAM; 34h/35h hold the complete
+population above 16 MiB in 64 KiB units, and 5Bh–5Dh stay zero. Tests read
+these bytes through the assembled RTC before boot. E820 and E801h retain the
+full size after the guest clears CMOS 30h/31h; AH=88h intentionally caps at
+63 MiB of extended RAM. Explicit NVRAM images remain caller-owned and must
+match the configured machine.
+
+The Kiselev Xi8088 and unemu AT BIOS catalogue entries are confined to
+`ibm-5170`; they cannot use the larger generic-board population. The original
+Xi8088 firmware has no AT extended-memory service. The unemu AT BIOS uses
+24-bit 286 descriptors, stops its probe at FE0000h (15,232 KiB extended),
+and caps its configured-size fallback at 15 MiB extended. It does not report
+RAM above 64 MiB. See firmware-and-machine-classes.md §3.6.
 
 After diskless POST, CMOS 0Fh=0 and an 8042 FEh pulse reach
 `In resume (status=0)` (`resume.c:24–29`). The probe checks complete POST
@@ -630,7 +654,7 @@ DX and integrated FPU. Changing only its CPU model selects the CPUID variant.
 Both use the `seabios-1.17.0-unemu5-isa` catalogue image and hash;
 its compatible-board list includes both generic ISA boards.
 
-The 486 shares the 386 board's 640 KiB conventional RAM, up to 63 MiB extended
+The 486 shares the 386 board's 640 KiB conventional RAM, up to 255 MiB extended
 RAM in 64 KiB steps, 128-byte CMOS, OR-wired 8042/92h A20 sources, debug console,
 fw_cfg, writable C0000h–FFFFFh shadow and pristine high reset copy. Sparse
 backing reserves 4 GiB while committing only the mapped population. CPU-only
@@ -1219,7 +1243,7 @@ clock ratio is part of hardware identity:
 | Field | Type | Default | v1 | Lowers to |
 |---|---|---|---|---|
 | `conventional_kib` | integer, multiple of 16, at most 640 | 640 | yes | RAM `[0, conventional)` |
-| `extended_kib` | integer, multiple of 64, at most 15232 on ibm-5170 or 64512 on generic-386-isa | 0 | yes | RAM `[1 MiB, 1 MiB + extended)`. Also sets `address_space_bytes`; assembly uses a fixed 16 MiB AT VM. READ: the AT System Memory Map ends expansion RAM at FE0000h, directly below the high alias. CPU A20 gating remains unwired. |
+| `extended_kib` | integer, multiple of 64, at most 15232 on ibm-5170 or 261120 on generic-386-isa / generic-486-isa | 0 | yes | RAM `[1 MiB, 1 MiB + extended)`. Also sets `address_space_bytes`; assembly uses a fixed 16 MiB AT VM. READ: the AT System Memory Map ends expansion RAM at FE0000h, directly below the high alias. CPU A20 gating remains unwired. |
 
 **The RAM rule (`ibm-5170`).** Upper probe RAM is [A0000h, C0000h), minus
 card MMIO and loaded images, joined to adjacent conventional RAM. The model

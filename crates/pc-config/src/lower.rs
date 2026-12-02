@@ -2046,6 +2046,46 @@ mod tests {
         )
     }
 
+    #[test]
+    fn generic_isa_extended_memory_limits_and_diagnostics_match_the_board_policy() {
+        for (board, chip) in [
+            ("generic-386-isa", "80386dx"),
+            ("generic-486-isa", "80486dx"),
+        ] {
+            for extended in [0u32, 64512, 130048, 260096, 261120, 261184, 130049] {
+                let result = lower_input(&format!(
+                    "schema=1\n[board]\nmodel='{board}'\n[cpu]\nmodel='{chip}'\n\
+                     [memory]\nextended_kib={extended}\n[firmware.bios]\nimage='synthetic.bin'\n\
+                     [[card]]\nkind='uart-16550'\n"
+                ));
+                if extended <= 261120 && extended.is_multiple_of(64) {
+                    let config = result.unwrap();
+                    assert_eq!(
+                        config.memory.address_space_bytes,
+                        MIB + u64::from(extended) * 1024
+                    );
+                    if extended != 0 {
+                        assert!(config
+                            .memory
+                            .ram
+                            .contains(&assembly::RamRegion::new(MIB, u64::from(extended) * 1024)));
+                    }
+                } else {
+                    let error = result.unwrap_err();
+                    assert_eq!(error.field, "memory.extended_kib");
+                    assert_eq!(
+                        error.message,
+                        format!("must be a multiple of 64 KiB, at most 261120 KiB on {board}")
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            assembly::descriptors::extended_kib(BoardModel::Ibm5170).max,
+            15232
+        );
+    }
+
     fn vbe_486(card: &str) -> Result<MachineConfig, LowerError> {
         lower_input(&format!(
             "schema=1\n[board]\nmodel='generic-486-isa'\n[cpu]\nmodel='80486dx'\n\
