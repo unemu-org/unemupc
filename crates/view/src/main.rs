@@ -4,6 +4,7 @@
 
 mod args;
 mod controller;
+mod frame_log;
 mod meter;
 mod refresh;
 mod screen;
@@ -53,6 +54,7 @@ struct App {
     next_refresh: Duration,
     next_picture: Option<Duration>,
     check_picture: bool,
+    frame_log: Option<frame_log::FrameLog>,
 }
 
 impl App {
@@ -167,6 +169,13 @@ impl App {
         buffer
             .present()
             .map_err(|e| anyhow::anyhow!("present: {e}"))?;
+        if let Some(log) = &mut self.frame_log {
+            log.present(
+                picture,
+                self.controller.elapsed(),
+                self.controller.speed_percent(),
+            )?;
+        }
         self.painted = Some(screen::Shown::new(picture, size.width, size.height));
         self.controller
             .presented(picture.map(|picture| picture.serial));
@@ -204,6 +213,17 @@ impl ApplicationHandler<UserEvent> for App {
         })();
         match result {
             Ok((window, surface)) => {
+                if let Some(log) = &mut self.frame_log {
+                    let period = refresh::period(
+                        window
+                            .current_monitor()
+                            .and_then(|monitor| monitor.refresh_rate_millihertz()),
+                    );
+                    if let Err(error) = log.header(self.controller.snapshot.clock, period) {
+                        self.fail(error, event_loop);
+                        return;
+                    }
+                }
                 if self.controller.snapshot.has_audio {
                     self.controller.send(SessionCommand::OpenAudio);
                 }
@@ -329,6 +349,16 @@ impl ApplicationHandler<UserEvent> for App {
         if self.check_picture || plan.select {
             self.check_picture = false;
             if let Some(presentation) = self.controller.take_picture_at(plan.select_at) {
+                if let Some(log) = &mut self.frame_log {
+                    if let Err(error) = log.take(
+                        &presentation,
+                        self.controller.elapsed(),
+                        self.controller.speed_percent(),
+                    ) {
+                        self.fail(error, event_loop);
+                        return;
+                    }
+                }
                 self.next_picture = presentation.next_due;
                 let size = self
                     .window
@@ -358,7 +388,15 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.update_title();
         let plan = refresh::plan(now, period, self.next_refresh, self.next_picture, active);
-        event_loop.set_control_flow(plan.wake.map_or(ControlFlow::Wait, |wake| {
+        let mut wake = plan.wake;
+        if let Some(log) = &mut self.frame_log {
+            if let Err(error) = log.flush_due(self.controller.elapsed()) {
+                self.fail(error, event_loop);
+                return;
+            }
+            wake = Some(wake.map_or(log.next_flush(), |wake| wake.min(log.next_flush())));
+        }
+        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, |wake| {
             ControlFlow::WaitUntil(Instant::now() + wake.saturating_sub(self.controller.elapsed()))
         }));
     }
@@ -454,6 +492,11 @@ fn build_session(
 }
 
 fn run(args: Args) -> anyhow::Result<()> {
+    let frame_log = args
+        .frame_log
+        .as_deref()
+        .map(frame_log::FrameLog::create)
+        .transpose()?;
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     let proxy = event_loop.create_proxy();
     let (title_sender, title_receiver) = std::sync::mpsc::channel();
@@ -496,14 +539,20 @@ fn run(args: Args) -> anyhow::Result<()> {
         next_refresh: Duration::ZERO,
         next_picture: None,
         check_picture: true,
+        frame_log,
     };
     let result = event_loop.run_app(&mut app);
     let finished = app.controller.close(&mut std::io::stderr());
+    let logged = app
+        .frame_log
+        .as_mut()
+        .map_or(Ok(()), frame_log::FrameLog::flush);
     if result.is_err() {
         if let Err(error) = &finished {
             eprintln!("finish: {error}");
         }
     }
+    logged?;
     result?;
     finished.map_err(|e| anyhow::anyhow!("finish: {e}"))?;
     if let Some(error) = app.failure {

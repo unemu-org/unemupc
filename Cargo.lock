@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "machine-view"
 version = "0.0.4"
-source = "git+https://github.com/unemu-org/unemu-host?rev=5d36854ce6d9474adba6fd36b86dca28c0a3b05b#5d36854ce6d9474adba6fd36b86dca28c0a3b05b"
+source = "git+https://github.com/unemu-org/unemu-host?rev=1900570885ffcb3ce5eea8ffff22dbe56c15f17c#1900570885ffcb3ce5eea8ffff22dbe56c15f17c"
 dependencies = [
  "cpal",
  "objc2 0.6.5",
@@ -2358,7 +2358,7 @@ dependencies = [
 [[package]]
 name = "unemu-test-core"
 version = "0.0.4"
-source = "git+https://github.com/unemu-org/unemu-host?rev=5d36854ce6d9474adba6fd36b86dca28c0a3b05b#5d36854ce6d9474adba6fd36b86dca28c0a3b05b"
+source = "git+https://github.com/unemu-org/unemu-host?rev=1900570885ffcb3ce5eea8ffff22dbe56c15f17c#1900570885ffcb3ce5eea8ffff22dbe56c15f17c"
 dependencies = [
  "unemu-core-api",
 ]

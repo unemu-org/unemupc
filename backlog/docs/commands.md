@@ -140,7 +140,7 @@ cargo run --offline -p unemupc-view -- --machine machines/generic-486-games.toml
 ```
 
 `unemupc-view --machine FILE [--rom-dir DIR]... [--allow-unlisted-firmware]
-[--speed N|unlimited] [--cpu-engine interpreter|jit]` uses the same machine-file loading, firmware discovery,
+[--speed N|unlimited] [--cpu-engine interpreter|jit] [--frame-log FILE]` uses the same machine-file loading, firmware discovery,
 validation and assembly path as `unemupc run --machine`. `N` is `1` (default),
 `2` or `4`, the speeds offered by `machine-view`; other numbers are refused.
 `--cpu-engine` replaces the machine file's `cpu.engine` as for `unemupc run`,
@@ -173,6 +173,30 @@ picture clears the window. Worker errors and panics use the error path and
 a failing exit code, including when close arrives before their user event.
 Host scheduling can change the virtual boundary at which live input arrives;
 recorded replay must use the applied virtual boundary, not host event time.
+
+`--frame-log FILE` enables buffered CSV timing diagnostics, off by default.
+The file is created or truncated. Its first line records
+`# virtual_ticks_per_second=NUMERATOR/DENOMINATOR,monitor_refresh_period_ns=NS`
+(the initial monitor period, with the same 60 Hz fallback). The second line
+names the columns: `kind,host_ns,virtual_ticks,present_at_ns,skipped,serial,changed_pixels,speed_percent`.
+Rows contain only `take` or `present` and numbers or empty fields; no guest
+text, pixels or paths are written. One `take` row records each Replace/Clear
+selection, including selections that need no redraw. One `present` row records
+each successful softbuffer presentation, including exposure repaints.
+`host_ns` is elapsed session time at the operation; virtual ticks and scheduled
+presentation time are empty for immediate operations. A present row retains
+the selected picture's timing and skipped count. Clear has an empty serial.
+`speed_percent` uses the latest completed snapshot-based speed-meter window,
+like the title, and is empty until a full window is available or after reset.
+`changed_pixels` compares guest raster coordinates against the last successful
+presentation, independent of serial, scaling and letterboxing. Added or removed
+coordinates count as changed; the first picture and Clear count the whole
+added/removed raster. Taking a picture does not change this baseline.
+Pixel comparisons and retention run only with logging enabled. Writes flush
+every host second (also while paused) and on exit. Logging does not change
+picture deadlines or selection policy; file I/O and pixel comparisons still
+add host overhead. Use a short capture to distinguish repeated guest pictures
+from skipped timeline frames or late host presentation.
 
 The window title is the resolved machine name (the file stem when unnamed).
 While the effective speed differs from 100%, it appends the selected speed,

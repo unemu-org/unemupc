@@ -207,6 +207,10 @@ impl Controller {
         self.meter.presented(serial);
     }
 
+    pub fn speed_percent(&self) -> Option<u64> {
+        self.meter.reading().map(|reading| reading.speed_percent)
+    }
+
     fn observe(&mut self, snapshot: &SessionSnapshot) {
         match PublicationBarrier::accepts(&mut self.capture_pending, snapshot) {
             Ok(true) => self.capture_requested = snapshot.pointer_captured,

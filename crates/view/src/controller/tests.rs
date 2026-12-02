@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use unemu_core_api::{
-    test_support::{MemoryContent, MemoryStorage, Operation},
+    test_support::{MemoryContent, MemoryStorage},
     Content, ContentSource, Core, CreateRequest, DisplayId, Error, ErrorKind, Finished, Frame,
     InputEvent, Key, KeyState, Machine, MachineDescription, MediaAction, Message, NewMedium,
     OfferedContent, Outputs, PortId, RunLimit, SlotId, SlotState, Status, Stop, Ticks,
@@ -40,6 +40,7 @@ struct Probe {
     trace: Arc<Mutex<Trace>>,
     owner: ThreadId,
     panic_on_run: bool,
+    fail_finish: bool,
 }
 
 impl Drop for Probe {
@@ -127,7 +128,13 @@ impl Machine for Probe {
     fn finish(&mut self) -> std::result::Result<Finished, Error> {
         assert_eq!(self.owner, std::thread::current().id());
         self.trace.lock().unwrap().finishes += 1;
-        self.inner.finish()
+        let finished = self.inner.finish()?;
+        // Automatic battery checkpoints must not consume a finish-only failure.
+        if self.fail_finish {
+            Err(Error::new(ErrorKind::StorageUncertain, "finish failed"))
+        } else {
+            Ok(finished)
+        }
     }
     fn drain_messages(&mut self, out: &mut Vec<Message>) {
         self.inner.drain_messages(out);
@@ -177,13 +184,7 @@ fn controller(extra: &str, speed: Speed) -> (Controller, Arc<Mutex<Trace>>, Rece
                 &source,
                 Rc::new(storage.clone()),
             ))?;
-            if source.0.windows(11).any(|s| s == b"fail-finish") {
-                storage.fail_next(
-                    BATTERY_RECORD,
-                    Operation::Replace,
-                    Error::new(ErrorKind::StorageUncertain, "finish failed"),
-                );
-            }
+            let fail_finish = source.0.windows(11).any(|s| s == b"fail-finish");
             let panic_on_run = source.0.windows(9).any(|s| s == b"panic-run");
             let machine = Probe {
                 inner,
@@ -191,6 +192,7 @@ fn controller(extra: &str, speed: Speed) -> (Controller, Arc<Mutex<Trace>>, Rece
                 trace: observed,
                 owner: std::thread::current().id(),
                 panic_on_run,
+                fail_finish,
             };
             let mut session = Session::new(
                 Box::new(machine) as Box<dyn Machine>,
@@ -835,6 +837,20 @@ fn pad_keys_and_binding_changes_are_forwarded_to_worker() {
 }
 
 #[test]
+fn finish_failure_is_not_consumed_by_an_automatic_battery_checkpoint() {
+    let (mut c, trace, wakes) = controller("battery\n# fail-finish", Speed::Unlimited);
+    c.occlude(false);
+    let snapshot = wait_for(&mut c, &wakes, |s| s.ticks.0 >= 60_000 || s.error.is_some());
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    assert!(c
+        .close(&mut Vec::new())
+        .unwrap_err()
+        .to_string()
+        .contains("finish failed"));
+    assert_eq!(trace.lock().unwrap().finishes, 1);
+}
+
+#[test]
 fn close_prevents_an_advance_error_between_barrier_and_finish() {
     for fail_finish in [false, true] {
         let (mut c, trace, wakes) = controller(
@@ -899,6 +915,7 @@ fn app_focus_return_resends_stationary_pointer_and_allows_recapture() {
             next_refresh: Duration::ZERO,
             next_picture: None,
             check_picture: true,
+            frame_log: None,
             picture: None,
             captured: false,
             pointer_position: None,

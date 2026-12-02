@@ -4,9 +4,10 @@
 use machine_view::pacing::Speed;
 use std::{ffi::OsString, path::PathBuf};
 
-pub const USAGE: &str = "usage: unemupc-view --machine FILE [--rom-dir DIR]... [--allow-unlisted-firmware] [--speed 1|2|4|unlimited] [--cpu-engine interpreter|jit] [--jitdump [DIR]]\n\
+pub const USAGE: &str = "usage: unemupc-view --machine FILE [--rom-dir DIR]... [--allow-unlisted-firmware] [--speed 1|2|4|unlimited] [--cpu-engine interpreter|jit] [--jitdump [DIR]] [--frame-log FILE]\n\
 --cpu-engine replaces the machine file's cpu.engine (default interpreter)\n\
 --jitdump [DIR] writes jit-<pid>.dump in DIR (default the current directory) so a host profiler such as samply names the jit's compiled guest code; code bytes are written as zeros; no effect on the interpreter engine\n\
+--frame-log FILE writes buffered numeric frame timing diagnostics (off by default)\n\
 controls: ctrl+alt+r reset, ctrl+alt+p pause/resume, ctrl+alt+q quit\n\
 pointer: click to capture; ctrl+alt+g releases (command+g on macOS)\n";
 
@@ -21,6 +22,7 @@ pub struct Args {
     /// The jitdump file's directory (`.` when the flag has none); `None`
     /// writes no file.
     pub jitdump: Option<PathBuf>,
+    pub frame_log: Option<PathBuf>,
 }
 
 impl Args {
@@ -32,6 +34,7 @@ impl Args {
         let mut speed_seen = false;
         let mut cpu_engine = None;
         let mut jitdump = None;
+        let mut frame_log = None;
         let mut words = words.iter().peekable();
         while let Some(word) = words.next() {
             match word.to_str() {
@@ -65,6 +68,15 @@ impl Args {
                             .ok_or("cpu engine must be interpreter or jit")?,
                     );
                 }
+                Some("--frame-log") if frame_log.is_none() => {
+                    let path = words
+                        .next()
+                        .filter(|word| {
+                            !word.is_empty() && !word.as_encoded_bytes().starts_with(b"--")
+                        })
+                        .ok_or("--frame-log needs a file")?;
+                    frame_log = Some(PathBuf::from(path));
+                }
                 Some("--jitdump") if jitdump.is_none() => {
                     let dir = words.next_if(|word| {
                         !word.is_empty() && !word.as_encoded_bytes().starts_with(b"--")
@@ -81,6 +93,7 @@ impl Args {
             speed,
             cpu_engine,
             jitdump,
+            frame_log,
         })
     }
 }
@@ -188,6 +201,33 @@ mod tests {
     }
 
     #[test]
+    fn frame_log_requires_one_path_and_defaults_off() {
+        assert_eq!(parse(&["--machine", "pc.toml"]).unwrap().frame_log, None);
+        assert_eq!(
+            parse(&["--machine", "pc.toml", "--frame-log", "frames.csv"])
+                .unwrap()
+                .frame_log,
+            Some(PathBuf::from("frames.csv"))
+        );
+        for words in [
+            vec!["--machine", "pc.toml", "--frame-log"],
+            vec!["--frame-log", "--machine", "pc.toml"],
+            vec!["--machine", "pc.toml", "--frame-log", ""],
+            vec![
+                "--machine",
+                "pc.toml",
+                "--frame-log",
+                "one",
+                "--frame-log",
+                "two",
+            ],
+        ] {
+            assert!(parse(&words).is_err(), "{words:?}");
+        }
+        assert!(USAGE.contains("[--frame-log FILE]"));
+    }
+
+    #[test]
     fn refuses_missing_unknown_and_repeated_arguments() {
         for words in [
             vec![],
@@ -218,9 +258,12 @@ mod tests {
             path.clone(),
             "--rom-dir".into(),
             path.clone(),
+            "--frame-log".into(),
+            path.clone(),
         ])
         .unwrap();
         assert_eq!(args.machine.as_os_str(), path);
         assert_eq!(args.rom_dirs[0].as_os_str(), path);
+        assert_eq!(args.frame_log.unwrap().as_os_str(), path);
     }
 }
