@@ -256,7 +256,7 @@ fn golden(actual: &str, name: &str) {
 #[test]
 fn open_paging_rom_text_golden_and_two_runs_are_identical() {
     assert!(
-        include_str!("../../../Cargo.lock").contains("42311a4e48f1eb4b2ef6edb342e7297e85e392db"),
+        include_str!("../../../Cargo.lock").contains("2759b98660cd84884a4860cbd74880eb65d850f2"),
         "review debug goldens when moving the CPU pin"
     );
     let Some(rom) = fixture("i386-paging-test/i386-paging-test.bin") else {
