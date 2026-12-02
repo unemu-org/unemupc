@@ -31,6 +31,9 @@ video.workspace = true
 # Host-side backend configuration shared by the programs and their tests.
 x86jit-cranelift.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 bus.workspace = true
 testkit.workspace = true

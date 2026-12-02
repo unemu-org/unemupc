@@ -5,6 +5,7 @@ set -euo pipefail
 set +x
 exec python3 - "$@" <<'PY'
 import argparse
+import contextlib
 import csv
 import io
 import json
@@ -13,6 +14,7 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -43,6 +45,8 @@ def arguments(argv):
     parser.add_argument("--ref", default="HEAD", help="local unemupc ref (default HEAD; clean archived source)")
     parser.add_argument("--workloads", help="open,win95-boot,win95-game (default all available)", default="open,win95-boot,win95-game", type=lambda v: choices(v, ["open", "win95-boot", "win95-game"]))
     parser.add_argument("--engines", help="jit,interpreter (default jit)", default="jit", type=lambda v: choices(v, ["jit", "interpreter"]))
+    parser.add_argument("--profile", default="", type=lambda v: list(WORKLOAD_MACHINES) if v == "all" else (choices(v, list(WORKLOAD_MACHINES)) if v else []), help="one extra Linux instructions:u sample pass for selected workloads, or all (default off)")
+    parser.add_argument("--profile-a", action="store_true", help="profile A as well as B (default B only)")
     parser.add_argument("--repeats", default=3, type=positive, help="interleaved pairs (default 3; use >=2 for a noise estimate)")
     parser.add_argument("--stop-after-step", default=6, type=positive, help="last demo step, 1-based (default 6)")
     parser.add_argument("--out", required=True, type=Path, help="new private output directory; contains raw logs, never publish it")
@@ -162,14 +166,58 @@ def render(rows, pins, ref):
     return "\n".join(output + details) + "\n"
 
 
+class BenchInterrupted(BaseException):
+    def __init__(self, number):
+        self.number = number
+
+
+def interrupted(number, frame):
+    # A second signal must not interrupt child reaping or private-file removal.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    raise BenchInterrupted(number)
+
+
+@contextlib.contextmanager
+def interrupt_signals():
+    if signal.getsignal(signal.SIGTERM) is interrupted:
+        yield
+        return
+    previous = {sig: signal.signal(sig, interrupted) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def quiet(command, log, stderr_log=None, **kwargs):
+    def run(output, errors):
+        with subprocess.Popen(command, stdout=output, stderr=errors, start_new_session=True, **kwargs) as child:
+            try:
+                return child.wait()
+            except BaseException:
+                # perf and the workload share this group; stop both before removing
+                # files, including descendants left behind by a failed parent.
+                for sig in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(child.pid, sig)
+                    except ProcessLookupError:
+                        pass
+                    if sig == signal.SIGTERM:
+                        try:
+                            child.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            pass
+                child.wait()
+                raise
     with log.open("w") as output:
         if stderr_log is None:
-            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **kwargs)
+            status = run(output, subprocess.STDOUT)
         else:
             with stderr_log.open("w") as errors:
-                result = subprocess.run(command, stdout=output, stderr=errors, **kwargs)
-    if result.returncode:
+                status = run(output, errors)
+    if status:
         raise ValueError("command failed; private log retained (never publish raw logs)")
 
 
@@ -289,6 +337,143 @@ def build(source, target, sha, args, label):
     return bins
 
 
+DSO_CATEGORIES = ("main binary", "libc", "loader", "vdso", "compiled guest code", "other")
+
+
+def profile_symbols(text, engine, binary=""):
+    counts = {}
+    categories = {name: [0, 0] for name in DSO_CATEGORIES}
+    total = compiled = anonymous = mapped = injected = 0
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        match = re.fullmatch(r"\s*([0-9a-fA-F]+)\s+(.+?)\s+\((.*)\)\s*", line)
+        if not match:
+            raise ValueError("unsupported sample format")
+        _, symbol, dso = match.groups()
+        total += 1
+        basename = Path(dso.removesuffix(" (deleted)")).name
+        unnamed = engine == "jit" and (dso in ("[unknown]", "//anon", "[JIT]") or dso.startswith("[anon"))
+        memfd = engine == "jit" and basename == "memfd:x86jit-code"
+        named = bool(re.match(r"(?:real|bigreal|v86|pm16|pm32) r[0-3] ", symbol)
+                     or re.fullmatch(r"jitted?-.*\.so", basename))
+        anonymous += int(unnamed)
+        mapped += int(memfd)
+        injected += int(named)
+        unresolved = False
+        if named or memfd or unnamed:
+            symbol = category = "compiled guest code"
+            compiled += 1
+        else:
+            if basename == Path(binary).name and binary:
+                category = "main binary"
+            elif re.fullmatch(r"libc(?:-[0-9.]+)?\.so(?:\.[0-9]+)*", basename):
+                category = "libc"
+            elif re.fullmatch(r"(?:ld-linux[^/]*\.so(?:\.[0-9]+)*|ld-[0-9.]+\.so|ld-musl[^/]*\.so(?:\.[0-9]+)*)", basename):
+                category = "loader"
+            elif basename in ("[vdso]", "linux-vdso.so.1"):
+                category = "vdso"
+            else:
+                category = "other"
+            # Rust closures and const generics contain braces, hashes and semicolons.
+            # Paths and numeric addresses still never leave the reducer.
+            if (symbol == "[unknown]" or not re.fullmatch(r"[A-Za-z_~][A-Za-z0-9_$.:<>~*+,\[\](){};# &!?=@%'-]*", symbol)
+                    or re.search(r"0x[0-9a-fA-F]+|(?<![A-Za-z0-9_])[0-9a-fA-F]{8,}(?![A-Za-z0-9_])", symbol)):
+                symbol = "unresolved host code"
+                unresolved = True
+        categories[category][0] += 1
+        categories[category][1] += int(unresolved)
+        counts[symbol] = counts.get(symbol, 0) + 1
+    if not total:
+        raise ValueError("no samples")
+    return counts, total, compiled, anonymous, mapped, injected, categories
+
+
+def profile_pass(args, media, bins, sources, name, workload, engine, label, instructions, system):
+    heading = f"profile {name} / {engine} / {label}"
+    if system != "Linux":
+        return heading + ": skipped (Linux perf record required).\n"
+    # No profiler diagnostics reach public logs, including errors and guest output.
+    # Keep inject's generated ELF files and build-id cache in the same disposable tree.
+    with interrupt_signals(), tempfile.TemporaryDirectory(prefix="profile-", dir=args.out / "scratch") as temporary:
+        run_dir = Path(temporary).resolve()
+        try:
+            command, env = prepare_run(args, media, bins, sources, name, workload, engine, label, run_dir, run_dir / "prepare")
+            env["PERF_BUILDID_DIR"] = str(run_dir / "buildid")
+            if engine == "jit":
+                dumps = run_dir / "jitdump"
+                dumps.mkdir()
+                env["UNEMUPC_JITDUMP_DIR"] = str(dumps)
+            data, injected = run_dir / "perf.data", run_dir / "injected.data"
+            period = max(1, round(instructions / 10000))
+            quiet(["perf", "record", "--buildid-all", "--no-buildid-cache", "-e", "instructions:u", "-c", str(period),
+                   "-o", str(data), "--", *command], run_dir / "record.log", cwd=sources[label], env=env)
+            fallback = False
+            if engine == "jit":
+                try:
+                    quiet(["perf", "inject", "--jit", "-i", str(data), "-o", str(injected)],
+                          run_dir / "inject.log", cwd=run_dir, env=env)
+                    data = injected
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    fallback = True
+            report = run_dir / "samples.log"
+            quiet(["perf", "script", "-i", str(data), "-F", "ip,sym,dso"], report, stderr_log=run_dir / "script-errors.log", cwd=run_dir, env=env)
+            binary = bins[label]["user_media_win95"] if workload != "open" else command[0]
+            counts, total, compiled, anonymous, mapped, named, categories = profile_symbols(report.read_text(errors="replace"), engine, binary)
+            output = [heading + f": total samples {total}; compiled-code share {100 * compiled / total:.2f}%."]
+            if fallback:
+                output.append(heading + ": note: JIT injection unavailable; compiled-code mapping fallback used.")
+            elif engine == "jit" and not named:
+                output.append(heading + ": note: JIT injection produced no named samples; compiled-code mapping fallback used.")
+            if anonymous:
+                output.append(heading + ": note: anonymous executable samples grouped as compiled guest code (estimated).")
+            output.append(heading + ": DSO shares (unresolved shares of all samples in parentheses): "
+                          + "; ".join(f"{category} {100 * count / total:.2f}% ({100 * unresolved / total:.2f}%)"
+                                      for category, (count, unresolved) in categories.items()) + ".")
+            for symbol, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:25]:
+                output.append(f"{100 * count / total:6.2f}%  {symbol}")
+            return "\n".join(output) + "\n"
+        except (ValueError, OSError, subprocess.SubprocessError):
+            return heading + ": skipped (perf record/report or workload unavailable; private data removed).\n"
+
+
+def prepare_run(args, media, bins, sources, name, workload, engine, label, run_dir, prefix):
+    env = dict(os.environ, LC_ALL="C", UNEMUPC_PROBE_ENGINE=engine, TMPDIR=str(run_dir))
+    # Keep inherited private-probe options from changing the workload.
+    for key in list(env):
+        if key.startswith("UNEMUPC_USER_") or key.startswith("UNEMUPC_BENCH_") or key.startswith("UNEMUPC_PRIVATE_") or key == "UNEMUPC_JITDUMP_DIR":
+            env.pop(key)
+    if workload == "open":
+        command = [bins[label][name]]
+        # This probe takes its engine as an argument, not from the environment.
+        if name == "served_vga_stores":
+            command.append(engine)
+    else:
+        env.update(UNEMUPC_USER_WIN95_DIR=str(media / "win95/osr2-cd/windows95b.iso"),
+                   UNEMUPC_USER_DOS_FLOPPY=str(media / "win95/osr2-floppy/Boot.img"))
+        # Retained boot stages only check that this variable is set;
+        # they accept the ISO path without rebuilding setup media.
+        if workload == "win95-boot":
+            copy = run_dir / "stage3"
+            shutil.copytree(media / "win95-stage4", copy)
+            quiet([bins[label]["unemupc"], "media", "rollback", "--base", str(copy / "data.img"),
+                   "--journal", str(copy / "ide.journal"), "--to", "2", "--backup", str(run_dir / "rollback.backup")],
+                  prefix.with_suffix(".prepare.log"), cwd=sources[label], env=env)
+            env["UNEMUPC_USER_WIN95_STAGE3_DIR"] = str(copy)
+            test = "user_media_win95_stage4"
+        else:
+            # The demos disk builder rejects a symlinked source directory.
+            env.update(UNEMUPC_USER_WIN95_STAGE4_DIR=str((media / "win95-stage4").resolve()),
+                       UNEMUPC_USER_WIN95_STAGE5_DIR=str((media / "win95-stage5").resolve()),
+                       UNEMUPC_USER_VMDISP9X_DIR=str((media / "vmdisp9x/2d").resolve()),
+                       UNEMUPC_USER_WIN95_DEMOS_DIR=str((media / "win95-demos/src").resolve()),
+                       UNEMUPC_BENCH_STOP_AFTER_STEP=str(args.stop_after_step))
+            test = "user_media_win95_stage6_demos"
+        command = ["bash", "-c", 'set +x; UNEMUPC_USER_WIN95_KEY="$(cat "$1/win95/key.txt")" "$2" "$3" --exact --ignored --nocapture --test-threads 1',
+                   "bench", str(media), bins[label]["user_media_win95"], test]
+    return command, env
+
+
 def main(argv):
     args = arguments(argv)
     os.umask(0o077)
@@ -354,39 +539,7 @@ def main(argv):
                             prefix = args.out / f"{name}-{engine}-{pair}-{label}"
                             run_dir = scratch / prefix.name
                             run_dir.mkdir()
-                            env = dict(os.environ, LC_ALL="C", UNEMUPC_PROBE_ENGINE=engine, TMPDIR=str(run_dir))
-                            # Keep inherited private-probe options from changing the workload.
-                            for key in list(env):
-                                if key.startswith("UNEMUPC_USER_") or key.startswith("UNEMUPC_BENCH_") or key.startswith("UNEMUPC_PRIVATE_"):
-                                    env.pop(key)
-                            if workload == "open":
-                                command = [bins[label][name]]
-                                # This probe takes its engine as an argument, not from the environment.
-                                if name == "served_vga_stores":
-                                    command.append(engine)
-                            else:
-                                env.update(UNEMUPC_USER_WIN95_DIR=str(media / "win95/osr2-cd/windows95b.iso"),
-                                           UNEMUPC_USER_DOS_FLOPPY=str(media / "win95/osr2-floppy/Boot.img"))
-                                # Retained boot stages only check that this variable is set;
-                                # they accept the ISO path without rebuilding setup media.
-                                if workload == "win95-boot":
-                                    copy = run_dir / "stage3"
-                                    shutil.copytree(media / "win95-stage4", copy)
-                                    quiet([bins[label]["unemupc"], "media", "rollback", "--base", str(copy / "data.img"),
-                                           "--journal", str(copy / "ide.journal"), "--to", "2", "--backup", str(run_dir / "rollback.backup")],
-                                          prefix.with_suffix(".prepare.log"), cwd=sources[label], env=env)
-                                    env["UNEMUPC_USER_WIN95_STAGE3_DIR"] = str(copy)
-                                    test = "user_media_win95_stage4"
-                                else:
-                                    # The demos disk builder rejects a symlinked source directory.
-                                    env.update(UNEMUPC_USER_WIN95_STAGE4_DIR=str((media / "win95-stage4").resolve()),
-                                               UNEMUPC_USER_WIN95_STAGE5_DIR=str((media / "win95-stage5").resolve()),
-                                               UNEMUPC_USER_VMDISP9X_DIR=str((media / "vmdisp9x/2d").resolve()),
-                                               UNEMUPC_USER_WIN95_DEMOS_DIR=str((media / "win95-demos/src").resolve()),
-                                               UNEMUPC_BENCH_STOP_AFTER_STEP=str(args.stop_after_step))
-                                    test = "user_media_win95_stage6_demos"
-                                command = ["bash", "-c", 'set +x; UNEMUPC_USER_WIN95_KEY="$(cat "$1/win95/key.txt")" "$2" "$3" --exact --ignored --nocapture --test-threads 1',
-                                           "bench", str(media), bins[label]["user_media_win95"], test]
+                            command, env = prepare_run(args, media, bins, sources, name, workload, engine, label, run_dir, prefix)
                             raw, counter = prefix.with_suffix(".raw.log"), prefix.with_suffix(".counter.log")
                             if system == "Darwin":
                                 measured = ["/usr/bin/time", "-l", "-o", str(counter), *command]
@@ -422,6 +575,12 @@ def main(argv):
                             shutil.rmtree(run_dir)
                     rows[name, engine] = variants
             summary = render(rows, pins, ref)
+            for name, workload in workloads:
+                if workload in args.profile:
+                    for engine in args.engines:
+                        for label in (["A", "B"] if args.profile_a else ["B"]):
+                            instructions = statistics.mean(r["instructions"] for r in rows[name, engine][label])
+                            summary += profile_pass(args, media, bins, sources, name, workload, engine, label, instructions, system)
             (args.out / "summary.md").write_text(summary)
             print(summary, end="")
     finally:
@@ -660,7 +819,11 @@ if __name__ == "__main__":
         if sys.argv[1:] == ["--self-test"]:
             selftest()
         else:
-            main(sys.argv[1:])
+            with interrupt_signals():
+                main(sys.argv[1:])
+    except BenchInterrupted as error:
+        print("bench: interrupted; private profile data removed", file=sys.stderr)
+        sys.exit(128 + error.number)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         # Subprocess diagnostics can contain media bytes; publish only our own errors.
         print("bench: " + (str(error) if isinstance(error, ValueError) else "operation failed; inspect private local logs"), file=sys.stderr)

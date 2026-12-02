@@ -1676,6 +1676,7 @@ dependencies = [
  "device",
  "devices",
  "journal-files",
+ "libc",
  "machine",
  "machine-file",
  "testkit",

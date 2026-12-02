@@ -24,6 +24,8 @@ extern crate self as pc_harness;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+pub mod jitdump;
+
 use anyhow::{Context, Result};
 use assembly::{
     AssembledMachine, ConsoleProbe, DeviceId, InjectionSchedule, KeyboardStimulus, MachineConfig,
@@ -45,8 +47,10 @@ use video::{render_text_mode, Frame, TextGrid, TextModeState};
 /// throughput without changing guest results; boot and DOOM stayed within noise.
 /// See `backlog/docs/design/machine-files.md` §CPU engine.
 pub fn jit_backend() -> x86jit_cranelift::JitBackend {
-    x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None)
-        .with_compile_workers(1)
+    let backend = x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None)
+        .with_compile_workers(1);
+    jitdump::attach(&backend);
+    backend
 }
 
 /// Consecutive halted PIT clocks with no interrupt before the boot machine

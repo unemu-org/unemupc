@@ -1001,6 +1001,57 @@ the A/A instruction range divided by its mean. With only one pair, no noise
 verdict is possible. This is a practical spread estimate, not a significance
 test; use more repeats for close results.
 
+The optional dispatch input `profile` (default empty, off) accepts a
+comma-separated subset of `open,win95-boot,win95-game`, or `all`. Locally pass
+`--profile win95-boot` (or `--profile all`). After all A/B counter passes, it
+runs each selected command once more per selected engine, for B only.
+`profile_a: true` / `--profile-a` also profiles A. `open` selects both open
+examples when available. Missing-media workloads remain skipped.
+
+On Linux the extra pass uses `perf record -e instructions:u` with a fixed
+sample period derived from that variant's measured instruction count, targeting
+10,000 samples per run. It records self time without call graphs; cycles are
+not sampled. Each profile adds approximately one workload runtime plus sampling
+and symbol-processing overhead. With three A/B pairs, profiling B for all
+workloads adds one run to six (about 17% more execution time before overhead);
+including A adds two (about 33%). Builds are reused. Select fewer workloads or
+pairs when close to the job's unchanged 170-minute limit. These are run-count
+estimates; the runner's actual overhead must be measured.
+
+The shared harness backend reads `UNEMUPC_JITDUMP_DIR` before compiling any
+units, enabling the same zero-filled jitdump writer as `unemupc --jitdump`.
+The profile driver sets it only for JIT profile passes. On Linux the writer
+keeps an executable mapping of its dump so `perf inject --jit` can discover it.
+Initialization opens and constructs one writer under a lock, including concurrent
+first use. The dump still contains zero-filled code bodies only.
+
+Profiles retain DSO build IDs without populating the persistent build-id cache;
+local binaries remain available throughout symbol processing. Valid Rust closure
+and const-generic names are kept. All compiled guest symbols collapse into one
+`compiled guest code` row; its share is also in the header even when below the
+top 25. The `memfd:x86jit-code` backing is counted there even when injection fails
+or succeeds without producing named samples; the latter prints a fallback note.
+Other anonymous executable samples are estimated as compiled guest code for JIT
+runs, with a separate estimate note because they can include host mappings.
+
+Profiles print only the workload/engine/variant, total samples, compiled-code
+share, and up to 25 host symbols ranked by self sample share. One DSO category
+line gives shares for the main binary, libc, loader, vdso, compiled guest code
+and other; parentheses give each category's unresolved share of all samples.
+Classification uses DSO basenames internally and prints only these fixed category
+names, never paths or arbitrary DSO names. This locates unresolved samples in
+system libraries or the main binary. Unresolved includes missing symbols and
+host symbols with paths or addresses rejected by the publication sanitizer;
+these become `unresolved host code`. Profiler diagnostics, raw samples, JIT
+names, addresses, media paths and guest output stay private.
+
+Unavailable recording/reporting prints a fixed skip note without failing the
+comparison; macOS prints a Linux-only note. Every profile pass deletes its perf
+data, injected files, jitdump directory, generated ELF files and private logs,
+on success, failure, SIGINT or SIGTERM. On interruption the driver stops the
+profiler and workload process group, waits for its child, and only then removes
+private files. No profile artifacts are uploaded.
+
 The media root defaults to `/bench-media` and can be changed with `--media`.
 The runner mounts it read-only via `vars.BENCH_MEDIA_HOST_DIR`. Retained stage
 copies and media temporary files stay inside the output workspace: the driver
@@ -1023,7 +1074,7 @@ the isolated cost of executing that step.
 **Privacy:** raw user-media output can contain commercial screen text, frame
 data and hot code addresses. Every run redirects all output to private files
 (mode 600). Only pass/fail, retired counts and milestones, host instructions,
-cycles, wall seconds and peak RSS may enter the public summary. Never print the
+cycles, wall seconds, peak RSS and the reduced host profile described above may enter the public summary. Never print the
 product key, raw output, FINDINGS details or frame hashes. Never upload the
 output directory as an artifact. The workflow appends only `summary.md` to the
 job summary and removes the entire output directory, including scratch images
