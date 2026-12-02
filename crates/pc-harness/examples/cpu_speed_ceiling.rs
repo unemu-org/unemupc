@@ -16,7 +16,7 @@ mod user_speed;
 
 fn main() {
     assert!(
-        include_str!("../../../Cargo.lock").contains("2759b98660cd84884a4860cbd74880eb65d850f2")
+        include_str!("../../../Cargo.lock").contains("15161ef1723111b662dd7685cd8f611bdf4ff5eb")
     );
     for (board, chip) in [(BoardModel::Ibm5170, CpuChip::I80286)]
         .into_iter()

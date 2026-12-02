@@ -494,7 +494,7 @@ fn capture(chip: CpuChip, word: bool, splits: &[u64]) -> Option<Capture> {
 
 pub fn sb16_opl3(chip: CpuChip) {
     assert!(
-        include_str!("../../../../Cargo.lock").contains("2759b98660cd84884a4860cbd74880eb65d850f2")
+        include_str!("../../../../Cargo.lock").contains("15161ef1723111b662dd7685cd8f611bdf4ff5eb")
     );
     for word in [false, true] {
         let Some(whole) = capture(chip, word, &[]) else {
