@@ -31,7 +31,7 @@ mod fixtures;
 #[path = "support/session.rs"]
 pub mod session;
 
-const CPU_REV: &str = "15161ef1723111b662dd7685cd8f611bdf4ff5eb";
+const CPU_REV: &str = "260351feb926619032660a41d741433d11db2d0e";
 const VDISK_BASE: u64 = 0x100000;
 
 /// The record the FreeDOS kernel copies to FFFF:0010 (InstallVDISK): a VDISK

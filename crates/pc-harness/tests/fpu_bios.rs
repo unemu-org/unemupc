@@ -86,7 +86,7 @@ fn kiselev_irq13_chains_to_int2_for_numeric_errors() {
         return;
     };
     assert!(
-        include_str!("../../../Cargo.lock").contains("#15161ef1723111b662dd7685cd8f611bdf4ff5eb")
+        include_str!("../../../Cargo.lock").contains("#260351feb926619032660a41d741433d11db2d0e")
     );
     // Kiselev 8088 BIOS, bios.asm int_75: both EOIs precede software INT 02h.
     // The guest keeps that firmware vector and replaces only INT 02h.

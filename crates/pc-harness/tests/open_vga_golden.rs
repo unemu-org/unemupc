@@ -24,7 +24,7 @@ mod serving;
 #[path = "support/at_games.rs"]
 mod support;
 
-const CPU_REV: &str = "15161ef1723111b662dd7685cd8f611bdf4ff5eb";
+const CPU_REV: &str = "260351feb926619032660a41d741433d11db2d0e";
 const FETCH_SCRIPT: &str = include_str!("../../../vendor/vgabios/fetch.sh");
 
 // Both counts moved with the switch from the Kiselev AT-reset BIOS to the
