@@ -1078,3 +1078,42 @@ fn attribute_palette_writes_accept_both_pas_values_without_changing_protocol() {
         }
     }
 }
+
+#[test]
+fn scanout_invalidation_tracks_stores_registers_latches_reset_and_restore() {
+    let mut b = bus();
+    planar(&mut b);
+    card(&mut b).clear_scanout_changes();
+    let initial = card(&mut b).scanout_changes();
+    for port in [0x3b4, 0x3c4, 0x3ce, 0x3c7, 0x3c8] {
+        out(&mut b, port, 1);
+    }
+    for _ in 0..3 {
+        input(&mut b, 0x3ba);
+        b.tick(VClock::from_pit(1).0);
+    }
+    assert_eq!(card(&mut b).scanout_changes(), initial);
+    b.mmio_write(MEMORY_BASE, 4, 0x12345678).unwrap();
+    assert!(card(&mut b).scanout_changes().1);
+    card(&mut b).clear_scanout_changes();
+    assert!(!card(&mut b).scanout_changes().1);
+    reg(&mut b, 0x3b4, 0x0d, 1);
+    let programmed = card(&mut b).scanout_changes().0;
+    assert_ne!(programmed, initial.0);
+    let edge = card(&mut b).next_frame_after(VClock::from_pit(1)).unwrap();
+    b.tick(edge.0);
+    assert_ne!(
+        card(&mut b).scanout_changes().0,
+        programmed,
+        "latched display start invalidates separately from its write"
+    );
+    let snapshot = card(&mut b).save();
+    let before = card(&mut b).scanout_changes().0;
+    card(&mut b).reset();
+    assert_ne!(card(&mut b).scanout_changes().0, before);
+    card(&mut b).clear_scanout_changes();
+    let before = card(&mut b).scanout_changes().0;
+    card(&mut b).restore(&snapshot).unwrap();
+    assert_ne!(card(&mut b).scanout_changes().0, before);
+    assert!(card(&mut b).scanout_changes().1);
+}

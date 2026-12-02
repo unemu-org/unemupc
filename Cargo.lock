@@ -1682,6 +1682,8 @@ dependencies = [
  "sha2",
  "testkit",
  "toml",
+ "unemu-core-api",
+ "unemu-pc-core",
  "video",
  "x86jit-core",
  "x86jit-cranelift",

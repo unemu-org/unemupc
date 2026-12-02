@@ -242,6 +242,8 @@ pub struct Vga {
     now: VClock,
     trace: device::TraceBuffer,
     vbe: Option<BochsVbe>,
+    scanout_generation: u64,
+    planes_dirty: std::cell::Cell<bool>,
 }
 
 impl Vga {
@@ -276,6 +278,8 @@ impl Vga {
             now: VClock::ZERO,
             trace: device::TraceBuffer::default(),
             vbe: None,
+            scanout_generation: 0,
+            planes_dirty: std::cell::Cell::new(true),
         }
     }
 
@@ -295,6 +299,19 @@ impl Vga {
     #[must_use]
     pub fn bochs_vbe(&self) -> Option<&BochsVbe> {
         self.vbe.as_ref()
+    }
+
+    /// Observation invalidation for IBM VGA/XGA Technical Reference Manual,
+    /// Graphics and Alphanumeric Modes. Registers and retrace-latched state
+    /// use a generation; stores only set a flag, including the plain MMIO path.
+    /// See observation.md §Frame stops. Neither value is guest hardware state.
+    pub fn scanout_changes(&self) -> (u64, bool) {
+        (self.scanout_generation, self.planes_dirty.get())
+    }
+
+    /// Acknowledge plane writes only after a successful display capture.
+    pub fn clear_scanout_changes(&self) {
+        self.planes_dirty.set(false);
     }
 
     fn dispi_enabled(&self) -> bool {
@@ -697,6 +714,15 @@ impl Vga {
         }
     }
     fn write_port_byte(&mut self, port: u16, value: u8) {
+        // Index selection and DAC address traffic do not change the picture.
+        if matches!(
+            port,
+            0x102 | 0x46e8 | 0x3c2 | 0x3c3 | 0x3c5 | 0x3c6 | 0x3c9 | 0x3cf
+        ) || port == self.active_crtc() + 1
+            || (port == 0x3c0 && (self.ac_data || (self.ac_address ^ value) & 0x20 != 0))
+        {
+            self.scanout_generation = self.scanout_generation.wrapping_add(1);
+        }
         match port {
             0x3C3 => {
                 self.subsystem_enable = value & 1;
@@ -870,6 +896,7 @@ impl Vga {
         } else {
             (address, 15)
         };
+        self.planes_dirty.set(true);
         let rotated = value.rotate_right(u32::from(self.graphics[3] & 7));
         let mode = self.graphics[5] & 3;
         for p in 0..4 {
@@ -1187,6 +1214,7 @@ impl Device for Vga {
             // store the same values, so the raster need not be located.
             self.now = now;
         } else if now >= self.now {
+            let before = (self.display_start, self.display_row, self.display_pan);
             let previous = self.raster_timing(self.now);
             let current = self.raster_timing(now);
             let start = current.retrace.0;
@@ -1197,6 +1225,9 @@ impl Device for Vga {
             }
             if current.edge_count(end) > previous.edge_count(end) {
                 self.display_pan = self.attribute[0x13];
+            }
+            if before != (self.display_start, self.display_row, self.display_pan) {
+                self.scanout_generation = self.scanout_generation.wrapping_add(1);
             }
             self.now = now;
         }
@@ -1225,7 +1256,9 @@ impl Device for Vga {
     fn reset(&mut self) {
         let policy = self.trace.policy();
         let vbe = self.vbe.take();
+        let generation = self.scanout_generation.wrapping_add(1);
         *self = Self::new();
+        self.scanout_generation = generation;
         self.trace.set_policy(policy);
         if let Some(vbe) = vbe {
             vbe.reset();
@@ -1389,6 +1422,7 @@ impl Device for Vga {
         if let (Some(vbe), Some(regs)) = (&candidate.vbe, dispi) {
             vbe.restore(regs);
         }
+        candidate.scanout_generation = self.scanout_generation.wrapping_add(1);
         *self = candidate;
         Ok(())
     }

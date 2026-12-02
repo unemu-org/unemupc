@@ -86,6 +86,9 @@ struct Display {
     boundary_picture: bool,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+type CaptureMeter = (fn() -> u64, Cell<u64>);
+
 /// A running PC behind the contract: an assembled machine and the host-side
 /// encoders.
 pub struct PcMachine {
@@ -95,6 +98,10 @@ pub struct PcMachine {
     description: MachineDescription,
     displays: Vec<Display>,
     serial: u64,
+    #[cfg(any(test, feature = "test-support"))]
+    full_frame_capture: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    capture_meter: Option<CaptureMeter>,
     audio: PulledAudio,
     keyboard: HostKeyboard,
     mouse: PcMouse,
@@ -121,6 +128,57 @@ pub struct PcMachine {
     pub mouse_log: Vec<(u64, Vec<crate::MouseInput>)>,
 }
 
+/// Capture controls and inspection for tests in the PC harness layer.
+#[cfg(feature = "test-support")]
+impl PcMachine {
+    /// Inspect the assembly without changing the execution boundary.
+    pub fn assembled_for_test(&self) -> &AssembledMachine {
+        &self.assembled
+    }
+
+    /// Program devices or queue synthetic DMA between bounded runs.
+    pub fn assembled_mut_for_test(&mut self) -> &mut AssembledMachine {
+        &mut self.assembled
+    }
+
+    /// Inspect the device ordering used by synthetic DMA probes.
+    pub fn config_for_test(&self) -> &MachineConfig {
+        &self.config
+    }
+
+    /// Recover the owned assembly when rebuilding a test's DMA wiring.
+    pub fn into_assembled_for_test(self) -> AssembledMachine {
+        self.assembled
+    }
+
+    /// Select the unconditional reference without changing guest execution.
+    pub fn set_full_frame_capture_for_test(&mut self, full: bool) {
+        self.full_frame_capture = full;
+    }
+
+    /// Meter only capture work with a host counter supplied by the test.
+    pub fn set_capture_meter_for_test(&mut self, read: fn() -> u64) {
+        self.capture_meter = Some((read, Cell::new(0)));
+    }
+
+    /// Read the accumulated capture work without another presentation.
+    pub fn capture_instructions_for_test(&self) -> Option<u64> {
+        self.capture_meter.as_ref().map(|(_, total)| total.get())
+    }
+
+    /// Read the retained serial without triggering a capture-now request.
+    pub fn picture_serial_for_test(&self) -> u64 {
+        self.serial
+    }
+
+    /// Check whether a capture reached the sink before frame consumption.
+    pub fn has_pending_frame_for_test(&self, display: DisplayId) -> bool {
+        self.displays
+            .get(usize::from(display.0))
+            .is_some_and(|display| display.sink.latest.borrow().is_some())
+    }
+}
+
 fn error(kind: ErrorKind, error: impl std::fmt::Display) -> Error {
     Error::new(kind, error.to_string())
 }
@@ -144,6 +202,30 @@ fn slot_of(controller: DeviceId, unit: u8) -> Option<SlotId> {
 }
 
 impl PcMachine {
+    fn capture_display(&self, device: DeviceId) -> Result<(), assembly::ObservationError> {
+        #[cfg(any(test, feature = "test-support"))]
+        let before = self.capture_meter.as_ref().map(|(read, _)| read());
+        let result = self.capture_display_unmetered(device);
+        #[cfg(any(test, feature = "test-support"))]
+        if let (Some(before), Some((read, total))) = (before, &self.capture_meter) {
+            total.set(total.get() + read() - before);
+        }
+        result
+    }
+
+    fn capture_display_unmetered(
+        &self,
+        device: DeviceId,
+    ) -> Result<(), assembly::ObservationError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.full_frame_capture {
+            self.assembled.capture_text(device)?;
+            return Ok(());
+        }
+        self.assembled.capture_display_if_changed(device)?;
+        Ok(())
+    }
+
     /// Wrap a machine the caller assembled, for machine-file starts and
     /// preset-based tests. Stored-image starts use [`crate::PcCore::create_machine`]
     /// over the provider's launch document and content/storage objects.
@@ -281,6 +363,10 @@ impl PcMachine {
             description,
             displays,
             serial: 0,
+            #[cfg(any(test, feature = "test-support"))]
+            full_frame_capture: false,
+            #[cfg(any(test, feature = "test-support"))]
+            capture_meter: None,
             audio,
             keyboard: HostKeyboard::default(),
             mouse: PcMouse::default(),
@@ -723,7 +809,7 @@ impl Machine for PcMachine {
                 Ok(RunOutcome::RetiredCapReached) => {
                     self.take_speaker_trace();
                     if let Some(device) = frame_edge {
-                        if let Err(failure) = self.assembled.capture_text(device) {
+                        if let Err(failure) = self.capture_display(device) {
                             self.status = Status::Failed;
                             return Err(error(ErrorKind::Guest, failure));
                         }
@@ -810,8 +896,7 @@ impl Machine for PcMachine {
             .ok_or_else(|| Error::new(ErrorKind::Usage, "no such display"))?
             .device;
         if !self.displays[index].boundary_picture {
-            self.assembled
-                .capture_text(device)
+            self.capture_display(device)
                 .map_err(|e| error(ErrorKind::Unsupported, e))?;
         }
         let display = &mut self.displays[index];

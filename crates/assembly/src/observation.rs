@@ -89,6 +89,17 @@ impl AssembledMachine {
         })
     }
 
+    /// Present only when scanout may have changed since the preceding call.
+    /// A clean retrace leaves the subscribers' owned picture untouched without
+    /// rasterising. Linear displays compare visible raw bytes at each boundary.
+    /// Legacy cards still capture on every call; the ordinary capture API remains
+    /// an unconditional observation.
+    /// See `backlog/docs/design/observation.md`, §Frame stops.
+    pub fn capture_display_if_changed(&self, device: DeviceId) -> Result<bool, ObservationError> {
+        self.observation
+            .capture_display_if_changed(self.machine.bus(), self.machine.cpu(), device)
+    }
+
     /// Capture all selected displays from this machine at the same boundary.
     pub fn capture_displays(&self) -> Result<Vec<(DeviceId, DisplayCapture)>, ObservationError> {
         self.observation
@@ -258,7 +269,21 @@ pub struct Observation {
     /// DISPI interfaces of the bound displays that have one.
     linear: BTreeMap<DeviceId, devices::BochsVbe>,
     audio: RefCell<AudioObservation>,
+    scanouts: RefCell<BTreeMap<DeviceId, RetainedScanout>>,
+    linear_scratch: RefCell<Vec<u8>>,
     pub(crate) speaker_trace: Option<crate::speaker_trace::SpeakerTrace>,
+}
+
+struct RetainedScanout {
+    stamp: ScanoutStamp,
+    bytes: Vec<u8>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ScanoutStamp {
+    generation: u64,
+    dispi: Option<(bool, bool)>,
+    linear: Option<devices::LinearScanout>,
 }
 
 #[derive(Default)]
@@ -370,6 +395,7 @@ impl Observation {
     /// and audio phase; it does not add routes. Flush audio to the desired epoch
     /// boundary before calling this method.
     pub fn configure_output(&mut self, output: OutputConfig) {
+        self.scanouts.get_mut().clear();
         self.audio.get_mut().capture = match output.audio_sink {
             AudioSinkKind::None => None,
             AudioSinkKind::Capture => Some(CaptureAudioSink::with_frame_limit(
@@ -465,6 +491,7 @@ impl Observation {
         sink: Box<dyn FrameSink>,
     ) -> Result<(), ObservationError> {
         self.text_route(device)?;
+        self.scanouts.get_mut().remove(&device);
         self.displays
             .entry(device)
             .or_default()
@@ -574,6 +601,9 @@ impl Observation {
         memory: Option<&cpu::X86JitCpu>,
         device: DeviceId,
     ) -> Result<Frame, ObservationError> {
+        // An unconditional observer can replace the sinks independently of a
+        // retained stamp (including a bus-only capture without linear RAM).
+        self.scanouts.borrow_mut().remove(&device);
         #[cfg(feature = "host-profile")]
         let _span = bus.profile().span(device::profile::ProfilePhase::Frame);
         let route = self.text_route(device)?;
@@ -602,15 +632,87 @@ impl Observation {
                 .ok_or(ObservationError::ScanoutUnavailable(device))?;
             Frame::Text(render_text_mode(&state))
         };
+        self.present_display(device, &frame);
+        Ok(frame)
+    }
+
+    fn present_display(&self, device: DeviceId, frame: &Frame) {
         if let Some(subscribers) = self.displays.get(&device) {
             if let Some(capture) = &mut *subscribers.capture.borrow_mut() {
-                capture.present(&frame);
+                capture.present(frame);
             }
             for sink in &mut *subscribers.sinks.borrow_mut() {
-                sink.present(&frame);
+                sink.present(frame);
             }
         }
-        Ok(frame)
+    }
+
+    fn capture_display_if_changed(
+        &self,
+        bus: &Bus,
+        memory: &cpu::X86JitCpu,
+        device: DeviceId,
+    ) -> Result<bool, ObservationError> {
+        let route = self.text_route(device)?;
+        let Some(vga) = bus
+            .device(route.device_index)
+            .and_then(|producer| producer.as_any())
+            .and_then(|producer| producer.downcast_ref::<devices::Vga>())
+        else {
+            self.capture_display(bus, Some(memory), device)?;
+            return Ok(true);
+        };
+        let linear = vga.bochs_vbe().and_then(|vbe| vbe.linear_scanout());
+        #[cfg(feature = "host-profile")]
+        let _span = linear.map(|_| bus.profile().span(device::profile::ProfilePhase::Frame));
+        let (generation, planes_dirty) = vga.scanout_changes();
+        let stamp = ScanoutStamp {
+            generation,
+            dispi: vga.bochs_vbe().map(|vbe| (vbe.enabled(), vbe.dac_8bit())),
+            linear,
+        };
+        let mut bytes = self.linear_scratch.borrow_mut();
+        if let Some(scanout) = linear {
+            let len = usize::try_from(scanout.byte_len())
+                .map_err(|_| ObservationError::ScanoutUnavailable(device))?;
+            bytes.resize(len, 0);
+            memory
+                .read_mem(devices::bochs_vbe::LFB_BASE + scanout.offset, &mut bytes)
+                .map_err(|_| ObservationError::ScanoutUnavailable(device))?;
+        }
+        let mut scanouts = self.scanouts.borrow_mut();
+        if !planes_dirty
+            && scanouts.get(&device).is_some_and(|previous| {
+                previous.stamp == stamp && (linear.is_none() || previous.bytes == *bytes)
+            })
+        {
+            return Ok(false);
+        }
+        let previous = scanouts.remove(&device);
+        drop(scanouts);
+        let retained_bytes = if let Some(scanout) = linear {
+            let palette = vga
+                .graphics_scanout()
+                .ok_or(ObservationError::ScanoutUnavailable(device))?
+                .palette;
+            let frame = linear_pixels(&scanout, bytes.clone(), &palette);
+            self.present_display(device, &frame);
+            // Reuse both raw buffers on the next retrace. Captures inspect only
+            // the visible span; guest stores keep the ordinary RAM fast path.
+            std::mem::replace(&mut *bytes, previous.map(|p| p.bytes).unwrap_or_default())
+        } else {
+            self.capture_display(bus, Some(memory), device)?;
+            Vec::new()
+        };
+        vga.clear_scanout_changes();
+        self.scanouts.borrow_mut().insert(
+            device,
+            RetainedScanout {
+                stamp,
+                bytes: retained_bytes,
+            },
+        );
+        Ok(true)
     }
 
     /// Drain one route's complete byte batch for distribution by the host.
@@ -637,6 +739,7 @@ impl Observation {
     /// Start a fresh capture epoch without resetting guest hardware.
     /// Configured last-frame sinks are cleared; external subscribers own their lifecycle.
     pub fn start_epoch(&self) {
+        self.scanouts.borrow_mut().clear();
         for subscribers in self.displays.values() {
             let mut capture = subscribers.capture.borrow_mut();
             if capture.is_some() {

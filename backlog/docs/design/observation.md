@@ -78,8 +78,35 @@ retained cap. Reset then recomputes it exactly as an ordinary run does.
 An earlier deadline or step limit wins; simultaneous frame, deadline and step
 limits choose the frame, after natural halt and execution failures.
 
-At a frame stop the existing `AssembledMachine::capture_text` path renders and
-owns the picture before `run` returns. Subsequent `frame()` calls reuse it,
+At a frame stop `AssembledMachine::capture_display_if_changed` renders and
+owns the picture before `run` returns when scanout may have changed. VGA
+register writes and changes to retrace-latched display state advance a host-only
+generation; accepted aperture stores set one dirty flag. These observation
+markers are not serialized hardware state, and reset/restore invalidate them.
+Bochs VBE linear RAM stays on the CPU's ordinary RAM path, with no observation
+watches or additional per-store work. At each capture boundary the facade reads
+only the byte span from the display start to the last visible pixel into a
+reusable buffer and compares it with the raw bytes of the last presented frame.
+The slice comparison uses byte equality rather than hashing or pixel decoding.
+Geometry, stride, display start and DISPI state are part of the retained stamp;
+palette and other VGA registers are covered by the generation. A different stamp
+forces a full capture, including a page flip to bytes changed while off-screen.
+
+When bytes and stamp are unchanged and there are no VGA plane writes, a boundary
+does not rasterise or present to subscribers; the PC reuses its owned raster and
+serial. Linear captures still read and compare raw bytes on idle boundaries.
+Identical linear stores and stores outside the visible span do not trigger a
+capture. VGA plane writes remain conservative, as do changes in stride padding
+inside the raw span. Changed frames retain the existing whole-frame renderer and
+pixel comparison, so a change that produces identical pixels keeps its serial.
+Dirty-row rendering is deliberately omitted: VGA
+addressing and palette changes can affect the whole image, and the inexpensive
+idle path avoids that extra renderer contract. Unconditional `capture_text`
+remains available as the reference and for callers requesting every capture.
+New subscribers, output reconfiguration and capture epochs invalidate retained
+stamps, ensuring the next capture reaches the new sink.
+
+Subsequent `frame()` calls reuse the boundary picture,
 including after later framebuffer writes. A run without `stop_on_frame`
 restores capture-now behavior, preserving existing observation harnesses and
 viewers. This is a whole-frame observation at retrace, not a reconstruction of

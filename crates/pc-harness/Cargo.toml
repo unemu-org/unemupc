@@ -46,3 +46,8 @@ x86jit-core.workspace = true
 machine-file = { workspace = true, features = ["test-support"] }
 machine = { workspace = true, features = ["reference-scheduler"] }
 assembly = { workspace = true, features = ["reference-scheduler", "test-support"] }
+
+# Keep compiled-engine capture verification in the PC harness layer.
+unemu-pc-core = { workspace = true, features = ["test-support"] }
+unemu-core-api.workspace = true
+cpu = { workspace = true, features = ["jit-counters"] }

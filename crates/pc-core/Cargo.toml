@@ -15,7 +15,7 @@ layer = "emulation"
 
 [features]
 # The keyboard bytes and mouse segments delivered at each boundary, for the
-# replay tests of the crates that drive a PC.
+# replay tests and capture probes of the crates that drive a PC.
 test-support = []
 
 [dependencies]

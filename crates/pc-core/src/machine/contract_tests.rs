@@ -1026,3 +1026,6 @@ fn review_optical_reader_addition_hashes_every_byte_in_bounded_reads() {
         0x5A
     );
 }
+
+#[path = "capture_tests.rs"]
+mod capture_tests;
