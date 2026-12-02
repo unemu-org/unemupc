@@ -1759,8 +1759,9 @@ READ(12), SEEK, READ TOC and MODE SENSE(6)/(10). MMC READ TOC/PMA/ATIP formats
 0 and 1 return tracks and lead-out in LBA or MSF addressing. MODE SENSE returns
 readonly error-recovery (01h), CD-ROM parameters (0Dh), audio-control (0Eh)
 and CD capabilities/mechanism (2Ah) pages, separately or with page 3Fh;
-changeable masks are zero and default pages are available. Accepting the
-read-only audio-control page does not implement audio playback.
+default pages are available. Page 0Eh exposes channel routing, volume and SOTC;
+MODE SELECT(6)/(10) accepts that page through bounded data-out PIO blocks.
+Other pages remain read-only with zero changeable masks.
 
 Unsupported requests finish with CHECK CONDITION (ATA ERR, sense-key nibble
 in Error) and ILLEGAL REQUEST sense. REQUEST SENSE returns fixed sense data
@@ -1792,8 +1793,8 @@ verified in bounded chunks before being exposed. Runtime reader additions use
 buffer without another whole-image copy.
 All bases remain read-only; there is no CD write or journal path. Future image
 formats can implement this interface with track-aware raw-sector decoding and
-sector-error lookup without changing the packet protocol. No raw reads, CD
-playback, subchannel data, error map or DPM implementation is included now.
+sector-error lookup without changing the packet protocol. Recorded subchannels, error maps and DPM are not implemented. Synthesized
+current-position Q data and BIN/CUE raw/audio sectors are described below.
 
 Machine-file lowering uses the existing drive and immutable-base seams, and
 CD catalogues reuse the removable-media list shape. `image` is optional and
@@ -1805,6 +1806,51 @@ name, SHA-256, byte length, `iso` format and readonly policy. Adding content
 checks the full hash before exposing it; insert/eject/next act only between
 transfers and respect the guest's tray lock. Guest execution uses no host path,
 wall clock, randomness or threads.
+
+### Mixed-mode BIN/CUE and CD-DA
+
+`assembly::cue::CueMedia` resolves file-relative CUE indices into immutable
+sector spans. Generated PREGAP spans return zero bytes; stored INDEX 00 spans
+retain their BIN contents. Their position has index 0 and a negative track-relative
+LBA (MSF reports the countdown magnitude). Track starts, control bits and leadout
+reach READ TOC through `CdMedia::tracks`; the leadout inherits the final track's
+control bits. Absolute MSF includes 150 frames; relative MSF does not.
+
+`CdMedia::read_raw`, `sector_kind` and `position` supplement cooked reads. These
+fallible sector and synthesized-position methods leave the media seam open for
+recorded CloneCD subchannels and sector-error maps without implementing either.
+Raw data/audio sectors are 2352 bytes. MODE1/2048 has no raw header or parity to
+return and rejects requests for those fields; READ CD user-data reads still work.
+MODE2/2352 supports raw reads and XA Form 1 cooked data; Form 2 rejects READ(10).
+All sector bytes pass through the read-only media interface. Optical media have
+no overlay writes; a future immutable layer reader can replace a BIN reader.
+
+PLAY AUDIO(10), PLAY AUDIO MSF, PAUSE/RESUME and STOP PLAY/SCAN control a shared
+`CdAudio` endpoint. READ SUB-CHANNEL format 01h reports playing (11h), paused
+(12h), completed (13h), error (14h) or no status (15h), track, index and current
+absolute/relative LBA or MSF. Completion/error status is consumed only when its byte reaches the host. READ CD
+(BEh) and READ CD MSF (B9h) select sync, header/subheader, user data and EDC/ECC;
+Field combinations follow MMC-2 §6.1.15, Table 225 for the actual sector
+format; the expected type filters that format. An empty selection returns no
+data. Type "any" stops at a data/audio transition. PIO filling reads sector
+content lazily; MODE2 classification reads only its eight-byte subheader.
+C2/error and recorded-subchannel selections are rejected explicitly. READ(10)
+and READ(12) of audio report ILLEGAL MODE FOR THIS TRACK (05/64/00).
+Data reads and seeks stop playback and update the reported head position.
+Audio entering a data track reports 05/63/00 at its first sector, including
+INDEX 00, independently of the audio cable. The current SOTC bit stops playback
+at the next track crossing; changing it preserves the requested endpoint.
+PLAY AUDIO MSF with FF:FF:FF preserves the sample and clock phase while changing
+the endpoint.
+
+SFF-8020i revision 2.6, §10.8.6 (Table 60), §§10.8.7–10.8.9 and
+§10.8.18 (Tables 115–116) specify these commands and fields. MMC command
+opcodes are used for READ CD/MSF and STOP PLAY/SCAN. Service remains immediate;
+mechanical seek and spin-up timing are not modelled. Snapshot version 4 preserves
+playback epoch, frame position, pause phase, audio page, pending playback error
+and raw/data-out state. Version 3 restores with no pending playback error;
+version 2 snapshots restore with idle audio. Presentation history is excluded.
+See [audio design § CD audio](audio.md#cd-audio).
 
 ### Validation
 

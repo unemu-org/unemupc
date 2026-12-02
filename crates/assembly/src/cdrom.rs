@@ -153,12 +153,12 @@ pub(crate) fn mount(
                 .map(|m| m.entries.len())
                 .sum::<usize>();
         for (i, entry) in list.entries.iter().enumerate() {
-            media.push(Box::new(mount_iso(
+            media.push(mount_iso(
                 &entry.image,
                 entry.expected_sha256,
                 entry.name.clone(),
                 bases.get(start + i).and_then(Option::as_ref),
-            )?));
+            )?);
         }
         if list.empty {
             None
@@ -166,12 +166,12 @@ pub(crate) fn mount(
             Some(list.inserted)
         }
     } else {
-        media.push(Box::new(mount_iso(
+        media.push(mount_iso(
             &drive.image,
             drive.expected_sha256,
             "ISO image".into(),
             bases.get(index).and_then(Option::as_ref),
-        )?));
+        )?);
         Some(0)
     };
     Atapi::new(cfg.base, cfg.control, media, inserted)
@@ -183,11 +183,18 @@ fn mount_iso(
     expected: Option<[u8; 32]>,
     name: String,
     metadata: Option<&crate::assemble::DriveBase>,
-) -> Result<IsoMedia, ConfigError> {
-    if let Some(base) = metadata.and_then(|m| m.verified.as_ref()) {
-        return IsoMedia::from_base(base.clone(), name);
+) -> Result<Box<dyn CdMedia>, ConfigError> {
+    if let Some(cue) = metadata.and_then(|m| m.cue.as_ref()) {
+        return Ok(Box::new((**cue).clone()));
     }
-    IsoMedia::new(crate::assemble::load_image_bytes(source)?, expected, name)
+    if let Some(base) = metadata.and_then(|m| m.verified.as_ref()) {
+        return Ok(Box::new(IsoMedia::from_base(base.clone(), name)?));
+    }
+    Ok(Box::new(IsoMedia::new(
+        crate::assemble::load_image_bytes(source)?,
+        expected,
+        name,
+    )?))
 }
 
 impl crate::AssembledMachine {
@@ -215,6 +222,11 @@ impl crate::AssembledMachine {
         };
         cd.change_medium(next)
     }
+}
+
+pub(crate) fn is_cue(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
 }
 
 #[cfg(test)]

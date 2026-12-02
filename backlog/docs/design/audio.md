@@ -564,9 +564,10 @@ are **ASSUMED** where the guide does not specify a read value.
 | Registers | Implemented bits | Reset bytes | Effect |
 |---|---|---|---|
 | 30h–35h master, voice, MIDI L/R | 7–3 | F8h (level 31), **ASSUMED** | Master/voice and master/MIDI applied |
-| 36h–3Ah CD/line L/R, mic | 7–3 | 00h | Stored only |
+| 36h/37h CD L/R | 7–3 | 00h | CD and master attenuation |
+| 38h–3Ah line L/R, mic | 7–3 | 00h | Stored only |
 | 3Bh PC speaker | 7–6 | 00h | Stored only; board speaker is independent |
-| 3Ch output switches | 4–0 | 1Fh | Stored only |
+| 3Ch output switches | 4–0 | 1Fh | CD L/R mute (bits 2/1); other inputs stored |
 | 3Dh/3Eh input switches | 6–0 | 15h/0Bh | Stored only |
 | 3Fh–42h input/output gains | 7–6 | 00h | Stored only |
 | 43h AGC | 0 | 00h | Stored only |
@@ -752,3 +753,55 @@ clock, capture through clock 24000 pins **965 frames**, FNV-1a
 no host mix gain). Whole and two differently split runs compare every captured
 frame. An unprogrammed OPL3 adds nothing to the byte/word SB16 goldens; their
 hashes changed only with the mixer reset and host mix levels.
+
+
+## CD audio
+
+The drive's CD-DA decoder runs at exactly **44,100 signed 16-bit stereo
+frames/s**, or **588 frames per sector at 75 sectors/s** (IEC 60908 audio
+encoding; SFF-8020i PLAY AUDIO). BINARY BIN samples are little endian. Playback
+is anchored to the virtual clock at PLAY, with native boundary `n` at
+`origin + ceil(n * PIT_HZ / 44100)`. Rounded periods never accumulate. The first
+frame starts at PLAY; pause freezes both sector/sample position and remaining
+fractional phase, resume shifts the epoch by the paused virtual duration.
+
+`CdAudio` is shared by the ATAPI device and the optional cable endpoint. It
+catches up before position queries, commands and CT1745 changes. Audio rendering
+also advances it lazily, so sparse device visits do not lose PCM. It caches one
+raw sector, decodes signed samples, applies drive page 0Eh routing and volume,
+then the CT1745 master/CD Q24 stages. Drive volume is linear `level/255` with
+0 as mute and FFh as unity; routing 0 disconnects a port, 1 selects left, 2 right,
+and 3 sums both with saturation (ASSUMED sum policy). The first two output ports
+are connected; the other two remain disconnected. IMMED is fixed at 1; SOTC is
+writable and affects the current operation without shortening the requested
+endpoint. Crossing into data is detected at each sector boundary, including
+INDEX 00, with or without a PCM consumer; it reports audio status 14h and sense
+05/63/00. Without a consumer, advancement visits sector boundaries only.
+PLAY AUDIO MSF with FF:FF:FF changes the endpoint while preserving sample and
+clock phase. Unsupported page bits are rejected. The audio page's fields follow
+[SFF-8020i §10.8.6, Tables 60–62](https://www.jmargolin.com/project/SFF8020i.pdf).
+
+The SB16 analogue cable goes to CT1745 **CD left/right 36h/37h**, compatibility
+alias 28h, and master 30h/31h. Output-switch 3Ch bits 2/1 gate CD left/right.
+Creative's *Sound Blaster Series Hardware Programming Guide*, §4 CT1745 Mixer,
+Register Functions and Figure 4-3, describes these controls. Native level zero
+is the existing -62 dB attenuation, not mute: use 3Ch or the drive's page 0Eh to
+mute. CD volume retains the documented CT1745 reset value 00h; guest drivers can
+raise it. Voice volume, MIDI volume and DSP speaker commands do not change CD.
+The host mix uses the same 1/2 headroom as voice, after card attenuation. Live
+mixer/page writes split the held native sample at their virtual timestamp.
+The existing integer audio mixer integrates it at 48 kHz alongside voice/FM and
+the PC speaker, with bounded released history when audio output is disabled.
+
+**ASSUMED wiring policy:** every configured CD drive connects to the configured
+SB16 CD input. Without an SB16 the drive still advances and reports position,
+but there is no analogue destination and capture is silent. No headphone jack,
+digital extraction-to-speaker route, analogue filter or host-time playback is
+modelled. No new scheduler clock or deadline is required.
+
+Validation generates the disc and square-wave tone in tests. A per-PIT-clock
+reference checks every captured 48 kHz frame, the 44.1 kHz/75 Hz rate, stereo
+polarity, live CD attenuation and mute. Device mock-bus tests cover transport,
+TOC control bits, LBA/MSF (+150), subchannel position, play/pause/stop, raw reads,
+audio-track errors, audio page data-out and snapshot continuation. A SeaBIOS
+golden boots the generated data track with a following audio track.

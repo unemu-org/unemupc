@@ -16,7 +16,7 @@
 //! | §3/§6 byte/word DMA | Unsigned legacy mono, signed/unsigned Bxh/Cxh mono/stereo, single/auto-init |
 //! | §6 rate and control | Exact rational periods, pause/resume, exit, identification |
 //! | §6 speaker control | Status flag only, as specified for DSP 4.xx |
-//! | §4 CT1745 | Register masks/defaults/compatibility aliases; master/voice/MIDI attenuation |
+//! | §4 CT1745 | Register masks/defaults/compatibility aliases; master/voice/MIDI/CD attenuation and CD output switches |
 //! | §2 resource/status registers | Fixed IRQ/byte/word channel readback; separate latched IRQs |
 //! | §4 other mixer controls | Stored only; no switches, gains, AGC or tone processing |
 //! | YMF262 CPU interface, register map, timers | Native FM, shared address latch, aliases, status-only timer IRQ |
@@ -211,6 +211,7 @@ pub struct Sb16 {
     fm: Rc<RefCell<fm::Fm>>,
     output: Option<Box<dyn FnMut(Output)>>,
     trace: TraceBuffer,
+    cd_audio: Vec<Rc<RefCell<crate::atapi::audio::CdAudio>>>,
 }
 
 impl Sb16 {
@@ -226,6 +227,7 @@ impl Sb16 {
             fm: Rc::new(RefCell::new(fm::Fm::default())),
             output: None,
             trace: TraceBuffer::default(),
+            cd_audio: Vec::new(),
         }
     }
 
@@ -246,6 +248,21 @@ impl Sb16 {
     /// Shared native FM state; its lifetime matches the SB16 card.
     pub fn fm(&self) -> Rc<RefCell<fm::Fm>> {
         self.fm.clone()
+    }
+
+    /// Connect the drive's analogue cable to CT1745 CD input, independently of DSP DMA.
+    pub fn connect_cd_audio(&mut self, audio: Rc<RefCell<crate::atapi::audio::CdAudio>>) {
+        audio
+            .borrow_mut()
+            .set_card_gain(VClock(self.state.now), self.state.mixer.cd_gain());
+        self.cd_audio.push(audio);
+    }
+    fn cd_volume(&mut self) {
+        for audio in &self.cd_audio {
+            audio
+                .borrow_mut()
+                .set_card_gain(VClock(self.state.now), self.state.mixer.cd_gain());
+        }
     }
 
     fn fm_port(&self, port: u16) -> Option<u16> {
@@ -515,6 +532,9 @@ impl Sb16 {
 }
 
 impl Device for Sb16 {
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
     fn name(&self) -> &'static str {
         "sb16-dsp"
     }
@@ -573,7 +593,11 @@ impl Device for Sb16 {
         match port.wrapping_sub(self.base) {
             4 => self.state.mixer.index = value as u8,
             5 => {
+                for audio in &self.cd_audio {
+                    audio.borrow_mut().advance(VClock(self.state.now));
+                }
                 self.state.mixer.write(value as u8);
+                self.cd_volume();
                 self.fm.borrow_mut().volume(&self.state.mixer);
                 if self.state.direct {
                     self.emit(Output::Frame {
@@ -679,6 +703,7 @@ impl Device for Sb16 {
     fn reset(&mut self) {
         self.clear();
         self.state.mixer = Mixer::default();
+        self.cd_volume();
         self.fm.borrow_mut().reset(self.state.now);
         self.trace.clear();
     }
@@ -1015,6 +1040,7 @@ impl Sb16 {
             }),
         };
         self.state = s;
+        self.cd_volume();
         self.fm.borrow_mut().restore(fm);
         // Presentation history is not hardware state. Restore resumes this source
         // at the restored clock; it never replays previously captured PCM.

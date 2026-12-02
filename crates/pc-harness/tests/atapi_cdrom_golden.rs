@@ -176,3 +176,72 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver() {
         "DOS script did not finish: {serial}"
     );
 }
+
+#[test]
+#[ignore = "slow: SeaBIOS boots the data track of a generated mixed-mode BIN/CUE"]
+fn seabios_boots_project_mixed_mode_bin_cue() {
+    let scratch = std::env::temp_dir().join(format!("unemu-mixed-cd-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(scratch.clone());
+    let mut bin = Vec::new();
+    for (lba, cooked) in iso::image().as_chunks::<2048>().0.iter().enumerate() {
+        let mut raw = [0; 2352];
+        raw[1..11].fill(0xFF);
+        let frames = lba + 150;
+        let bcd = |v: usize| ((v / 10) << 4 | (v % 10)) as u8;
+        raw[12..16].copy_from_slice(&[
+            bcd(frames / 4500),
+            bcd(frames / 75 % 60),
+            bcd(frames % 75),
+            1,
+        ]);
+        raw[16..2064].copy_from_slice(cooked);
+        bin.extend_from_slice(&raw);
+    }
+    for frame in 0..75 * 588 {
+        let sample = if frame % 100 < 50 {
+            12000i16
+        } else {
+            -12000i16
+        };
+        bin.extend_from_slice(&sample.to_le_bytes());
+        bin.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(scratch.join("mixed.bin"), bin).unwrap();
+    let cue = scratch.join("mixed.cue");
+    std::fs::write(&cue, "FILE mixed.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:00:32\n").unwrap();
+    let mut config = configuration(false);
+    config.drives.last_mut().unwrap().image = ImageSource::File(cue);
+    let mut rig = machine_file::assemble_with_observation(&config, &policy()).unwrap();
+    let outcome = rig.machine.run_bounded(Some(100_000_000));
+    let debug = rig
+        .observation
+        .drain_bytes(DeviceId::DebugConsole, ByteStreamKind::DebugConsole)
+        .unwrap();
+    let debug = String::from_utf8_lossy(&debug);
+    eprintln!(
+        "{outcome:?}; retired={} virtual={}\n{debug}",
+        rig.machine.cpu().retired(),
+        rig.machine.virtual_time()
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert!(debug.contains("UNEMU EL TORITO BOOT OK\n"), "{debug}");
+    let disc = rig
+        .cdrom(DeviceId::IdeSecondary)
+        .unwrap()
+        .catalogue()
+        .next()
+        .unwrap();
+    assert_eq!(disc.tracks().len(), 2);
+    assert_eq!(disc.tracks()[1].control_adr, 0x10);
+    assert_eq!(
+        disc.read_cooked(32),
+        Err(devices::atapi::CdReadError::IllegalMode)
+    );
+}

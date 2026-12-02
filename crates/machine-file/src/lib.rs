@@ -252,6 +252,17 @@ impl ImageReader for FileImageReader {
         journal_files::VerifiedBase::open(path).map(|base| journal_base(&base))
     }
 
+    fn verify_cue(&mut self, path: &Path) -> std::io::Result<JournalBase> {
+        use devices::atapi::CdMedia;
+        let cue =
+            assembly::cue::CueMedia::from_mount(&FileMount::new(), path, None, "CUE image".into())
+                .map_err(std::io::Error::other)?;
+        Ok(JournalBase {
+            length: u64::from(cue.sector_count()) * 2048,
+            sha256: cue.sha256(),
+        })
+    }
+
     fn read_journal_base(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
         // Only the small CMOS store uses the byte-backed journal path.
@@ -348,6 +359,9 @@ impl ImageReader for LaunchImageReader<'_> {
             return Ok(bytes.clone());
         }
         FileImageReader.read(path)
+    }
+    fn verify_cue(&mut self, path: &Path) -> std::io::Result<JournalBase> {
+        FileImageReader.verify_cue(path)
     }
     fn read_journal_base(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
         FileImageReader.read_journal_base(path)

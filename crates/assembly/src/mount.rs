@@ -42,6 +42,16 @@ pub trait Mount {
     /// itself.
     fn image(&self, path: &Path) -> Result<ImageBytes, MountError>;
 
+    /// Immutable arbitrary-byte media, including raw BIN sectors that are not
+    /// aligned to disk-sector sizes. Callers verify the entire SHA-256 stream.
+    fn content_reader(&self, _path: &Path) -> Result<Box<dyn ContentReader>, MountError> {
+        Err(Error::new(
+            ErrorKind::Content,
+            "mount does not provide raw optical readers",
+        )
+        .into())
+    }
+
     /// The verified base of a journalled disk. `check_length` takes the
     /// base's length before any byte is read and refuses a length the drive
     /// cannot take; a mount that reads bytes before it knows the length calls

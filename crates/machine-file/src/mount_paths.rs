@@ -56,7 +56,13 @@ fn validate_media_paths(config: &MachineConfig) -> Result<(), ConfigError> {
     let mut inputs: Vec<_> = config
         .drives
         .iter()
-        .map(|d| &d.image)
+        .flat_map(|d| {
+            std::iter::once(&d.image).chain(
+                d.media
+                    .iter()
+                    .flat_map(|m| m.entries.iter().map(|e| &e.image)),
+            )
+        })
         .chain(config.images.iter().map(|i| &i.source))
         .flat_map(|source| match source {
             ImageSource::File(path) => vec![path.as_path()],
@@ -64,6 +70,49 @@ fn validate_media_paths(config: &MachineConfig) -> Result<(), ConfigError> {
             _ => Vec::new(),
         })
         .collect();
+    let optical_inputs: Vec<_> = config
+        .drives
+        .iter()
+        .filter(|d| d.kind == assembly::DriveKind::AtapiCdrom)
+        .flat_map(|d| {
+            std::iter::once(&d.image).chain(
+                d.media
+                    .iter()
+                    .flat_map(|m| m.entries.iter().map(|e| &e.image)),
+            )
+        })
+        .filter_map(|s| {
+            if let ImageSource::File(path) = s {
+                Some(path.as_path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut bin_inputs = Vec::new();
+    for path in &optical_inputs {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+        {
+            let read = || -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+                let text = std::fs::read_to_string(path)?;
+                Ok(assembly::cue::CueMedia::referenced_files(&text)?
+                    .into_iter()
+                    .map(|name| {
+                        path.parent()
+                            .unwrap_or(Path::new(""))
+                            .join(name.replace('\\', "/"))
+                    })
+                    .collect())
+            };
+            bin_inputs.extend(read().map_err(|e| ConfigError::ImageRead {
+                path: (*path).into(),
+                message: e.to_string(),
+            })?);
+        }
+    }
+    inputs.extend(bin_inputs.iter().map(PathBuf::as_path));
     inputs.extend(nvram.iter().map(|(_, image, _, _)| *image));
     let reserved = |path: &Path| {
         JournalMedia::is_retention_temp_name(path)

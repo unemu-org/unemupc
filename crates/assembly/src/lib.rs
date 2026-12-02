@@ -46,6 +46,7 @@ pub mod capabilities;
 pub mod cdrom;
 mod clock;
 mod cpu;
+pub mod cue;
 pub mod descriptors;
 mod device;
 pub mod diagnostic;

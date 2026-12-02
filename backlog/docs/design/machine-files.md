@@ -1662,7 +1662,7 @@ irq = 15
 [[card.drives]]
 channel = "master"
 type = "atapi-cdrom"
-# image = "disc.iso"       # optional: omitted means an empty drive
+# image = "disc.iso"       # or "disc.cue"; omitted means an empty drive
 # sha256 = "..."           # optional pin; identity is always computed
 ```
 
@@ -1674,6 +1674,27 @@ hashed in full, even without an explicit pin. The frontend optical slot reports
 that SHA-256, byte length, ISO format and readonly policy; it supports adding a
 verified ISO, inserting, ejecting and selecting the next catalogue entry at a
 completed run boundary. A guest tray lock or active transfer refuses changes.
+
+`image = "disc.cue"` mounts a BIN/CUE disc. The CUE may contain one or more
+`FILE "name.bin" BINARY` statements, tracks numbered consecutively from 01,
+`MODE1/2352`, `MODE1/2048`, `MODE2/2352` or `AUDIO`, `INDEX 00`/`INDEX 01`,
+and `PREGAP mm:ss:ff`. BIN names resolve relative to the CUE file, including
+quoted names with spaces. INDEX times are offsets within their FILE; PREGAP
+adds silence not stored in that file. Track 1's pregap precedes LBA zero.
+MODE1 raw reads strip 16 header bytes and the EDC/ECC trailer for READ(10);
+MODE2 XA Form 1 strips its duplicated subheader too. Form 2 and audio are not
+2048-byte cooked sectors. Malformed sheets report the CUE line and column in
+addition to the machine-file image field. Unsupported FILE types or statements
+are rejected; no compressed audio decoder is involved.
+
+Every BIN is opened read-only, hashed completely in 64 KiB chunks, and retained
+as an immutable reader. The CUE identity/pin is
+`SHA256(SHA256(original CUE bytes) || SHA256(BIN 1) || ... || SHA256(BIN N))`,
+with BIN digests in FILE statement order. Whitespace changes in the CUE change
+this identity. No whole-BIN buffer or write journal is allocated. Catalogue
+entries may also name `.cue` files. This is the host machine-file form; portable
+content-store import/export remains ISO-only and does not bundle CUE references.
+See [CD audio](audio.md#cd-audio) for the analogue cable and mixer policy.
 
 Primary and secondary IDE controllers have separate roles. Use distinct card
 ids when both are present: inheritance still merges cards by their effective

@@ -61,6 +61,15 @@ pub trait ImageReader {
         ))
     }
 
+    /// Verify a BIN/CUE disc and return its logical 2048-byte-sector length and
+    /// composite SHA-256. Referenced BINs stay in the mount's media namespace.
+    fn verify_cue(&mut self, _path: &Path) -> io::Result<JournalBase> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "BIN/CUE requires an optical media reader",
+        ))
+    }
+
     /// Read a small CMOS journal base. Disk callers use `verify_journal_base`.
     /// Synthetic readers refuse journals because their bytes need not exist on disk.
     fn read_journal_base(&mut self, _path: &Path) -> io::Result<Vec<u8>> {
@@ -957,6 +966,27 @@ impl<R: ImageReader> Context<'_, R> {
                             ),
                             pin.map(metadata_pin),
                         )
+                    } else if Path::new(image)
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+                    {
+                        let path = self.origins.image_path(&format!("{field}.image"), image);
+                        let verified = self
+                            .reader
+                            .verify_cue(&path)
+                            .map_err(|e| self.error(&format!("{field}.image"), e.to_string()))?;
+                        if let Some(pin) = pin {
+                            let expected = metadata_pin(pin);
+                            if expected != verified.sha256 {
+                                return Err(self.pin_error(
+                                    &format!("{field}.image"),
+                                    &format!("{field}.sha256"),
+                                    "CUE/BIN SHA-256 identity mismatch",
+                                ));
+                            }
+                        }
+                        self.image_paths.push(path.clone());
+                        (ImageSource::File(path), Some(verified.sha256))
                     } else {
                         let (bytes, digest) = self.image(
                             &format!("{field}.image"),

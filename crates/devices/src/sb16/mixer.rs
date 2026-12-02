@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! CT1745 register storage and digital voice/FM attenuation.
+//! CT1745 register storage, voice/FM/CD attenuation and CD output switches.
 //!
 //! Creative Sound Blaster Series Hardware Programming Guide, §4 CT1745 Mixer,
 //! Register Functions and Figure 4-3. See `backlog/docs/design/audio.md` §CT1745.
@@ -99,6 +99,16 @@ impl Mixer {
     }
     pub fn apply_fm(&self, pcm: [i16; 2]) -> [i16; 2] {
         self.apply_input(pcm, 4)
+    }
+    pub fn cd_gain(&self) -> [i64; 2] {
+        std::array::from_fn(|ch| {
+            // CT1745 output switch 3Ch bits 2/1 connect CD left/right.
+            if self.registers[12] & (4 >> ch) == 0 {
+                return 0;
+            }
+            GAIN[usize::from(self.registers[ch] >> 3)]
+                * GAIN[usize::from(self.registers[ch + 6] >> 3)]
+        })
     }
     fn apply_input(&self, pcm: [i16; 2], input: usize) -> [i16; 2] {
         std::array::from_fn(|i| {

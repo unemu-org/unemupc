@@ -176,6 +176,56 @@ pub(crate) fn build(base: u16, dma8: u8, dma16: u8, irq: u8) -> (Sb16, Box<dyn A
     )
 }
 
+struct CdSource {
+    signal: Source,
+    drive: Rc<RefCell<devices::atapi::audio::CdAudio>>,
+}
+impl AudioSource for CdSource {
+    fn set_output_enabled(&mut self, enabled: bool) {
+        self.signal.set_output_enabled(enabled);
+    }
+    fn take_error(&mut self) -> Option<AudioError> {
+        self.signal.take_error()
+    }
+    fn render(&mut self, start: VClock, end: VClock) -> SampleArea {
+        self.drive.borrow_mut().advance(end);
+        self.signal.render(start, end)
+    }
+    fn advance(&mut self, until: VClock) {
+        self.drive.borrow_mut().advance(until);
+        self.signal.advance(until);
+    }
+    fn release_before(&mut self, at: VClock) {
+        self.signal.release_before(at);
+    }
+    fn finished(&self) -> bool {
+        false
+    }
+}
+
+pub(crate) fn connect_cd(
+    dsp: &mut Sb16,
+    drive: Rc<RefCell<devices::atapi::audio::CdAudio>>,
+) -> Box<dyn AudioSource> {
+    let samples = SampleBuffer::default();
+    let signal = Rc::new(RefCell::new(Signal {
+        reader: RateSource::new(samples.clone()),
+        samples,
+        error: None,
+        enabled: true,
+        gain: VOICE_GAIN,
+    }));
+    let writer = signal.clone();
+    drive
+        .borrow_mut()
+        .observe_output(move |event| record(&writer, event));
+    dsp.connect_cd_audio(drive.clone());
+    Box::new(CdSource {
+        signal: Source(signal),
+        drive,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

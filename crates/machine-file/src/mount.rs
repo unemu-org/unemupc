@@ -43,6 +43,18 @@ impl Mount for FileMount {
         Ok(ImageBytes::with_origin(bytes, Rc::new(metadata)))
     }
 
+    fn content_reader(
+        &self,
+        path: &Path,
+    ) -> Result<Box<dyn unemu_core_api::ContentReader>, MountError> {
+        let file = std::fs::File::open(path)?;
+        let metadata = file.metadata()?;
+        Ok(Box::new(OpticalReader {
+            file: std::cell::RefCell::new(file),
+            metadata,
+        }))
+    }
+
     fn disk_base(
         &self,
         path: &Path,
@@ -102,5 +114,229 @@ impl Mount for FileMount {
 
     fn check_outputs(&self, media: &MachineConfig) -> Result<(), ConfigError> {
         crate::mount_paths::validate_paths(media)
+    }
+}
+
+/// Kept open read-only so renaming a path cannot replace a mounted BIN.
+struct OpticalReader {
+    file: std::cell::RefCell<std::fs::File>,
+    metadata: std::fs::Metadata,
+}
+impl unemu_core_api::ContentReader for OpticalReader {
+    fn size(&self) -> u64 {
+        self.metadata.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+        use std::io::{Seek, SeekFrom};
+        let mut read = || -> std::io::Result<()> {
+            let mut file = self.file.borrow_mut();
+            let metadata = file.metadata()?;
+            if metadata.len() != self.metadata.len()
+                || metadata.modified()? != self.metadata.modified()?
+            {
+                return Err(std::io::Error::other("mounted BIN changed"));
+            }
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(buf)
+        };
+        read().map_err(|e| {
+            unemu_core_api::Error::new(unemu_core_api::ErrorKind::Content, e.to_string())
+        })
+    }
+}
+
+#[cfg(test)]
+mod cue_tests {
+    use super::*;
+    use crate::{FileImageReader, ImageReader};
+    use devices::atapi::CdMedia;
+    #[test]
+    fn cue_machine_audio_cable_is_split_independent_and_silent_without_card() {
+        let temp = crate::test_support::TempDir::new("cue-audio-machine");
+        let cue = temp.path().join("tone.cue");
+        let mut bytes = vec![0; 2352];
+        for _ in 0..75 * 588 {
+            bytes.extend_from_slice(&12000i16.to_le_bytes());
+            bytes.extend_from_slice(&(-12000i16).to_le_bytes());
+        }
+        std::fs::write(temp.path().join("tone.bin"), bytes).unwrap();
+        std::fs::write(&cue, "FILE tone.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:00:01\n").unwrap();
+        let run = |card: bool, split: bool| {
+            use assembly::*;
+            let mut config = at_boot(vec![0xEB, 0xFE]);
+            config.clock.retired_per_pit_clock = 1;
+            let ide = IdeCfg {
+                model: AtaControllerModel::Ata,
+                base: 0x170,
+                control: 0x376,
+            };
+            config.devices.push(
+                DeviceConfig::new(
+                    DeviceId::IdeSecondary,
+                    DeviceKind::Ide(ide),
+                    ide.port_windows(),
+                )
+                .with_irq(15),
+            );
+            config.drives.push(DriveConfig {
+                controller: DeviceId::IdeSecondary,
+                unit: 0,
+                kind: DriveKind::AtapiCdrom,
+                image: ImageSource::File(cue.clone()),
+                expected_sha256: None,
+                write: WriteMode::ReadOnly,
+                media: None,
+            });
+            if card {
+                config.devices.extend(
+                    BoardModel::Ibm5170
+                        .motherboard_devices()
+                        .into_iter()
+                        .filter(|d| matches!(d.id, DeviceId::Dma | DeviceId::DmaWord)),
+                );
+                let sb = Sb16Cfg {
+                    base: 0x220,
+                    dma16: 5,
+                };
+                config.devices.push(
+                    DeviceConfig::new(DeviceId::Sb16, DeviceKind::Sb16(sb), sb.port_windows())
+                        .with_irq(5)
+                        .with_dma(DmaSpec {
+                            controller: DeviceId::Dma,
+                            channel: 1,
+                        }),
+                );
+            }
+            let policy = ObservationPolicy {
+                output: OutputConfig {
+                    audio_sink: AudioSinkKind::Capture,
+                    audio_capture_frame_limit: 10000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut rig = crate::assemble_with_observation(&config, &policy).unwrap();
+            if card {
+                for reg in [0x36, 0x37] {
+                    rig.machine.bus_mut().port_write(0x224, 1, reg).unwrap();
+                    rig.machine.bus_mut().port_write(0x225, 1, 0xF8).unwrap();
+                }
+            }
+            rig.machine.bus_mut().port_write(0x174, 1, 0).unwrap();
+            rig.machine.bus_mut().port_write(0x175, 1, 0).unwrap();
+            rig.machine.bus_mut().port_write(0x177, 1, 0xA0).unwrap();
+            for word in [0x0045, 0, 0x0100, 0, 75, 0] {
+                rig.machine.bus_mut().port_write(0x170, 2, word).unwrap();
+            }
+            if split {
+                rig.machine.run_bounded(Some(25000)).unwrap();
+                rig.capture_audio().unwrap();
+            }
+            rig.machine.run_bounded(Some(50000)).unwrap();
+            rig.capture_audio().unwrap();
+            let frames = rig.observation.captured_audio().unwrap().frames().to_vec();
+            if card {
+                assert_eq!(
+                    frames.len() as u64,
+                    audio::completed_frames(rig.machine.clock())
+                );
+            } else {
+                assert!(frames.is_empty());
+            }
+            let cd = rig.cdrom(DeviceId::IdeSecondary).unwrap();
+            assert_eq!(cd.audio().borrow().status(), 0x11);
+            assert_eq!(cd.audio().borrow().position(), 4);
+            assert!(frames
+                .iter()
+                .all(|f| *f == if card { [6000, -6000] } else { [0, 0] }));
+            frames
+        };
+        assert_eq!(run(true, false), run(true, true));
+        run(false, true);
+    }
+
+    #[test]
+    fn cue_file_mount_and_loader_validate_layout_identity_and_changed_bin() {
+        let temp = crate::test_support::TempDir::new("cue-reader");
+        let path = temp.path().join("disc.CUE");
+        let bin = temp.path().join("disc.bin");
+        let mut bytes = vec![0; 2352 * 2];
+        bytes[16..2064].fill(0x5A);
+        std::fs::write(&bin, &bytes).unwrap();
+        std::fs::write(&path,"FILE disc.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:00:01\n").unwrap();
+        let disc =
+            assembly::cue::CueMedia::from_mount(&FileMount::new(), &path, None, "test".into())
+                .unwrap();
+        assert_eq!(
+            FileImageReader.verify_cue(&path).unwrap().sha256,
+            disc.sha256()
+        );
+        let document = temp.path().join("machine.toml");
+        std::fs::write(temp.path().join("bios.bin"), vec![0xF4; 32768]).unwrap();
+        std::fs::write(&document, "schema=1\n[board]\nmodel='ibm-5170'\n[firmware.bios]\nimage='bios.bin'\n[[card]]\nid='ide-secondary'\nkind='ide'\nport=368\nirq=15\n[[card.drives]]\nchannel='master'\ntype='atapi-cdrom'\nimage='disc.CUE'\n").unwrap();
+        let options = assembly::AssemblyOptions {
+            allow_unlisted_firmware: true,
+        };
+        let loaded = crate::load_with_options(&document, options).unwrap();
+        assert!(matches!(
+            loaded.drives[0].media.as_ref().unwrap().entries[0].image,
+            assembly::ImageSource::File(_)
+        ));
+        assert_eq!(
+            loaded.drives[0].media.as_ref().unwrap().entries[0].expected_sha256,
+            Some(disc.sha256())
+        );
+        let mut config = assembly::at_boot(vec![0xF4]);
+        let ide = assembly::IdeCfg {
+            model: assembly::AtaControllerModel::Ata,
+            base: 0x170,
+            control: 0x376,
+        };
+        config.devices.push(
+            assembly::DeviceConfig::new(
+                assembly::DeviceId::IdeSecondary,
+                assembly::DeviceKind::Ide(ide),
+                ide.port_windows(),
+            )
+            .with_irq(15),
+        );
+        config.drives.push(assembly::DriveConfig {
+            controller: assembly::DeviceId::IdeSecondary,
+            unit: 0,
+            kind: assembly::DriveKind::AtapiCdrom,
+            image: assembly::ImageSource::File(path.clone()),
+            expected_sha256: Some(disc.sha256()),
+            write: assembly::WriteMode::ReadOnly,
+            media: None,
+        });
+        let mut rig = crate::assemble(&config).unwrap();
+        assert_eq!(
+            rig.cdrom(assembly::DeviceId::IdeSecondary)
+                .unwrap()
+                .catalogue()
+                .next()
+                .unwrap()
+                .read_cooked(0)
+                .unwrap(),
+            [0x5A; 2048]
+        );
+        *bytes.last_mut().unwrap() = 1;
+        std::fs::write(&bin, &bytes).unwrap();
+        assert_eq!(
+            disc.read_raw(1),
+            Err(devices::atapi::CdReadError::Unreadable)
+        );
+        assert!(crate::assemble(&config).is_err());
+        std::fs::write(
+            &path,
+            "FILE disc.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:75\n",
+        )
+        .unwrap();
+        let error = FileImageReader.verify_cue(&path).unwrap_err().to_string();
+        assert!(error.contains("CUE line 3, column 1"), "{error}");
+        let error = crate::load_with_options(&document, options)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("CUE line 3, column 1"), "{error}");
     }
 }

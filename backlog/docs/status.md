@@ -39,7 +39,7 @@ pinned x86jit mapper zeroes configured RAM at assembly time, so that RAM is
 already touched before guest access; demand-zero mapped RAM requires a
 CPU-core change. No CPU dependency or firmware pin changes here.
 
-## ATAPI ISO CD-ROM (2026-12-02)
+## ATAPI ISO and BIN/CUE CD-ROM (2026-12-02)
 
 The secondary IDE channel can host a master ATAPI CD-ROM with readonly cooked
 2048-byte ISO media, identified by full SHA-256. The packet device supports
@@ -55,8 +55,13 @@ packages are already available in the FreeDOS 1.4 fixture cache, and
 floppy. Measured locally: installed Windows 95 detects the drive through the
 Add New Hardware wizard, drives it in protected mode through ESDI_506.PDR (no
 MSCDEX), reads a file from D: and sees a disc swapped through the core's
-media API ([user media § Windows 95 CD-ROM](user-media.md#windows-95-cd-rom-protected-mode-atapi-access)). CD audio, BIN/CUE, raw sectors, subchannels,
-sector-error maps and DPM remain deferred. See
+media API ([user media § Windows 95 CD-ROM](user-media.md#windows-95-cd-rom-protected-mode-atapi-access)). Host machine files also accept read-only BIN/CUE
+with data/audio tracks, multiple BIN files and stored/generated pregaps. The
+packet device supports raw READ CD/MSF, audio playback/pause/stop, current-position
+subchannel and writable volume page 0Eh. CD PCM follows virtual time at 44.1 kHz
+through the SB16 CD/master controls and mute; without a card it is silent.
+Tests generate all mixed-mode content. Portable media-store import/export remains
+ISO-only. Recorded subchannels, sector-error maps and DPM remain deferred. See
 [machine configuration § ATAPI CD-ROM](design/machine-config.md#atapi-cd-rom).
 
 ## SeaBIOS fork v1.17.0-unemu5: generic ISA ROM shadows lock after POST (2026-12-02)
