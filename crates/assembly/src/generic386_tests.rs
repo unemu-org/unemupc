@@ -102,6 +102,7 @@ fn generic386_board_accepts_its_devices_and_requires_fixed_wiring() {
         DeviceId::SysCtrlPortA,
         DeviceId::DebugConsole,
         DeviceId::FwCfg,
+        DeviceId::ShadowRam,
     ] {
         let mut missing = config.clone();
         missing.devices.retain(|d| d.id != id);
@@ -123,6 +124,20 @@ fn generic386_board_accepts_its_devices_and_requires_fixed_wiring() {
         .unwrap()
         .ports = vec![PortWindow::single(0xE9)];
     assert!(wrong_port.validate().is_err());
+    let mut wrong_shadow = config.clone();
+    wrong_shadow
+        .devices
+        .iter_mut()
+        .find(|d| d.id == DeviceId::ShadowRam)
+        .unwrap()
+        .ports = vec![PortWindow::new(0x51C, 0x51F)];
+    assert!(wrong_shadow.validate().is_err());
+    let mut no_shadow_ram = config.clone();
+    no_shadow_ram.memory.ram[1] = RamRegion::new(0xC0000, 0x20000);
+    assert!(matches!(
+        no_shadow_ram.validate(),
+        Err(ConfigError::BoardConfiguration { .. })
+    ));
     let mut small_cmos = config;
     if let DeviceKind::Rtc(cfg) = &mut small_cmos
         .devices
@@ -604,6 +619,32 @@ fn check_reset_storm(chip: CpuChip) {
             .to_string()
             .contains("the machine resets again and again"));
     }
+}
+
+#[test]
+fn shadow_ram_control_is_fitted_only_to_the_generic_boards() {
+    let generic = board();
+    let shadow = generic
+        .devices
+        .iter()
+        .find(|d| d.id == DeviceId::ShadowRam)
+        .unwrap()
+        .clone();
+    assert_eq!(shadow.kind, DeviceKind::ShadowRam);
+    assert!(BoardModel::Ibm5170
+        .motherboard_devices()
+        .iter()
+        .all(|d| d.id != DeviceId::ShadowRam));
+    let mut at = crate::bios(vec![0xA7; 0x8000], None);
+    at.board = BoardModel::Ibm5170;
+    at.devices = BoardModel::Ibm5170.motherboard_devices();
+    at.devices.push(shadow);
+    let error = at.validate().unwrap_err();
+    assert!(
+        matches!(&error, ConfigError::BoardConfiguration { reason, .. }
+            if reason.contains("generic ISA boards")),
+        "{error:?}"
+    );
 }
 
 #[test]

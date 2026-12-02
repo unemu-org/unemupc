@@ -752,6 +752,75 @@ and an 8042 reset with CMOS 0Fh = 0 take this path (`resume.c:146–157`,
 386 CPU reset retaining RAM (`upc-o0j.14`), using typed shutdown
 `xj-srh.6 (x86jit)` and reset/high fetch `xj-srh.12 (x86jit)`.
 
+**Shadow RAM write protection (2026-12-02).** Real shadowing chipsets let
+the BIOS write-protect the shadow copies once POST is over. The Intel
+82437FX/82441FX keep seven Programmable Attribute Map registers (PAM0–PAM6)
+in PCI configuration space, a read-enable and a write-enable bit per 16 KiB
+of C0000h–EFFFFh plus one pair for F0000h–FFFFFh; read enabled with write
+disabled reads the shadow RAM and drops writes, and SeaBIOS sets exactly
+that in `make_bios_readonly()` (`shadow.c:77–112`). Period ISA chipsets keep
+comparable per-segment controls in their own configuration registers. The
+generic boards have none of these, so SeaBIOS logged "Unable to lock ram"
+and the area stayed writable for good. That deviation broke Windows 95: its
+display driver clears text memory through a window that runs on past
+BFFFFh into C0000h–C7FFFh, the shadowed SeaVGABIOS, and the next INT 10h in
+a DOS virtual machine executed the fill (upc-18x.2.6, upc-18x.2.11,
+upc-hde.2). On real hardware those writes hit write-protected shadow RAM.
+
+The generic boards therefore carry an **emulator-defined shadow RAM
+control** (`devices::shadow_ram`, device id `ShadowRam`). It is our own
+register, not a model of a period chip:
+
+| Port | Width | Access | Contents |
+|------|-------|--------|----------|
+| 51Ch–51Dh | word | read/write | write-protect mask; 51Ch bits 0–7, 51Dh bits 8–15 |
+| 51Eh–51Fh | word | read-only | identification word 5355h ("US"); writes ignored |
+
+- Bit n protects granule n, the 16 KiB at C0000h + n × 4000h: bits 0–7
+  cover C0000h–DFFFFh, bits 8–15 E0000h–FFFFFh. The granule size matches
+  PAM, so the firmware locks exactly what it locks through PAM.
+- A protected granule reads its shadow RAM and executes from it; CPU stores
+  and DMA writes are dropped. Every mask bit reads back as written.
+- Reset value 0000h at power-on and on a device reset or restored snapshot.
+  A CPU-only reset (the 8042's reset pulse, port 92h, a shutdown) keeps the
+  mask, as chipset shadow registers survive one: a shutdown-code resume
+  (CMOS 0Fh = 05h, 0Ah, 0Bh, 0Ch) returns to the OS through 40:0067h without
+  POST and must find the area still protected. The firmware clears the mask
+  itself before POST and before it copies the pristine BIOS on reboot.
+- Firmware detects the register by reading the identification word; an
+  absent device reads FFFFh on the open bus.
+- The ports are free: the boards' own devices end at 402h and 510h–511h,
+  the QEMU-style firmware interface reserves 510h–51Bh, no modelled card
+  decodes 51Ch–51Fh at its usual address (one configured there fails the
+  port-overlap validation), and their 10-bit alias 11Ch–11Fh lies in the
+  AT's unused I/O-channel range 100h–1EFh.
+- The CPU memory map follows the mask (`assembly/src/shadow_ram_map.rs`):
+  runs of protected granules become CPU ROM regions, which the core treats
+  as read-only on both engines and for DMA, through the unmap/map seam the
+  Lo-tech EMS frame already uses. While the mask is clear the assembled
+  single RAM region is never touched, so firmware that does not use the
+  register keeps the earlier map exactly. A re-tile keeps a copy of the
+  area and a record of the regions it holds after each step, so a failed
+  step resumes at the next run start without losing bytes.
+- Compiled code needs no extra seam: with the `jit-counters` feature the
+  machine-file test `shadow_ram` shows the JIT running a store loop, REP
+  STOSB and REP MOVSB compiled before the lock, and after it every store
+  into the protected granule reaching the core's access helper, which hands
+  it back ("device or hole") instead of writing through a translation
+  obtained while the granule was RAM.
+
+The SeaBIOS fork (`v1.17.0-unemu5`, `src/fw/shadow.c`) uses the register
+only as a fallback. `make_bios_writable()` still searches for an i440FX or
+Q35 bridge first, exactly as upstream, and `make_bios_readonly()` still
+takes the PAM path when one was found, so a future PCI board with an
+i440FX, and a PCI build of the fork, keep the unchanged PAM path. Only when
+no bridge exists does it read 51Eh; it writes 51Ch only after the
+identification word reads back. `make_bios_readonly()` then protects the
+option-ROM granules up to the last ROM, as the PAM loop does, plus
+F0000h–FFFFFh; `make_bios_writable()`, and with it the `qemu_reboot()` copy
+of the pristine BIOS, clears the mask. The IBM 5170 profiles keep their
+read-only adapter space and get no such register.
+
 **CPU requirements (READ unless labelled).** POST uses 32-bit flat protected
 mode. `transition32` disables interrupts, masks NMI through 70h bit 7,
 enables A20 through 92h bit 1, loads IDTR/GDTR with 16-bit forms, clears

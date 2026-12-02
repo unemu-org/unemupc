@@ -16,6 +16,8 @@ side = "core"
 [features]
 host-profile = ["assembly/host-profile"]
 test-support = ["dep:cpu", "assembly/test-support", "journal-files/test-support"]
+# Lets the shadow RAM test show compiled code ran; see cpu's jit-counters.
+jit-counters = ["cpu/jit-counters"]
 
 [dependencies]
 cpu = { workspace = true, optional = true }

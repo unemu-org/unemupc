@@ -57,6 +57,8 @@ pub enum DeviceId {
     Coprocessor,
     /// Lo-tech expanded-memory board.
     LotechEms,
+    /// Emulator-only shadow RAM write protection of the generic ISA boards.
+    ShadowRam,
 }
 
 /// A contiguous, inclusive port range decoded to a device (§4.1).
@@ -430,6 +432,16 @@ pub struct FwCfgCfg {
     pub sercon_from_com1: bool,
 }
 
+/// The shadow RAM control's word-decoded ports 51Ch–51Fh
+/// (`devices::shadow_ram`).
+pub fn shadow_ram_port_windows() -> Vec<PortWindow> {
+    vec![PortWindow::new(
+        devices::shadow_ram::PROTECT_PORT,
+        devices::shadow_ram::ID_PORT + 1,
+    )
+    .with_width(bus::PortWidth::Word)]
+}
+
 impl FwCfgCfg {
     /// Preserve the overlapping word selector without widening the data port.
     pub fn port_windows() -> Vec<PortWindow> {
@@ -624,6 +636,9 @@ pub enum DeviceKind {
     DebugConsole(DebugConsoleCfg),
     /// Emulator-only traditional firmware configuration, confined to bare rigs.
     FwCfg(FwCfgCfg),
+    /// Emulator-only shadow RAM write protection, fitted to the generic ISA
+    /// boards; see `backlog/docs/design/firmware-and-machine-classes.md` §3.6.
+    ShadowRam,
     /// uPD765 floppy controller.
     Fdc(FdcCfg),
     /// Creative Sound Blaster 16 byte-DMA output.

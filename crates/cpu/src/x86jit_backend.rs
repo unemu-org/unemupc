@@ -138,6 +138,16 @@ impl X86JitCpu {
         self.vm.memory_stats().cache.tier_bg_published
     }
 
+    /// The core's compiled-code counters since the CPU was built: among
+    /// them the instructions compiled code completed (`compiled_retired`)
+    /// and the elements compiled string instructions processed
+    /// (`string_steps`). Only for tests that must show compiled code ran;
+    /// the `jit-counters` feature turns on the core's test hooks.
+    #[cfg(feature = "jit-counters")]
+    pub fn compiled_counters(&self) -> x86jit_core::MachineJitCounters {
+        self.cpu.machine_jit_counters_for_test()
+    }
+
     /// The engine this CPU runs on, read from the core's backend rather than
     /// from the configuration, so a report names what actually executes.
     pub fn engine(&self) -> CpuEngine {

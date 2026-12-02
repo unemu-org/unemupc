@@ -15,3 +15,8 @@ layer = "emulation"
 [dependencies]
 thiserror.workspace = true
 x86jit-core.workspace = true
+
+[features]
+# Compiled-code counters for opt-in tests (`X86JitCpu::compiled_counters`).
+# Turns on x86jit-core's test hooks, so ordinary builds leave it off.
+jit-counters = ["x86jit-core/test-hooks"]

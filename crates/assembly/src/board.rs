@@ -227,6 +227,11 @@ impl BoardModel {
                     }),
                     crate::FwCfgCfg::port_windows(),
                 ),
+                DeviceConfig::new(
+                    ShadowRam,
+                    DeviceKind::ShadowRam,
+                    crate::device::shadow_ram_port_windows(),
+                ),
             ]);
         }
         devices

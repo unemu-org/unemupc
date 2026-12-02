@@ -73,6 +73,9 @@ pub use device_access::{
 pub use diagnostic::CpuDiagnostic;
 pub use stop_report::CpuStopReport;
 pub use x86jit_backend::X86JitCpu;
+/// The core's compiled-code counters, for tests built with `jit-counters`.
+#[cfg(feature = "jit-counters")]
+pub use x86jit_core::MachineJitCounters;
 
 use thiserror::Error;
 

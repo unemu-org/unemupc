@@ -124,6 +124,16 @@ const WORD_PORT_SUPPORT: &[WordPortSupport] = &[
     WordPortSupport {
         supports: |kind, port| matches!(kind, DeviceKind::BochsVbe(_) if matches!(port, 0x1CE | 0x1D0)),
     },
+    // The shadow RAM mask and identification word are 16-bit registers.
+    WordPortSupport {
+        supports: |kind, port| {
+            matches!(kind, DeviceKind::ShadowRam)
+                && matches!(
+                    port,
+                    devices::shadow_ram::PROTECT_PORT | devices::shadow_ram::ID_PORT
+                )
+        },
+    },
 ];
 
 impl MachineConfig {
@@ -131,7 +141,8 @@ impl MachineConfig {
     ///
     /// Validation runs in this fixed order: journal modes; RTC RAM capacity and
     /// NVRAM format; firmware-part sources; VGA exclusion; unique device IDs;
-    /// System Control Port A board support and resources; debug console; fw_cfg;
+    /// System Control Port A board support and resources; debug console;
+    /// shadow RAM control; fw_cfg;
     /// board constraints; mouse support; firmware layout and services; RTC start;
     /// access coupling; UART bases; IDE resources; port widths and overlaps; MMIO devices, sizes,
     /// overlaps and RAM exclusion; address-space bounds; image placement; option
@@ -306,6 +317,7 @@ impl MachineConfig {
             hardware(Self::check_unique_device_ids),
             hardware(Self::check_sys_ctrl_port_a),
             hardware(Self::check_debug_console),
+            hardware(Self::check_shadow_ram),
             hardware(Self::check_fw_cfg),
             hardware(Self::check_board),
             hardware(Self::check_mouse),
@@ -941,6 +953,42 @@ impl MachineConfig {
                 {
                     return Err(ConfigError::InvalidSysCtrlPortAResources { device: device.id });
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The emulator-only shadow RAM control of the generic ISA boards
+    /// (`devices::shadow_ram`): fixed ports, no IRQ or DMA, and the
+    /// C0000h–FFFFFh shadow RAM it protects.
+    fn check_shadow_ram(&self) -> Result<(), ConfigError> {
+        for device in &self.devices {
+            if !matches!(device.kind, DeviceKind::ShadowRam) {
+                continue;
+            }
+            let reason = if !matches!(
+                self.board,
+                BoardModel::Bare | BoardModel::Generic386Isa | BoardModel::Generic486Isa
+            ) {
+                Some("shadow-ram is fitted only to the generic ISA boards")
+            } else if device.ports != crate::device::shadow_ram_port_windows()
+                || device.irq.is_some()
+                || device.dma.is_some()
+            {
+                Some("shadow-ram requires word-wide ports 51Ch-51Fh and no IRQ or DMA")
+            } else if !self.memory.ram.contains(&crate::RamRegion::new(
+                devices::shadow_ram::SHADOW_BASE,
+                devices::shadow_ram::GRANULE * devices::shadow_ram::GRANULES as u64,
+            )) {
+                Some("shadow-ram requires RAM at C0000h-FFFFFh as one region")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(ConfigError::BoardConfiguration {
+                    board: self.board.id(),
+                    reason,
+                });
             }
         }
         Ok(())

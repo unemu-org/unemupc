@@ -65,6 +65,7 @@ mod persistence;
 mod presets;
 mod run;
 mod sb16_audio;
+mod shadow_ram_map;
 mod speaker_trace;
 mod validate;
 

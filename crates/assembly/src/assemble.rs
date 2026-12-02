@@ -378,6 +378,7 @@ pub fn assemble_preverified(
     let mut persistence = Vec::new();
     let mut native_audio = Vec::new();
     let mut ems_frame = None;
+    let mut shadow_ram = None;
     let mut vbe = None;
     let mut trace_cmos = None;
 
@@ -481,6 +482,11 @@ pub fn assemble_preverified(
                 a20_line.clone(),
             )),
             DeviceKind::DebugConsole(c) => Box::new(DebugConsole::with_port(c.port)),
+            DeviceKind::ShadowRam => {
+                let shadow = devices::ShadowRam::new();
+                shadow_ram = Some(crate::shadow_ram_map::ShadowRamMap::new(shadow.clone()));
+                Box::new(devices::ShadowRamControl::with_shadow(shadow))
+            }
             DeviceKind::FwCfg(c) => Box::new(
                 FwCfg::with_files(crate::fw_cfg::files(config, dc.id, c)?).map_err(|source| {
                     ConfigError::InvalidFwCfgFiles {
@@ -636,11 +642,27 @@ pub fn assemble_preverified(
         machine = machine.with_ram_window(window, target);
     }
     let mut vbe_clear = vbe.map(crate::bochs_vbe_map::BochsVbeClear::new);
-    if ems_map.is_some() || speaker_trace.is_some() {
+    // Only these ports' writes can change the maps below without an EMS
+    // frame or a speaker trace, so every other port keeps its in-process
+    // service: a DISPI write can request a clear, and the shadow RAM
+    // register changes the write protection.
+    let mut map_ports = Vec::new();
+    if vbe_clear.is_some() {
+        map_ports.push(crate::bochs_vbe_map::DISPI_PORTS);
+    }
+    if shadow_ram.is_some() {
+        map_ports.push(crate::shadow_ram_map::SHADOW_RAM_PORTS);
+    }
+    let every_port = ems_map.is_some() || speaker_trace.is_some();
+    if every_port || !map_ports.is_empty() {
         // One hook serves every CPU-held device memory. The trace runs after
         // every guest port write and only reads state the maps have applied.
         let mut ems_map = ems_map;
-        machine = machine.with_memory_map(move |cpu, event| {
+        let mut shadow_ram = shadow_ram;
+        let hook = move |cpu: &mut cpu::X86JitCpu, event| {
+            if let Some(map) = &mut shadow_ram {
+                map.sync(cpu, event)?;
+            }
             if let Some(map) = &mut ems_map {
                 map.sync(cpu, event)?;
             }
@@ -651,14 +673,12 @@ pub fn assemble_preverified(
                 trace.after_port_write(cpu);
             }
             Ok(())
-        });
-    } else if let Some(mut clear) = vbe_clear {
-        // Only a DISPI write can request a clear, so every other port keeps
-        // its in-process service.
-        machine = machine.with_memory_map_for_ports(
-            std::iter::once(crate::bochs_vbe_map::DISPI_PORTS),
-            move |cpu, event| clear.sync(cpu, event),
-        );
+        };
+        machine = if every_port {
+            machine.with_memory_map(hook)
+        } else {
+            machine.with_memory_map_for_ports(map_ports, hook)
+        };
     }
 
     let mouse_target = config.devices.iter().find_map(|device| match &device.kind {
