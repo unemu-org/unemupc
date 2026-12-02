@@ -55,6 +55,17 @@ impl Mount for FileMount {
         }))
     }
 
+    fn optional_content_reader(
+        &self,
+        path: &Path,
+    ) -> Result<Option<Box<dyn unemu_core_api::ContentReader>>, MountError> {
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+            Ok(_) => self.content_reader(path).map(Some),
+        }
+    }
+
     fn disk_base(
         &self,
         path: &Path,
@@ -338,5 +349,109 @@ mod cue_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("CUE line 3, column 1"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod clonecd_tests {
+    use super::*;
+    use crate::{FileImageReader, ImageReader};
+    use devices::atapi::{sector, CdMedia, CdReadError};
+
+    #[test]
+    fn clonecd_machine_loader_pins_companions_and_mounts_readonly_catalogue() {
+        let temp = crate::test_support::TempDir::new("clonecd-reader");
+        let path = temp.path().join("disc.CCD");
+        let mut sheet="[CloneCD]\nVersion=3\n[Disc]\nTocEntries=4\nSessions=1\nDataTracksScrambled=0\n[Session 1]\nPreGapMode=1\nPreGapSubC=0\n".to_owned();
+        for (n, point, m, s, f, lba) in [
+            (0, 0xA0, 1, 0, 0, -150),
+            (1, 0xA1, 1, 0, 0, -150),
+            (2, 0xA2, 0, 2, 2, 2),
+            (3, 1, 0, 2, 0, 0),
+        ] {
+            sheet.push_str(&format!("[Entry {n}]\nSession=1\nPoint={point}\nADR=1\nControl=4\nPMin={m}\nPSec={s}\nPFrame={f}\nPLBA={lba}\n"));
+        }
+        sheet.push_str("[TRACK 1]\nMODE=1\nINDEX 1=0\n");
+        std::fs::write(&path, sheet).unwrap();
+        let mut raw = [0; 2352];
+        raw[1..11].fill(255);
+        raw[12..16].copy_from_slice(&[0, 2, 0, 1]);
+        raw[16..2064].fill(0x5A);
+        let edc = sector::edc(&raw[..2064]);
+        raw[2064..2068].copy_from_slice(&edc.to_le_bytes());
+        let ecc = sector::mode1_ecc(&raw);
+        raw[2076..].copy_from_slice(&ecc);
+        let mut bytes = raw.to_vec();
+        raw[100] ^= 1;
+        bytes.extend(raw);
+        std::fs::write(path.with_extension("img"), bytes).unwrap();
+        std::fs::write(path.with_extension("sub"), vec![0; 192]).unwrap();
+        let disc = assembly::clonecd::CloneCdMedia::from_mount(
+            &FileMount::new(),
+            &path,
+            None,
+            "test".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            FileImageReader.verify_clonecd(&path).unwrap().sha256,
+            disc.sha256()
+        );
+        let document = temp.path().join("machine.toml");
+        std::fs::write(temp.path().join("bios.bin"), vec![0xF4; 32768]).unwrap();
+        std::fs::write(&document,"schema=1\n[board]\nmodel='ibm-5170'\n[firmware.bios]\nimage='bios.bin'\n[[card]]\nid='ide-secondary'\nkind='ide'\nport=368\nirq=15\n[[card.drives]]\nchannel='master'\ntype='atapi-cdrom'\nimage='disc.CCD'\n").unwrap();
+        let loaded = crate::load_with_options(
+            &document,
+            assembly::AssemblyOptions {
+                allow_unlisted_firmware: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.drives[0].media.as_ref().unwrap().entries[0].expected_sha256,
+            Some(disc.sha256())
+        );
+        let mut config = assembly::at_boot(vec![0xF4]);
+        let ide = assembly::IdeCfg {
+            model: assembly::AtaControllerModel::Ata,
+            base: 0x170,
+            control: 0x376,
+        };
+        config.devices.push(
+            assembly::DeviceConfig::new(
+                assembly::DeviceId::IdeSecondary,
+                assembly::DeviceKind::Ide(ide),
+                ide.port_windows(),
+            )
+            .with_irq(15),
+        );
+        config.drives.push(loaded.drives[0].clone());
+        let mut rig = crate::assemble(&config).unwrap();
+        let mounted = rig
+            .cdrom(assembly::DeviceId::IdeSecondary)
+            .unwrap()
+            .catalogue()
+            .next()
+            .unwrap();
+        assert_eq!(mounted.read_cooked(0).unwrap(), [0x5A; 2048]);
+        assert_eq!(mounted.read_cooked(1), Err(CdReadError::Unreadable));
+        assert_eq!(mounted.subchannel(0).unwrap(), Some([0; 96]));
+        // Both catalogue and direct file paths pass through the raw-media seam.
+        config.drives[0].media = None;
+        config.drives[0].image = assembly::ImageSource::File(path.clone());
+        config.drives[0].expected_sha256 = Some(disc.sha256());
+        assert!(crate::assemble(&config).is_ok());
+        std::fs::write(path.with_extension("sub"), vec![1; 192]).unwrap();
+        assert!(crate::assemble(&config).is_err());
+        std::fs::remove_file(path.with_extension("sub")).unwrap();
+        let no_sub = assembly::clonecd::CloneCdMedia::from_mount(
+            &FileMount::new(),
+            &path,
+            None,
+            "test".into(),
+        )
+        .unwrap();
+        assert_eq!(no_sub.subchannel(0), Ok(None));
+        assert_ne!(no_sub.sha256(), disc.sha256());
     }
 }

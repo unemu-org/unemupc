@@ -70,6 +70,14 @@ pub trait ImageReader {
         ))
     }
 
+    /// Verify the CCD descriptor and every IMG/SUB byte without buffering bases.
+    fn verify_clonecd(&mut self, _path: &Path) -> io::Result<JournalBase> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "CloneCD requires an optical media reader",
+        ))
+    }
+
     /// Read a small CMOS journal base. Disk callers use `verify_journal_base`.
     /// Synthetic readers refuse journals because their bytes need not exist on disk.
     fn read_journal_base(&mut self, _path: &Path) -> io::Result<Vec<u8>> {
@@ -966,22 +974,26 @@ impl<R: ImageReader> Context<'_, R> {
                             ),
                             pin.map(metadata_pin),
                         )
-                    } else if Path::new(image)
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
-                    {
+                    } else if Path::new(image).extension().is_some_and(|e| {
+                        e.eq_ignore_ascii_case("cue") || e.eq_ignore_ascii_case("ccd")
+                    }) {
                         let path = self.origins.image_path(&format!("{field}.image"), image);
-                        let verified = self
-                            .reader
-                            .verify_cue(&path)
-                            .map_err(|e| self.error(&format!("{field}.image"), e.to_string()))?;
+                        let verified = if path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("ccd"))
+                        {
+                            self.reader.verify_clonecd(&path)
+                        } else {
+                            self.reader.verify_cue(&path)
+                        }
+                        .map_err(|e| self.error(&format!("{field}.image"), e.to_string()))?;
                         if let Some(pin) = pin {
                             let expected = metadata_pin(pin);
                             if expected != verified.sha256 {
                                 return Err(self.pin_error(
                                     &format!("{field}.image"),
                                     &format!("{field}.sha256"),
-                                    "CUE/BIN SHA-256 identity mismatch",
+                                    "optical image SHA-256 identity mismatch",
                                 ));
                             }
                         }

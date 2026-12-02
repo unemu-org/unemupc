@@ -1696,6 +1696,31 @@ entries may also name `.cue` files. This is the host machine-file form; portable
 content-store import/export remains ISO-only and does not bundle CUE references.
 See [CD audio](audio.md#cd-audio) for the analogue cable and mixer policy.
 
+`image = "disc.ccd"` mounts a CloneCD descriptor with the same basename's
+`.img` (2352-byte raw sectors) and optional `.sub` (96 bytes per sector).
+Catalogue entries accept this form too. The descriptor supports CloneCD versions
+2/3, a single session, TOC A0/A1/A2 and track entries, audio/MODE1/MODE2 tracks,
+and INDEX 0/1. Inconsistent TOC/indices, scrambled data, extra indices and
+multiple sessions are rejected rather than approximated. Companion extensions
+are lowercase; all names resolve through the mount's content namespace.
+The optional companion API distinguishes missing SUB from a read failure.
+
+Each base stays read-only and every original byte is SHA-256 verified in
+64 KiB chunks. The pin is
+`SHA256(SHA256(CCD bytes) || SHA256(IMG bytes) [|| SHA256(SUB bytes)])`;
+component identities remain available for future immutable layers. There is
+no whole-IMG/SUB buffer, journal, or upfront integrity scan. SUB uses CloneCD's
+packed channel layout: twelve bytes of P, then Q through W, MSB first. Other
+layouts are not guessed from Q plausibility, because abnormal Q may be intentional.
+Recorded Q/CRC and raw sector bytes survive unchanged. MODE1 and XA Form 1
+EDC/ECC, plus optional XA Form 2 EDC, are checked lazily with a bounded
+64-sector cache. INDEX 0 position is independent of the sector encoding:
+recorded Q control and data headers allow two encodings in a stored pregap. Cooked reads of damaged sectors
+fail; raw READ CD with error reporting can return the original bytes. See
+[machine configuration § CloneCD](machine-config.md#clonecd-errors-and-recorded-subchannels).
+Portable content-store import/export remains ISO-only; it does not bundle
+CloneCD companions. No commercial protection has been validated by these tests.
+
 Primary and secondary IDE controllers have separate roles. Use distinct card
 ids when both are present: inheritance still merges cards by their effective
 id. The CD channel currently supports the master only, without an ATA disk on

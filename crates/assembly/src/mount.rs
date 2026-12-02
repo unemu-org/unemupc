@@ -52,6 +52,16 @@ pub trait Mount {
         .into())
     }
 
+    /// Optional optical companion. Providers must distinguish absence from a
+    /// read failure, so an inaccessible SUB never silently becomes synthesized Q.
+    /// Content mounts without companions can retain this default.
+    fn optional_content_reader(
+        &self,
+        _path: &Path,
+    ) -> Result<Option<Box<dyn ContentReader>>, MountError> {
+        Ok(None)
+    }
+
     /// The verified base of a journalled disk. `check_length` takes the
     /// base's length before any byte is read and refuses a length the drive
     /// cannot take; a mount that reads bytes before it knows the length calls

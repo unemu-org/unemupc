@@ -6,7 +6,7 @@
 //! | Standard section | Modelled | Omitted / approximation |
 //! | --- | --- | --- |
 //! | ATA/ATAPI-4, T13/1153D rev. 17, §7 Device register descriptions, §8 Command descriptions (PACKET, IDENTIFY PACKET DEVICE, DEVICE RESET, EXECUTE DEVICE DIAGNOSTIC), §9 Protocol | ATAPI signature, 12-byte packets, CoD/IO interrupt reason, byte-count limited PIO blocks, nIEN, SRST, status acknowledgement | Immediate service; no DMA, overlap, queued commands, electrical timing or slave device |
-//! | SFF-8020i rev. 2.6, Command Packet Descriptions: INQUIRY, REQUEST SENSE, TEST UNIT READY, START/STOP UNIT, PREVENT/ALLOW MEDIUM REMOVAL, READ CAPACITY, READ(10), READ(12), READ TOC, MODE SENSE/SELECT, READ SUB-CHANNEL, PLAY AUDIO, PAUSE/RESUME, SEEK; MMC READ CD/MSF, STOP PLAY/SCAN | Cooked/raw/audio sectors, multi-track LBA/MSF TOC, playback, volume, tray lock, fixed sense and unit attention | No writes, recorded subchannels or deliberate media errors |
+//! | SFF-8020i rev. 2.6, Command Packet Descriptions: INQUIRY, REQUEST SENSE, TEST UNIT READY, START/STOP UNIT, PREVENT/ALLOW MEDIUM REMOVAL, READ CAPACITY, READ(10), READ(12), READ TOC, MODE SENSE/SELECT, READ SUB-CHANNEL, PLAY AUDIO, PAUSE/RESUME, SEEK; MMC READ CD/MSF, STOP PLAY/SCAN | Cooked/raw/audio sectors, multi-track LBA/MSF TOC, playback, volume, tray lock, fixed sense and unit attention | No writes or physical error correction |
 //! | SCSI-2, §7.2 Sense data, §8 All device types, §14 CD-ROM devices; MMC, Command descriptions: READ TOC/PMA/ATIP and MODE SENSE | CHECK CONDITION via ATA ERR and sense-key nibble, ILLEGAL REQUEST for unsupported requests, NOT READY without media | One session; no recording |
 //!
 //! Media is independent of packet transport: a track list and a cooked-sector
@@ -18,6 +18,7 @@ use device::{
 };
 use std::{cell::RefCell, rc::Rc};
 pub mod audio;
+pub mod sector;
 use audio::CdAudio;
 
 const READY: u8 = 0x40;
@@ -71,7 +72,17 @@ pub trait CdMedia {
             Ok(kind)
         }
     }
-    /// Synthesized Q position; image implementations may supply recorded Q later.
+    /// Explicit sector-error map seam. Formats with stored error maps can answer
+    /// without inspecting channel bytes; CloneCD checks integrity lazily.
+    fn sector_error(&self, _lba: u32) -> Result<Option<CdSectorError>, CdReadError> {
+        Ok(None)
+    }
+    /// Recorded packed P–W, twelve bytes per channel, MSB first (ECMA-130 §22).
+    /// None selects synthesized position Q; recorded CRCs are never repaired.
+    fn subchannel(&self, _lba: u32) -> Result<Option<[u8; 96]>, CdReadError> {
+        Ok(None)
+    }
+    /// Synthesized Q position used when the image has no recorded subchannels.
     fn position(&self, lba: u32) -> Option<(CdTrack, u8, i32)> {
         self.tracks()
             .iter()
@@ -101,6 +112,12 @@ impl CdSectorKind {
             Self::Mode2Form1
         }
     }
+}
+
+/// Image-declared unreadable sector, mapped to MEDIUM ERROR / 11h/00h.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CdSectorError {
+    Uncorrectable,
 }
 
 /// A failed cooked-sector read, translated to SCSI sense by the packet layer.
@@ -268,6 +285,8 @@ impl Atapi {
     }
     fn check(&mut self, key: u8, asc: u8, ascq: u8) {
         self.complete();
+        self.state.read_left = 0;
+        self.state.read_offset = 0;
         self.state.sense = [key, asc, ascq];
         self.state.regs[1] = (key << 4) | 4;
         self.state.regs[7] |= ERR;
@@ -390,7 +409,9 @@ impl Atapi {
                     .extend_from_slice(&sector[s.read_offset..s.read_offset + count]);
                 s.read_offset += count;
                 if s.read_offset == sector.len() {
-                    self.audio.borrow_mut().seek(s.read_lba);
+                    if !current_play_subchannel(&s.packet) {
+                        self.audio.borrow_mut().seek(s.read_lba);
+                    }
                     s.read_offset = 0;
                     s.read_lba += 1;
                     s.read_left -= 1;
@@ -608,14 +629,28 @@ impl Atapi {
             }
             0x42 => self.subchannel(p[1] & 2 != 0, p[2], p[3], be16(7)),
             0xBE | 0xB9 => {
-                self.audio.borrow_mut().stop();
-                if p[1] & !0x1C != 0 || p[9] & 7 != 0 || p[10] != 0 || p[1] >> 2 > 5 {
+                let current = current_play_subchannel(&p);
+                if current {
+                    if self.audio.borrow().status() != 0x11 {
+                        self.check(5, 0x2C, 0);
+                        return;
+                    }
+                } else {
+                    self.audio.borrow_mut().stop();
+                }
+                if p[1] & !0x1C != 0 || p[9] & 1 != 0 || p[9] & 6 == 6 || p[10] > 2 || p[1] >> 2 > 5
+                {
                     self.check(5, 0x24, 0);
                     return;
                 }
                 let range = if p[0] == 0xBE {
                     let count = u32::from_be_bytes([0, p[6], p[7], p[8]]);
-                    be32(2).checked_add(count).map(|end| (be32(2), end))
+                    let start = if current {
+                        self.audio.borrow().position()
+                    } else {
+                        be32(2)
+                    };
+                    start.checked_add(count).map(|end| (start, end))
                 } else {
                     msf_lba(&p[3..6]).zip(msf_lba(&p[6..9]))
                 };
@@ -627,7 +662,7 @@ impl Atapi {
                     self.check(5, 0x21, 0);
                     return;
                 }
-                if p[9] == 0 || start == end {
+                if (p[9] == 0 && p[10] == 0) || start == end {
                     self.complete();
                     return;
                 }
@@ -647,9 +682,13 @@ impl Atapi {
                     let result = self
                         .medium()
                         .ok_or(CdReadError::Unreadable)
-                        .and_then(|m| sector_layout(m, lba, p[9], expected));
+                        .and_then(|m| sector_layout(m, lba, p[9] & !6, expected));
                     match result {
-                        Ok(ranges) => length += ranges.iter().map(|r| r.len() as u64).sum::<u64>(),
+                        Ok(ranges) => {
+                            length += ranges.iter().map(|r| r.len() as u64).sum::<u64>()
+                                + error_bytes(p[9]) as u64
+                                + subchannel_bytes(p[10]) as u64
+                        }
                         Err(CdReadError::IllegalMode) => {
                             self.check(5, 0x64, 0);
                             return;
@@ -683,7 +722,7 @@ impl Atapi {
                 self.state.read_lba = start;
                 self.state.read_left = end - start;
                 self.state.read_flags = p[9];
-                self.state.read_type = expected;
+                self.state.read_type = expected | (p[10] << 4);
                 self.block();
             }
             0x15 | 0x55 => {
@@ -791,7 +830,7 @@ impl Atapi {
             (
                 0x2A,
                 vec![
-                    0, 0, 1, 0, 0x29, 0, 2, 0xC2, 0, 2, 0, 0, 2, 0xC2, 0, 0, 0, 0,
+                    0, 0, 1, 0x14, 0x29, 0, 2, 0xC2, 0, 2, 0, 0, 2, 0xC2, 0, 0, 0, 0,
                 ],
             ),
         ] {
@@ -835,6 +874,45 @@ impl Atapi {
         );
         let mut data = vec![0, status, 0, if subq & 0x40 != 0 { 12 } else { 0 }];
         if subq & 0x40 != 0 {
+            let recorded = self.medium().map(|m| positional_subchannel(m, lba));
+            match recorded {
+                Some(Ok(Some(packed))) => {
+                    let q = &packed[12..24];
+                    data.extend_from_slice(&[
+                        1,
+                        q[0].rotate_left(4),
+                        unbcd(q[1]) as u8,
+                        unbcd(q[2]) as u8,
+                    ]);
+                    if msf {
+                        data.extend_from_slice(&[
+                            0,
+                            unbcd(q[7]) as u8,
+                            unbcd(q[8]) as u8,
+                            unbcd(q[9]) as u8,
+                        ]);
+                        data.extend_from_slice(&[
+                            0,
+                            unbcd(q[3]) as u8,
+                            unbcd(q[4]) as u8,
+                            unbcd(q[5]) as u8,
+                        ]);
+                    } else {
+                        data.extend_from_slice(&(q_frames(&q[7..10]) as i32 - 150).to_be_bytes());
+                        let relative = q_frames(&q[3..6]) as i32;
+                        data.extend_from_slice(
+                            &(if q[2] == 0 { -relative } else { relative }).to_be_bytes(),
+                        );
+                    }
+                    self.response(data, allocation);
+                    return;
+                }
+                Some(Err(_)) => {
+                    self.check(3, 0x11, 0);
+                    return;
+                }
+                _ => {}
+            }
             let Some((track, index, relative)) = self.medium().and_then(|m| m.position(lba)) else {
                 self.check(5, 0x21, 0);
                 return;
@@ -1218,9 +1296,12 @@ impl Device for Atapi {
             || s.cursor % 2 != 0
             || s.cursor > s.buffer.len().next_multiple_of(2)
             || s.response_cursor > s.response.len()
-            || s.read_offset >= 2352
-            || s.read_type > COOKED_READ
-            || s.read_flags & 7 != 0
+            || s.read_offset >= 2352 + 296 + 96
+            || s.read_type & 0x0F > COOKED_READ
+            || s.read_type >> 4 > 2
+            || (s.read_type & 0x0F == COOKED_READ && s.read_type != COOKED_READ)
+            || s.read_flags & 1 != 0
+            || s.read_flags & 6 == 6
             || s.select_length > 65535
             || (s.phase == 4
                 && (s.select_length <= s.response.len()
@@ -1232,8 +1313,11 @@ impl Device for Atapi {
             || (s.phase != 0 && s.regs[7] & DRQ == 0)
             || (s.read_left > 0
                 && self.medium().is_none_or(|m| {
-                    !read_sector(m, s.read_lba, s.read_flags, s.read_type)
-                        .is_ok_and(|sector| s.read_offset < sector.len())
+                    match read_sector(m, s.read_lba, s.read_flags, s.read_type) {
+                        Ok(sector) => s.read_offset >= sector.len(),
+                        // A read failure is delivered only after the buffered block.
+                        Err(_) => s.phase != 2 || s.read_offset != 0,
+                    }
                 }))
             || (s.read_left > 0
                 && s.read_lba
@@ -1343,23 +1427,131 @@ fn sector_layout(
     }
     Ok(ranges)
 }
+fn error_bytes(flags: u8) -> usize {
+    match flags & 6 {
+        2 => 294,
+        4 => 296,
+        _ => 0,
+    }
+}
+fn subchannel_bytes(selection: u8) -> usize {
+    match selection {
+        1 => 96,
+        2 => 16,
+        _ => 0,
+    }
+}
 fn read_sector(m: &dyn CdMedia, lba: u32, flags: u8, expected: u8) -> Result<Vec<u8>, CdReadError> {
+    let selection = expected >> 4;
+    let expected = expected & 0x0F;
     if expected == COOKED_READ {
+        if m.sector_error(lba)?.is_some() {
+            return Err(CdReadError::Unreadable);
+        }
         return m.read_cooked(lba).map(|s| s.to_vec());
     }
-    let ranges = sector_layout(m, lba, flags, expected)?;
-    if ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    if ranges.len() == 1 && ranges[0] == (16..2064) {
-        return m.read_cooked(lba).map(|s| s.to_vec());
-    }
-    let raw = m.read_raw(lba)?;
+    let ranges = sector_layout(m, lba, flags & !6, expected)?;
     let mut result = Vec::new();
-    for range in ranges {
-        result.extend_from_slice(&raw[range]);
+    let bad = if ranges.is_empty() && flags & 6 == 0 {
+        false
+    } else {
+        m.sector_error(lba)?.is_some()
+    };
+    if bad && flags & 6 == 0 {
+        return Err(CdReadError::Unreadable);
+    }
+    if !ranges.is_empty() {
+        if flags & 6 == 0 && ranges.len() == 1 && ranges[0] == (16..2064) {
+            result.extend_from_slice(&m.read_cooked(lba)?);
+        } else {
+            let raw = m.read_raw(lba)?;
+            for range in ranges {
+                result.extend_from_slice(&raw[range]);
+            }
+        }
+    }
+    if flags & 6 != 0 {
+        // Images preserve sector failure, not the drive's physical C2 locations.
+        // Mark every byte suspect rather than inventing a correction pattern.
+        if flags & 6 == 4 {
+            result.extend_from_slice(&[if bad { 0xFF } else { 0 }, 0]);
+        }
+        result.extend(std::iter::repeat_n(if bad { 0xFF } else { 0 }, 294));
+    }
+    if selection != 0 {
+        let packed = packed_subchannel(m, lba)?;
+        if selection == 1 {
+            // MMC raw P–W is one symbol per byte, unlike CloneCD channel blocks.
+            result.extend((0..96).map(|bit| {
+                (0..8).fold(0, |v, ch| {
+                    v | (((packed[ch * 12 + bit / 8] >> (7 - bit % 8)) & 1) << (7 - ch))
+                })
+            }));
+        } else {
+            result.extend_from_slice(&packed[12..24]);
+            result.extend_from_slice(&[0; 4]);
+        }
     }
     Ok(result)
+}
+/// MMC-2 §6.1.15: this sentinel reads subchannels without interrupting play.
+fn current_play_subchannel(packet: &[u8; 12]) -> bool {
+    packet[0] == 0xBE && packet[2..6] == [255; 4] && packet[9] == 0 && packet[10] != 0
+}
+/// MMC-2 §6.1.23 current position requires ADR=1, not catalogue or ISRC Q.
+/// ECMA-130 §22.3.2 repeats position in nine of ten sections; cap the search
+/// even for malformed recordings, then fall back to the medium's layout.
+fn positional_subchannel(m: &dyn CdMedia, lba: u32) -> Result<Option<[u8; 96]>, CdReadError> {
+    for at in (lba.saturating_sub(99)..=lba)
+        .rev()
+        .chain(lba.saturating_add(1)..m.sector_count().min(lba.saturating_add(100)))
+    {
+        let Some(packed) = m.subchannel(at)? else {
+            return Ok(None);
+        };
+        if packed[12] & 15 == 1 {
+            return Ok(Some(packed));
+        }
+    }
+    Ok(None)
+}
+fn bcd(value: u8) -> u8 {
+    ((value / 10) << 4) | (value % 10)
+}
+fn unbcd(value: u8) -> u32 {
+    u32::from(value >> 4) * 10 + u32::from(value & 15)
+}
+fn q_frames(q: &[u8]) -> u32 {
+    (unbcd(q[0]) * 60 + unbcd(q[1])) * 75 + unbcd(q[2])
+}
+fn packed_subchannel(m: &dyn CdMedia, lba: u32) -> Result<[u8; 96], CdReadError> {
+    if let Some(recorded) = m.subchannel(lba)? {
+        return Ok(recorded);
+    }
+    let (track, index, relative) = m.position(lba).ok_or(CdReadError::OutOfRange)?;
+    let mut packed = [0; 96];
+    if index == 0 {
+        packed[..12].fill(255);
+    }
+    let q = &mut packed[12..24];
+    q[0] = track.control_adr.rotate_left(4);
+    q[1] = bcd(track.number);
+    q[2] = bcd(index);
+    q[3..6].copy_from_slice(&std::array::from_fn::<_, 3, _>(|i| {
+        bcd(msf_address(relative.unsigned_abs())[i + 1])
+    }));
+    q[7..10].copy_from_slice(&std::array::from_fn::<_, 3, _>(|i| {
+        bcd(msf_address(lba + 150)[i + 1])
+    }));
+    let mut crc = 0u16;
+    for &byte in &q[..10] {
+        crc ^= u16::from(byte) << 8;
+        for _ in 0..8 {
+            crc = (crc << 1) ^ (0x1021 & 0u16.wrapping_sub(crc >> 15));
+        }
+    }
+    q[10..].copy_from_slice(&(!crc).to_be_bytes());
+    Ok(packed)
 }
 
 #[cfg(test)]
@@ -2074,7 +2266,16 @@ mod mixed_tests {
         packet(&mut b, &[0xBE, 8, 0, 0, 0, 2, 0, 0, 1, 0xF8], 512);
         sense(&mut b, [5, 0x64, 0]);
         packet(&mut b, &[0xBE, 4, 0, 0, 0, 2, 0, 0, 1, 0x10, 1], 512);
-        sense(&mut b, [5, 0x24, 0]);
+        let raw = response(&mut b);
+        assert_eq!(&raw[..2352], &Mixed.read_raw(2).unwrap());
+        assert_eq!(raw.len(), 2352 + 96);
+        let q: [u8; 12] = std::array::from_fn(|byte| {
+            (0..8).fold(0, |v, bit| {
+                v | (((raw[2352 + byte * 8 + bit] >> 6) & 1) << (7 - bit))
+            })
+        });
+        assert_eq!(&q[..10], &[1, 2, 1, 0, 0, 0, 0, 0, 2, 2]);
+        assert_eq!(&q[10..], &[87, 46]);
     }
     #[test]
     fn mixed_audio_page_six_routes_and_scales_the_live_pcm() {
@@ -2585,5 +2786,281 @@ mod mixed_tests {
         assert!(reads.borrow().iter().all(|lba| *lba == 0));
         put(&mut b, 7, 0x08);
         assert_eq!(reads.borrow().iter().copied().max(), Some(0));
+    }
+}
+
+#[cfg(test)]
+mod recorded_media_tests {
+    use super::tests::{cd, packet, response, sense};
+    use super::*;
+    use device::clock::{ClockDomain, Ratio};
+    use testkit::MockBus;
+    struct Recorded;
+    impl CdMedia for Recorded {
+        fn name(&self) -> &str {
+            "generated.ccd"
+        }
+        fn sha256(&self) -> [u8; 32] {
+            [0xCD; 32]
+        }
+        fn tracks(&self) -> &[CdTrack] {
+            &[CdTrack {
+                number: 1,
+                start_lba: 0,
+                control_adr: 0x14,
+            }]
+        }
+        fn sector_count(&self) -> u32 {
+            4
+        }
+        fn read_cooked(&self, _: u32) -> Result<[u8; 2048], CdReadError> {
+            Ok([0x5A; 2048])
+        }
+        fn read_raw(&self, lba: u32) -> Result<[u8; 2352], CdReadError> {
+            Ok([lba as u8; 2352])
+        }
+        fn sector_error(&self, lba: u32) -> Result<Option<CdSectorError>, CdReadError> {
+            Ok((lba == 1).then_some(CdSectorError::Uncorrectable))
+        }
+        fn subchannel(&self, _: u32) -> Result<Option<[u8; 96]>, CdReadError> {
+            let mut packed = std::array::from_fn(|i| i as u8);
+            // Deliberately differs from the layout position and carries a bad CRC.
+            packed[12..24].copy_from_slice(&[
+                0x41, 0x12, 0x01, 0, 0x12, 0x34, 0, 0, 0x23, 0x45, 0xFE, 0xDC,
+            ]);
+            Ok(Some(packed))
+        }
+    }
+    fn bus() -> MockBus {
+        MockBus::new(Box::new(
+            Atapi::new(0x170, 0x376, vec![Box::new(Recorded)], Some(0)).unwrap(),
+        ))
+    }
+    #[test]
+    fn recorded_error_map_fails_cooked_and_unflagged_raw_but_flagged_raw_preserves_bytes() {
+        let mut b = bus();
+        for opcode in [0x28, 0xA8] {
+            let mut cdb = [0; 12];
+            cdb[0] = opcode;
+            cdb[5] = 1;
+            cdb[if opcode == 0x28 { 8 } else { 9 }] = 1;
+            packet(&mut b, &cdb, 512);
+            sense(&mut b, [3, 0x11, 0]);
+            cdb[5] = 0;
+            packet(&mut b, &cdb, 512);
+            assert_eq!(response(&mut b), [0x5A; 2048]);
+        }
+        for flags in [0x10, 0xF8] {
+            packet(&mut b, &[0xBE, 8, 0, 0, 0, 1, 0, 0, 1, flags], 512);
+            sense(&mut b, [3, 0x11, 0]);
+        }
+        packet(&mut b, &[0xBE, 8, 0, 0, 0, 1, 0, 0, 1, 0xFA], 512);
+        let bytes = response(&mut b);
+        assert_eq!(&bytes[..2352], &[1; 2352]);
+        assert_eq!(&bytes[2352..], &[255; 294]);
+        packet(&mut b, &[0xBE, 8, 0, 0, 0, 0, 0, 0, 1, 0xFC], 512);
+        let bytes = response(&mut b);
+        assert_eq!(&bytes[..2352], &[0; 2352]);
+        assert_eq!(&bytes[2352..], &[0; 296]);
+    }
+    #[test]
+    fn recorded_subchannel_current_position_and_read_cd_preserve_q_crc_and_pw() {
+        let mut b = bus();
+        packet(&mut b, &[0x42, 2, 0x40, 1, 0, 0, 0, 0, 16], 16);
+        assert_eq!(
+            response(&mut b),
+            [0, 0x15, 0, 12, 1, 0x14, 12, 1, 0, 0, 23, 45, 0, 0, 12, 34]
+        );
+        packet(&mut b, &[0x42, 0, 0x40, 1, 0, 0, 0, 0, 16], 16);
+        let bytes = response(&mut b);
+        assert_eq!(&bytes[8..12], &1620i32.to_be_bytes());
+        assert_eq!(&bytes[12..], &934i32.to_be_bytes());
+        packet(&mut b, &[0xBE, 8, 0, 0, 0, 0, 0, 0, 1, 0, 2], 8);
+        let saved = b.device().save();
+        let mut restored = bus();
+        restored.device_mut().restore(&saved).unwrap();
+        let q = response(&mut b);
+        assert_eq!(response(&mut restored), q);
+        assert_eq!(&q[..12], &Recorded.subchannel(0).unwrap().unwrap()[12..24]);
+        assert_eq!(&q[12..], &[0; 4]);
+        packet(&mut b, &[0xBE, 8, 0, 0, 0, 0, 0, 0, 1, 0, 1], 14);
+        let raw = response(&mut b);
+        let packed = Recorded.subchannel(0).unwrap().unwrap();
+        for channel in 0..8 {
+            for byte in 0..12 {
+                let decoded = (0..8).fold(0, |v, bit| {
+                    v | (((raw[byte * 8 + bit] >> (7 - channel)) & 1) << (7 - bit))
+                });
+                assert_eq!(decoded, packed[channel * 12 + byte]);
+            }
+        }
+        assert_eq!(cd(&mut b).inserted(), Some(0));
+    }
+    #[test]
+    fn error_blocks_start_with_block_or_and_subchannel_combines_with_raw_data() {
+        let mut b = bus();
+        packet(&mut b, &[0xBE, 8, 0, 0, 0, 1, 0, 0, 1, 0xFC, 2], 512);
+        let bytes = response(&mut b);
+        assert_eq!(&bytes[..2352], &[1; 2352]);
+        assert_eq!(&bytes[2352..2354], &[255, 0]);
+        assert_eq!(&bytes[2354..2648], &[255; 294]);
+        assert_eq!(
+            &bytes[2648..2660],
+            &Recorded.subchannel(1).unwrap().unwrap()[12..24]
+        );
+        assert_eq!(&bytes[2660..], &[0; 4]);
+        packet(&mut b, &[0x1A, 0, 0x2A, 0, 32], 32);
+        assert_eq!(response(&mut b)[9] & 0x14, 0x14);
+        for (flags, selection) in [(0xFE, 0), (0, 3)] {
+            packet(
+                &mut b,
+                &[0xBE, 8, 0, 0, 0, 0, 0, 0, 1, flags, selection],
+                512,
+            );
+            sense(&mut b, [5, 0x24, 0]);
+        }
+    }
+    #[test]
+    fn fix_round_snapshot_after_terminal_read_error_restores() {
+        for cdb in [
+            vec![0x28, 0, 0, 0, 0, 1, 0, 0, 1],
+            vec![0xBE, 8, 0, 0, 0, 1, 0, 0, 1, 0x10],
+        ] {
+            let mut b = bus();
+            packet(&mut b, &cdb, 512);
+            let saved = b.device().save();
+            let mut restored = bus();
+            restored.device_mut().restore(&saved).unwrap();
+            assert_eq!(restored.device().save(), saved);
+            sense(&mut restored, [3, 0x11, 0]);
+        }
+    }
+    #[test]
+    fn fix_round_snapshot_preserves_buffer_before_pending_read_error() {
+        for cdb in [
+            vec![0x28, 0, 0, 0, 0, 0, 0, 0, 2],
+            vec![0xBE, 8, 0, 0, 0, 0, 0, 0, 2, 0x10],
+        ] {
+            let mut b = bus();
+            packet(&mut b, &cdb, 4096);
+            assert_eq!(b.port_read(0x170, 2).unwrap(), 0x5A5A);
+            let saved = b.device().save();
+            let mut restored = bus();
+            restored.device_mut().restore(&saved).unwrap();
+            for _ in 0..1023 {
+                assert_eq!(restored.port_read(0x170, 2).unwrap(), 0x5A5A);
+                assert_eq!(b.port_read(0x170, 2).unwrap(), 0x5A5A);
+            }
+            assert_eq!(restored.device().save(), b.device().save());
+            sense(&mut restored, [3, 0x11, 0]);
+        }
+    }
+    struct MultiplexedQ {
+        adr: u8,
+    }
+    impl CdMedia for MultiplexedQ {
+        fn name(&self) -> &str {
+            "generated-audio.ccd"
+        }
+        fn sha256(&self) -> [u8; 32] {
+            [self.adr; 32]
+        }
+        fn tracks(&self) -> &[CdTrack] {
+            &[CdTrack {
+                number: 1,
+                start_lba: 0,
+                control_adr: 0x10,
+            }]
+        }
+        fn sector_count(&self) -> u32 {
+            200
+        }
+        fn read_cooked(&self, _: u32) -> Result<[u8; 2048], CdReadError> {
+            Err(CdReadError::IllegalMode)
+        }
+        fn read_raw(&self, _: u32) -> Result<[u8; 2352], CdReadError> {
+            Ok([0; 2352])
+        }
+        fn subchannel(&self, lba: u32) -> Result<Option<[u8; 96]>, CdReadError> {
+            let mut packed = [0; 96];
+            let q = if lba == 0 {
+                [1, 9, 0, 0, 0, 9, 0, 0, 2, 0x10, 0xFE, 0xDC]
+            } else {
+                [
+                    self.adr, 0x99, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0xAB, 0xCD,
+                ]
+            };
+            packed[12..24].copy_from_slice(&q);
+            Ok(Some(packed))
+        }
+    }
+    fn audio_bus(adr: u8) -> MockBus {
+        MockBus::new(Box::new(
+            Atapi::new(0x170, 0x376, vec![Box::new(MultiplexedQ { adr })], Some(0)).unwrap(),
+        ))
+    }
+    fn start_audio(b: &mut MockBus) {
+        packet(b, &[0x45, 0, 0, 0, 0, 0, 0, 0, 100], 0);
+        b.device_mut()
+            .tick(VClock(ClockDomain::from_hz(Ratio::new(75, 1)).ticks(2)));
+        assert_eq!(cd(b).audio().borrow().position(), 2);
+    }
+    fn check_multiplexed_position(adr: u8) {
+        let mut b = audio_bus(adr);
+        start_audio(&mut b);
+        packet(&mut b, &[0x42, 0, 0x40, 1, 0, 0, 0, 0, 16], 16);
+        let data = response(&mut b);
+        assert_eq!(&data[4..8], &[1, 0x10, 9, 0]);
+        assert_eq!(&data[8..12], &10i32.to_be_bytes());
+        assert_eq!(&data[12..16], &(-9i32).to_be_bytes());
+        packet(&mut b, &[0xBE, 4, 0, 0, 0, 2, 0, 0, 1, 0, 2], 16);
+        let raw = response(&mut b);
+        assert_eq!(
+            &raw[..12],
+            &MultiplexedQ { adr }.subchannel(2).unwrap().unwrap()[12..24]
+        );
+    }
+    #[test]
+    fn fix_round_current_position_skips_catalogue_q() {
+        check_multiplexed_position(2);
+    }
+    #[test]
+    fn fix_round_current_position_skips_isrc_q() {
+        check_multiplexed_position(3);
+    }
+    #[test]
+    fn fix_round_read_cd_current_subchannel_keeps_audio_playing() {
+        for selection in [1, 2] {
+            let mut b = audio_bus(2);
+            let cdb = [0xBE, 0, 255, 255, 255, 255, 0, 0, 1, 0, selection];
+            start_audio(&mut b);
+            packet(&mut b, &cdb, 8);
+            let saved = b.device().save();
+            let mut restored = audio_bus(2);
+            restored.device_mut().restore(&saved).unwrap();
+            let data = response(&mut b);
+            assert_eq!(response(&mut restored), data);
+            assert_eq!(
+                data,
+                read_sector(&MultiplexedQ { adr: 2 }, 2, 0, 1 | (selection << 4)).unwrap()
+            );
+            assert_eq!(cd(&mut b).audio().borrow().status(), 0x11);
+            assert_eq!(cd(&mut b).audio().borrow().position(), 2);
+            b.device_mut()
+                .tick(VClock(ClockDomain::from_hz(Ratio::new(75, 1)).ticks(3)));
+            assert_eq!(cd(&mut b).audio().borrow().position(), 3);
+        }
+    }
+    #[test]
+    fn fix_round_current_subchannel_requires_active_play() {
+        let cdb = [0xBE, 0, 255, 255, 255, 255, 0, 0, 1, 0, 2];
+        let mut b = audio_bus(2);
+        packet(&mut b, &cdb, 16);
+        sense(&mut b, [5, 0x2C, 0]);
+        start_audio(&mut b);
+        packet(&mut b, &[0x4B], 0);
+        packet(&mut b, &cdb, 16);
+        sense(&mut b, [5, 0x2C, 0]);
+        assert_eq!(cd(&mut b).audio().borrow().status(), 0x12);
     }
 }

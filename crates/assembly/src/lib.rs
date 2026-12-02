@@ -45,6 +45,7 @@ mod bochs_vbe_map;
 pub mod capabilities;
 pub mod cdrom;
 mod clock;
+pub mod clonecd;
 mod cpu;
 pub mod cue;
 pub mod descriptors;

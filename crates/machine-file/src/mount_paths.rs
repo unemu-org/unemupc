@@ -111,6 +111,19 @@ fn validate_media_paths(config: &MachineConfig) -> Result<(), ConfigError> {
                 message: e.to_string(),
             })?);
         }
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("ccd"))
+        {
+            bin_inputs.push(path.with_extension("img"));
+            let sub = path.with_extension("sub");
+            if sub.try_exists().map_err(|e| ConfigError::ImageRead {
+                path: sub.clone(),
+                message: e.to_string(),
+            })? {
+                bin_inputs.push(sub);
+            }
+        }
     }
     inputs.extend(bin_inputs.iter().map(PathBuf::as_path));
     inputs.extend(nvram.iter().map(|(_, image, _, _)| *image));

@@ -263,6 +263,21 @@ impl ImageReader for FileImageReader {
         })
     }
 
+    fn verify_clonecd(&mut self, path: &Path) -> std::io::Result<JournalBase> {
+        use devices::atapi::CdMedia;
+        let ccd = assembly::clonecd::CloneCdMedia::from_mount(
+            &FileMount::new(),
+            path,
+            None,
+            "CloneCD image".into(),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(JournalBase {
+            length: u64::from(ccd.sector_count()) * 2048,
+            sha256: ccd.sha256(),
+        })
+    }
+
     fn read_journal_base(&mut self, path: &Path) -> std::io::Result<Vec<u8>> {
         use std::io::Read;
         // Only the small CMOS store uses the byte-backed journal path.
@@ -360,6 +375,10 @@ impl ImageReader for LaunchImageReader<'_> {
         }
         FileImageReader.read(path)
     }
+    fn verify_clonecd(&mut self, path: &Path) -> std::io::Result<JournalBase> {
+        FileImageReader.verify_clonecd(path)
+    }
+
     fn verify_cue(&mut self, path: &Path) -> std::io::Result<JournalBase> {
         FileImageReader.verify_cue(path)
     }

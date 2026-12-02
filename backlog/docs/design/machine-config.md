@@ -1793,8 +1793,7 @@ verified in bounded chunks before being exposed. Runtime reader additions use
 buffer without another whole-image copy.
 All bases remain read-only; there is no CD write or journal path. Future image
 formats can implement this interface with track-aware raw-sector decoding and
-sector-error lookup without changing the packet protocol. Recorded subchannels, error maps and DPM are not implemented. Synthesized
-current-position Q data and BIN/CUE raw/audio sectors are described below.
+sector-error lookup without changing the packet protocol. CloneCD recorded subchannels and lazy sector-error lookup are described below; DPM is not implemented.
 
 Machine-file lowering uses the existing drive and immutable-base seams, and
 CD catalogues reuse the removable-media list shape. `image` is optional and
@@ -1817,8 +1816,7 @@ reach READ TOC through `CdMedia::tracks`; the leadout inherits the final track's
 control bits. Absolute MSF includes 150 frames; relative MSF does not.
 
 `CdMedia::read_raw`, `sector_kind` and `position` supplement cooked reads. These
-fallible sector and synthesized-position methods leave the media seam open for
-recorded CloneCD subchannels and sector-error maps without implementing either.
+fallible sector and synthesized-position methods also support CloneCD below.
 Raw data/audio sectors are 2352 bytes. MODE1/2048 has no raw header or parity to
 return and rejects requests for those fields; READ CD user-data reads still work.
 MODE2/2352 supports raw reads and XA Form 1 cooked data; Form 2 rejects READ(10).
@@ -1834,7 +1832,7 @@ Field combinations follow MMC-2 §6.1.15, Table 225 for the actual sector
 format; the expected type filters that format. An empty selection returns no
 data. Type "any" stops at a data/audio transition. PIO filling reads sector
 content lazily; MODE2 classification reads only its eight-byte subheader.
-C2/error and recorded-subchannel selections are rejected explicitly. READ(10)
+C2/error reporting and subchannel selections are described below. READ(10)
 and READ(12) of audio report ILLEGAL MODE FOR THIS TRACK (05/64/00).
 Data reads and seeks stop playback and update the reported head position.
 Audio entering a data track reports 05/63/00 at its first sector, including
@@ -1851,6 +1849,68 @@ playback epoch, frame position, pause phase, audio page, pending playback error
 and raw/data-out state. Version 3 restores with no pending playback error;
 version 2 snapshots restore with idle audio. Presentation history is excluded.
 See [audio design § CD audio](audio.md#cd-audio).
+
+### CloneCD errors and recorded subchannels
+
+`assembly::clonecd::CloneCdMedia` reads the immutable CCD/IMG/optional SUB bases
+through `Mount` content readers. GNU ccd2cue manual Appendix B defines the
+supported single-session descriptor. TOC track starts and control/ADR reach the
+existing transport. Stored INDEX 0 belongs to the following track's position,
+but its encoding comes from recorded Q control and the data header: ECMA-130
+§20 permits preceding and following encodings within one pregap. Without SUB,
+a recognizable data sync/header distinguishes the data part from audio.
+Mode 1, Mode 2 (including XA Form 1 cooked reads), and audio are supported.
+Multisession, scrambled data and indices above 1 are rejected explicitly.
+
+`CdMedia::sector_error` is an explicit error-map seam for future formats such
+as MDS. CloneCD computes Mode 1 and XA integrity on first access, caching 64 results
+in deterministic FIFO order. Full streamed identity verification is required
+at mount, but does not calculate sector integrity. ECMA-130 §14.3 defines EDC:
+CRC of bytes 0–2063, reflected polynomial D8018001h, initial remainder zero,
+stored little-endian at 2064–2067. EDC catches changed payload/header bytes;
+it cannot detect parity-only corruption. P/Q verification therefore also checks
+ECMA-130 §§14.5–14.6 and Annex A. XA Form 1 EDC covers bytes 16–2071
+(both subheaders and payload), stored at 2072–2075. P/Q uses the same RSPC
+with bytes 12–15 zeroed, excluding the relocatable address/mode header.
+XA Form 2 EDC covers bytes 16–2347, stored at 2348–2351; all-zero EDC is
+accepted as omitted, otherwise it is verified. Form 2 has no P/Q. MMC-2
+§4.2.2.7, Tables 13–15 define these XA layouts; plain Mode 2 has no defined
+integrity fields. Duplicated subheaders distinguish XA from plain Mode 2;
+unequal copies remain classified as plain Mode 2, so such damage cannot
+unambiguously be reported as an XA integrity failure.
+This is conservative integrity reporting, not a physical drive's correction
+algorithm: any code mismatch is unreadable, with no attempt to repair it.
+Protection-specific drive behavior and real SafeDisc/LaserLock discs remain
+unverified; generated tests establish the image and command contracts only.
+
+Cooked READ(10)/READ(12) and unflagged READ CD fail with MEDIUM ERROR,
+ASC/ASCQ 11h/00h (unrecovered read error). The generic qualifier also covers
+explicit image error maps without claiming a particular physical decoder
+failure. READ CD error selection 01b/10b (CDB byte 9 bits 2:1) permits the raw
+bytes and adds 294 C2 pointers, optionally preceded by block-error and padding
+bytes (MMC-2 §6.1.15, Table 222). Since an image supplies no physical C2 positions, every byte is marked
+suspect for a damaged sector; good sectors have zero pointers. Reserved error
+selection 11b is rejected. Error reporting and subchannel bytes count toward
+PIO limits and survive a partial-transfer snapshot.
+
+`CdMedia::subchannel` returns packed channel blocks. CloneCD SUB stores 12 bytes
+per channel, P through W, MSB first. This defined layout is used without a
+heuristic or CRC repair, preserving intentional Q anomalies. READ CD/MSF byte 10
+selection 1 returns 96 interleaved P–W symbol bytes; selection 2 returns the
+recorded twelve Q bytes followed by four zero padding bytes. READ SUB-CHANNEL
+current-position format uses ADR=1 position Q, searching backwards up to 100
+frames (including the current frame), then forwards up to 99 frames, skipping
+catalogue (ADR=2) and ISRC (ADR=3). If none is found it uses the layout position.
+Recorded BCD track/index/MSF becomes the MMC binary response, including
+index-zero countdown in LBA mode. READ CD preserves every raw Q frame,
+including ADR=2/3 and its CRC. A subchannel-only READ CD at LBA FFFFFFFFh
+uses the current playing position without interrupting or seeking playback;
+without active play it reports COMMAND SEQUENCE ERROR (MMC-2 §6.1.15).
+Snapshots preserve terminal read errors and buffered data preceding a pending
+read error; the pending error appears after the buffered block drains. Without SUB,
+BIN/CUE and ISO keep their synthesized current position; READ CD synthesizes
+P/Q including Q CRC (ECMA-130 §22.3.6). R–W are zero in that fallback. No wall
+clock, random choices or host state influence error classification/subchannel data.
 
 ### Validation
 

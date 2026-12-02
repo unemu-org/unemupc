@@ -184,6 +184,9 @@ fn mount_iso(
     name: String,
     metadata: Option<&crate::assemble::DriveBase>,
 ) -> Result<Box<dyn CdMedia>, ConfigError> {
+    if let Some(ccd) = metadata.and_then(|m| m.ccd.as_ref()) {
+        return Ok(Box::new((**ccd).clone()));
+    }
     if let Some(cue) = metadata.and_then(|m| m.cue.as_ref()) {
         return Ok(Box::new((**cue).clone()));
     }
@@ -227,6 +230,11 @@ impl crate::AssembledMachine {
 pub(crate) fn is_cue(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+}
+
+pub(crate) fn is_ccd(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ccd"))
 }
 
 #[cfg(test)]

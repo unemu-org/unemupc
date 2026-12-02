@@ -245,3 +245,200 @@ fn seabios_boots_project_mixed_mode_bin_cue() {
         Err(devices::atapi::CdReadError::IllegalMode)
     );
 }
+
+#[test]
+#[ignore = "slow: FreeDOS reads generated CloneCD good and deliberately bad files"]
+fn freedos_clonecd_machine_file_reads_good_file_and_reports_bad_sector() {
+    use devices::atapi::sector;
+    let scratch = std::env::temp_dir().join(format!("unemu-clonecd-dos-{}", std::process::id()));
+    std::fs::create_dir_all(&scratch).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(scratch.clone());
+    let floppy = scratch.join("boot.img");
+    let result = std::process::Command::new("bash")
+        .arg(fixtures::root().join("vendor/freedos/fetch-cdrom.sh"))
+        .arg(&floppy)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let batch = scratch.join("AUTOEXEC.BAT");
+    // Avoid an interactive critical-error prompt: the DOS program installs its
+    // own INT 24h handler returning FAIL, then opens and reads the damaged file.
+    let mut program = Vec::new();
+    let mov_dx = |code: &mut Vec<u8>| {
+        code.push(0xBA);
+        let operand = code.len();
+        code.extend_from_slice(&[0, 0]);
+        operand
+    };
+    let handler_operand = mov_dx(&mut program);
+    program.extend_from_slice(&[0xB8, 0x24, 0x25, 0xCD, 0x21]);
+    let filename_operand = mov_dx(&mut program);
+    program.extend_from_slice(&[0xB8, 0x00, 0x3D, 0xCD, 0x21, 0x72, 0]);
+    let open_failed = program.len() - 1;
+    program.extend_from_slice(&[
+        0x89, 0xC3, 0xB9, 0x00, 0x08, 0xBA, 0x00, 0x02, 0xB4, 0x3F, 0xCD, 0x21, 0x73, 0,
+    ]);
+    let read_succeeded = program.len() - 1;
+    let error_operand = mov_dx(&mut program);
+    program.extend_from_slice(&[0xB4, 0x09, 0xCD, 0x21, 0xB8, 0, 0x4C, 0xCD, 0x21]);
+    let unexpected = program.len();
+    let unexpected_operand = mov_dx(&mut program);
+    program.extend_from_slice(&[0xB4, 0x09, 0xCD, 0x21, 0xB8, 1, 0x4C, 0xCD, 0x21]);
+    let handler = program.len();
+    program.extend_from_slice(&[0xB0, 3, 0xCF]);
+    let filename = program.len();
+    program.extend_from_slice(b"D:\\BAD.TXT\0");
+    let failed = program.len();
+    program.extend_from_slice(b"CCD BAD READ ERROR OK\r\n$");
+    let unexpected_text = program.len();
+    program.extend_from_slice(b"CCD BAD READ UNEXPECTED\r\n$");
+    for (offset, label) in [
+        (handler_operand, handler),
+        (filename_operand, filename),
+        (error_operand, failed),
+        (unexpected_operand, unexpected_text),
+    ] {
+        program[offset..offset + 2].copy_from_slice(&(0x100u16 + label as u16).to_le_bytes());
+    }
+    for jump in [open_failed, read_succeeded] {
+        program[jump] = (unexpected - (jump + 1)) as u8;
+    }
+    std::fs::write(scratch.join("CCDTEST.COM"), program).unwrap();
+    std::fs::write(&batch,b"@ECHO OFF\r\nSHSUCDX /D:UNEMUCD /L:D\r\nTYPE D:\\README.TXT\r\nCCDTEST\r\nECHO CCDTEST DONE\r\n").unwrap();
+    for name in ["AUTOEXEC.BAT", "CCDTEST.COM"] {
+        let result = std::process::Command::new("mcopy")
+            .args(["-o", "-i"])
+            .arg(&floppy)
+            .arg(scratch.join(name))
+            .arg(format!("::{name}"))
+            .env("MTOOLS_SKIP_CHECK", "1")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let mut cooked = iso::image();
+    // A second directory record points to sector 25; the root's padding is zero.
+    let root = &mut cooked[21 * 2048..22 * 2048];
+    let mut offset = 0;
+    while root[offset] != 0 {
+        offset += usize::from(root[offset]);
+    }
+    let mut bad_record = root[68..114].to_vec();
+    assert_eq!(bad_record[0], 46);
+    bad_record[0] = 42;
+    bad_record.truncate(42);
+    bad_record[2..6].copy_from_slice(&25u32.to_le_bytes());
+    bad_record[6..10].copy_from_slice(&25u32.to_be_bytes());
+    bad_record[10..14].copy_from_slice(&2048u32.to_le_bytes());
+    bad_record[14..18].copy_from_slice(&2048u32.to_be_bytes());
+    bad_record[32] = 9;
+    bad_record[33..42].copy_from_slice(b"BAD.TXT;1");
+    root[offset..offset + 42].copy_from_slice(&bad_record);
+    let mut image = Vec::new();
+    for (lba, data) in cooked.as_chunks::<2048>().0.iter().enumerate() {
+        let mut raw = [0; 2352];
+        raw[1..11].fill(255);
+        let frames = lba + 150;
+        let bcd = |v: usize| (((v / 10) << 4) | (v % 10)) as u8;
+        raw[12..16].copy_from_slice(&[
+            bcd(frames / 4500),
+            bcd(frames / 75 % 60),
+            bcd(frames % 75),
+            1,
+        ]);
+        raw[16..2064].copy_from_slice(data);
+        let edc = sector::edc(&raw[..2064]);
+        raw[2064..2068].copy_from_slice(&edc.to_le_bytes());
+        let parity = sector::mode1_ecc(&raw);
+        raw[2076..].copy_from_slice(&parity);
+        if lba == 25 {
+            raw[100] ^= 1;
+        }
+        image.extend(raw);
+    }
+    std::fs::write(scratch.join("disc.img"), image).unwrap();
+    // Recorded Q deliberately differs from synthesized position; no CRC repair.
+    let mut sub = vec![0; 32 * 96];
+    for frame in sub.as_chunks_mut::<96>().0 {
+        frame[12..24].copy_from_slice(&[0x41, 1, 1, 0, 0, 0, 0, 0, 2, 0, 0x12, 0x34]);
+    }
+    std::fs::write(scratch.join("disc.sub"), sub).unwrap();
+    let mut sheet="[CloneCD]\nVersion=3\n[Disc]\nTocEntries=4\nSessions=1\nDataTracksScrambled=0\n[Session 1]\nPreGapMode=1\nPreGapSubC=0\n".to_owned();
+    for (n, point, m, s, f, lba) in [
+        (0, 0xA0, 1, 0, 0, -150),
+        (1, 0xA1, 1, 0, 0, -150),
+        (2, 0xA2, 0, 2, 32, 32),
+        (3, 1, 0, 2, 0, 0),
+    ] {
+        sheet.push_str(&format!("[Entry {n}]\nSession=1\nPoint={point}\nADR=1\nControl=4\nPMin={m}\nPSec={s}\nPFrame={f}\nPLBA={lba}\n"));
+    }
+    sheet.push_str("[TRACK 1]\nMODE=1\nINDEX 1=0\n");
+    std::fs::write(scratch.join("disc.ccd"), sheet).unwrap();
+    let document = scratch.join("machine.toml");
+    let base = fixtures::root()
+        .join("machines/generic-486-freedos.toml")
+        .canonicalize()
+        .unwrap();
+    let scratch_path = scratch.canonicalize().unwrap();
+    let from: Vec<_> = scratch_path.components().collect();
+    let to: Vec<_> = base.components().collect();
+    let common = from.iter().zip(&to).take_while(|(a, b)| a == b).count();
+    let mut relative = std::path::PathBuf::new();
+    for _ in common..from.len() {
+        relative.push("..");
+    }
+    for part in &to[common..] {
+        relative.push(part.as_os_str());
+    }
+    std::fs::write(&document,format!("schema=1\nextends='{}'\n[[card]]\nid='ide-secondary'\nkind='ide'\nport=368\nirq=15\n[[card.drives]]\nchannel='master'\ntype='atapi-cdrom'\nimage='disc.ccd'\n",relative.display())).unwrap();
+    let mut config = machine_file::load(&document).unwrap();
+    config
+        .drives
+        .iter_mut()
+        .find(|d| d.controller == DeviceId::Fdc)
+        .unwrap()
+        .image = ImageSource::Inline(std::fs::read(floppy).unwrap());
+    let mut rig = machine_file::assemble_with_observation(&config, &policy()).unwrap();
+    let mut serial = String::new();
+    while rig.machine.virtual_time() < 150_000_000 {
+        let cap = rig.machine.virtual_time() + 1_000_000;
+        assert!(rig.machine.run_bounded(Some(cap)).is_ok());
+        serial.push_str(&String::from_utf8_lossy(
+            &rig.observation
+                .drain_bytes(DeviceId::Uart, ByteStreamKind::SerialTx)
+                .unwrap(),
+        ));
+        if serial.contains("CCDTEST DONE") {
+            break;
+        }
+    }
+    eprintln!(
+        "CloneCD FreeDOS retired={} virtual={}\n{serial}",
+        rig.machine.cpu().retired(),
+        rig.machine.virtual_time()
+    );
+    assert!(
+        serial.contains(std::str::from_utf8(iso::CONTENT).unwrap().trim()),
+        "good file: {serial}"
+    );
+    assert!(
+        serial.contains("CCD BAD READ ERROR OK"),
+        "bad sector: {serial}"
+    );
+    assert!(!serial.contains("CCD BAD READ UNEXPECTED"), "{serial}");
+    assert!(serial.contains("CCDTEST DONE"), "{serial}");
+}

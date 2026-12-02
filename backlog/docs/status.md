@@ -39,7 +39,7 @@ pinned x86jit mapper zeroes configured RAM at assembly time, so that RAM is
 already touched before guest access; demand-zero mapped RAM requires a
 CPU-core change. No CPU dependency or firmware pin changes here.
 
-## ATAPI ISO and BIN/CUE CD-ROM (2026-12-02)
+## ATAPI ISO, BIN/CUE and CloneCD CD-ROM (2026-12-02)
 
 The secondary IDE channel can host a master ATAPI CD-ROM with readonly cooked
 2048-byte ISO media, identified by full SHA-256. The packet device supports
@@ -61,7 +61,15 @@ packet device supports raw READ CD/MSF, audio playback/pause/stop, current-posit
 subchannel and writable volume page 0Eh. CD PCM follows virtual time at 44.1 kHz
 through the SB16 CD/master controls and mute; without a card it is silent.
 Tests generate all mixed-mode content. Portable media-store import/export remains
-ISO-only. Recorded subchannels, sector-error maps and DPM remain deferred. See
+ISO-only. Host machine files also accept single-session CloneCD CCD/IMG with
+optional packed SUB. Lazy cached MODE1 and XA Form 1 EDC/P/Q checks, plus
+optional XA Form 2 EDC, feed the explicit error-map seam: cooked reads fail
+with 03/11/00, while raw READ CD with error reporting preserves bytes.
+Stored pregaps can change sector encoding before INDEX 1. READ SUB-CHANNEL
+uses position Q (ADR=1), while READ CD preserves recorded Q/P–W, falling
+back to synthesized Q when SUB is absent. Subchannel-only READ CD at the
+current-play address preserves audio playback; read-error snapshots restore. Tests generate all CloneCD content;
+commercial SafeDisc/LaserLock compatibility is unverified. DPM remains deferred. See
 [machine configuration § ATAPI CD-ROM](design/machine-config.md#atapi-cd-rom).
 
 ## SeaBIOS fork v1.17.0-unemu5: generic ISA ROM shadows lock after POST (2026-12-02)

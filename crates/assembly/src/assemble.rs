@@ -1200,6 +1200,7 @@ pub fn load_nvram_bases(
 pub struct DriveBase {
     pub(crate) verified: Option<DiskBase>,
     pub(crate) cue: Option<Rc<crate::cue::CueMedia>>,
+    pub(crate) ccd: Option<Rc<crate::clonecd::CloneCdMedia>>,
 }
 
 /// Resolve file lengths before validating placement and disk geometry. Inline
@@ -1304,10 +1305,28 @@ pub fn resolve_sources_preverified<'a>(
             base_metadata[index] = Some(DriveBase {
                 verified: Some(base.into()),
                 cue: None,
+                ccd: None,
             });
             continue;
         }
         if let ImageSource::File(path) = &drive.image {
+            if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_ccd(path) {
+                let ccd = crate::clonecd::CloneCdMedia::from_mount(
+                    mount,
+                    path,
+                    drive.expected_sha256,
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )?;
+                base_metadata[index] = Some(DriveBase {
+                    verified: None,
+                    cue: None,
+                    ccd: Some(Rc::new(ccd)),
+                });
+                continue;
+            }
             if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_cue(path) {
                 let cue = crate::cue::CueMedia::from_mount(
                     mount,
@@ -1321,6 +1340,7 @@ pub fn resolve_sources_preverified<'a>(
                 base_metadata[index] = Some(DriveBase {
                     verified: None,
                     cue: Some(Rc::new(cue)),
+                    ccd: None,
                 });
                 continue;
             }
@@ -1332,6 +1352,7 @@ pub fn resolve_sources_preverified<'a>(
                 base_metadata[index] = Some(DriveBase {
                     verified: Some(verified),
                     cue: None,
+                    ccd: None,
                 });
                 continue;
             }
@@ -1349,6 +1370,7 @@ pub fn resolve_sources_preverified<'a>(
             base_metadata[index] = Some(DriveBase {
                 verified: None,
                 cue: None,
+                ccd: None,
             });
             drive.image = ImageSource::Inline(bytes);
         }
@@ -1357,6 +1379,20 @@ pub fn resolve_sources_preverified<'a>(
         if let Some(list) = &mut drive.media {
             for medium in &mut list.entries {
                 let metadata = if let ImageSource::File(path) = &medium.image {
+                    if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_ccd(path) {
+                        let ccd = crate::clonecd::CloneCdMedia::from_mount(
+                            mount,
+                            path,
+                            medium.expected_sha256,
+                            medium.name.clone(),
+                        )?;
+                        base_metadata.push(Some(DriveBase {
+                            verified: None,
+                            cue: None,
+                            ccd: Some(Rc::new(ccd)),
+                        }));
+                        continue;
+                    }
                     if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_cue(path) {
                         let cue = crate::cue::CueMedia::from_mount(
                             mount,
@@ -1367,6 +1403,7 @@ pub fn resolve_sources_preverified<'a>(
                         base_metadata.push(Some(DriveBase {
                             verified: None,
                             cue: Some(Rc::new(cue)),
+                            ccd: None,
                         }));
                         continue;
                     }
@@ -1383,6 +1420,7 @@ pub fn resolve_sources_preverified<'a>(
                         base_metadata.push(Some(DriveBase {
                             verified: Some(verified),
                             cue: None,
+                            ccd: None,
                         }));
                         continue;
                     }
@@ -1407,6 +1445,7 @@ pub fn resolve_sources_preverified<'a>(
                     Some(DriveBase {
                         verified: None,
                         cue: None,
+                        ccd: None,
                     })
                 } else {
                     None
