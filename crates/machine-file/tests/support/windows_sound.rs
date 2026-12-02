@@ -504,6 +504,7 @@ pub fn run_sound(previous: Staged) -> Option<Staged> {
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 continue;
             }
@@ -569,7 +570,7 @@ pub fn run_sound(previous: Staged) -> Option<Staged> {
                 if *restart && sent {
                     // Only the restart ends this step; the deadline bounds it.
                 } else if !sent {
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     sent = true;
                     held = None;
                     step_began = now;

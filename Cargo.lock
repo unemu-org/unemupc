@@ -1679,6 +1679,7 @@ dependencies = [
  "libc",
  "machine",
  "machine-file",
+ "sha2",
  "testkit",
  "toml",
  "video",

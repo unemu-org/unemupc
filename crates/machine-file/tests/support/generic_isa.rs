@@ -1303,6 +1303,14 @@ fn jemmex_v86_missing_optional_source_skips() {
 /// NEC uPD765A datasheet, Sense Drive Status command, ST3 write-protect bit.
 /// Derive a private boot image from open fixtures; never alter their base bytes.
 pub fn seabios_freedos_jemmex_v86(chip: CpuChip) {
+    seabios_freedos_jemmex_v86_with(chip, false);
+}
+
+pub fn diff_engines_seabios_freedos_jemmex_v86(chip: CpuChip) {
+    seabios_freedos_jemmex_v86_with(chip, true);
+}
+
+fn seabios_freedos_jemmex_v86_with(chip: CpuChip, differential: bool) {
     use std::process::Command;
     let Some(mut config) = freedos_config(chip, false) else {
         return;
@@ -1394,6 +1402,16 @@ pub fn seabios_freedos_jemmex_v86(chip: CpuChip) {
         ],
         ..Default::default()
     };
+    if differential {
+        pc_harness::differential::report(
+            &format!("seabios_freedos_jemmex_v86-{}", chip.name()),
+            &config,
+            1_000_000,
+            24_000_000,
+        )
+        .unwrap();
+        return;
+    }
     let mut assembled = machine_file::assemble_with_observation(&config, &policy).unwrap();
     assembled.machine.enable_delivery_log().unwrap();
     let started = std::time::Instant::now();
@@ -1526,6 +1544,14 @@ fn dos32a_corrupt_fixture_fails() {
 /// See protected-mode-gaps.md §DOS extender qualification.
 /// The boot image is derived from a hash-checked base and remains read-only.
 pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
+    seabios_freedos_dos32a_with(chip, vcpi, false);
+}
+
+pub fn diff_engines_seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
+    seabios_freedos_dos32a_with(chip, vcpi, true);
+}
+
+fn seabios_freedos_dos32a_with(chip: CpuChip, vcpi: bool, differential: bool) {
     use std::process::Command;
     let Some(mut config) = freedos_config(chip, false) else {
         return;
@@ -1639,6 +1665,16 @@ pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
         }],
         ..Default::default()
     };
+    if differential {
+        pc_harness::differential::report(
+            &format!("dos32a-{}-vcpi-{vcpi}", chip.name()),
+            &config,
+            1_000_000,
+            24_000_000,
+        )
+        .unwrap();
+        return;
+    }
     let mut assembled = machine_file::assemble_with_observation(&config, &policy).unwrap();
     assembled.machine.enable_delivery_log().unwrap();
     let started = std::time::Instant::now();
@@ -1790,6 +1826,7 @@ pub use user_media::doom as user_media_doom;
 
 #[path = "generic_sound.rs"]
 mod generic_sound;
+pub use generic_sound::diff_engines_sb16_opl3;
 pub use generic_sound::sb16_opl3 as seabios_sb16_opl3;
 #[allow(unused_imports)]
 pub use generic_sound::sb16_opl3_serving as seabios_sb16_opl3_serving;

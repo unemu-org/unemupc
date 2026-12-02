@@ -489,6 +489,12 @@ impl Drive {
         }
     }
 
+    /// Read a mounted sector without issuing a controller command.
+    /// NEC µPD765 datasheet, WRITE DATA: DMA bytes become media at completion.
+    pub fn read_sector(&self, lba: u64) -> [u8; SECTOR_SIZE] {
+        self.media.read_sector(lba)
+    }
+
     /// The medium's controller-visible write-protection property.
     #[must_use]
     pub fn write_protected(&self) -> bool {
@@ -1662,6 +1668,10 @@ impl Default for Upd765 {
 }
 
 impl Device for Upd765 {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         Some(self)
     }

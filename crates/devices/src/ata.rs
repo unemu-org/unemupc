@@ -281,7 +281,14 @@ impl AtaDrive {
         self.capacity
     }
 
-    fn read_sector(&self, lba: u32) -> [u8; SECTOR] {
+    /// Immutable write-protection property of the mounted sector media.
+    pub fn write_protected(&self) -> bool {
+        self.media.write_protected()
+    }
+
+    /// Readable sector including the completed prefix of an active command.
+    /// ATA-2 §8.4: completed sectors survive an interrupted transfer.
+    pub fn read_sector(&self, lba: u32) -> [u8; SECTOR] {
         self.committed
             .iter()
             .rev()
@@ -1317,6 +1324,10 @@ impl Device for Ata {
     }
     fn take_trace(&mut self) -> Vec<TraceEvent> {
         self.trace.take()
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

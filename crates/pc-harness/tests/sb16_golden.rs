@@ -251,3 +251,48 @@ fn sb16_serving_in_process_matches_every_access_returning() {
         }
     }
 }
+
+#[test]
+#[ignore = "differential engine campaign: audio program on a JIT-capable board"]
+fn diff_engines_sb16_golden() {
+    let mut image = vec![0; 0x18000];
+    image.extend_from_slice(&rom());
+    let mut config = assembly::bios(image, Some(vec![0; 1_474_560]));
+    config.images[0].base = 0xe0000;
+    config.board = assembly::BoardModel::Generic486Isa;
+    config.cpu.chip = assembly::CpuChip::I80486Dx;
+    config.cpu.fpu = assembly::FpuChip::Integrated;
+    let uart = config
+        .devices
+        .iter()
+        .find(|d| d.id == DeviceId::Uart)
+        .unwrap()
+        .clone();
+    config.devices = config.board.motherboard_devices();
+    config.devices.push(uart);
+    config.drives.clear();
+    config.memory.mmio.clear();
+    config.clock.retired_per_pit_clock = 1;
+    config.clock.retired_per_pit_clock_denominator = 1;
+    let sound = Sb16Cfg {
+        base: 0x220,
+        dma16: 5,
+    };
+    config.devices.push(
+        DeviceConfig::new(
+            DeviceId::Sb16,
+            DeviceKind::Sb16(sound),
+            sound.port_windows(),
+        )
+        .with_irq(5)
+        .with_dma(DmaSpec {
+            controller: DeviceId::Dma,
+            channel: 1,
+        }),
+    );
+    config.memory.ram = vec![
+        assembly::RamRegion::new(0, 0xa0000),
+        assembly::RamRegion::new(0xc0000, 0x40000),
+    ];
+    pc_harness::differential::report("sb16_golden-generic486", &config, 251, 24_000).unwrap();
+}

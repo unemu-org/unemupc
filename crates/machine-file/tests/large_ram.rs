@@ -52,12 +52,23 @@ fn probe(top: u32, paged: bool) -> Vec<u8> {
 
 #[test]
 fn generic_isa_top_of_large_ram_round_trips_on_both_engines_and_through_paging() {
+    large_ram_campaign(false);
+}
+
+fn large_ram_campaign(differential: bool) {
     let temp = machine_file::test_support::TempDir::new("large-isa-ram");
     for (board, chip) in [
         ("generic-386-isa", "80386dx"),
         ("generic-486-isa", "80486dx"),
     ] {
         for total_mib in [128, 255, 256] {
+            if differential
+                && !pc_harness::differential::long_campaign_enabled()
+                && !((board == "generic-386-isa" && total_mib == 128)
+                    || (board == "generic-486-isa" && total_mib == 256))
+            {
+                continue;
+            }
             for paged in [false, true] {
                 let top = total_mib << 20;
                 std::fs::write(temp.path().join("bios.bin"), probe(top, paged)).unwrap();
@@ -77,6 +88,9 @@ fn generic_isa_top_of_large_ram_round_trips_on_both_engines_and_through_paging()
                 };
                 let config = machine_file::load_with_options(&path, options).unwrap();
                 for engine in [CpuEngine::Interpreter, CpuEngine::Jit] {
+                    if differential && engine == CpuEngine::Jit {
+                        continue;
+                    }
                     let mut config = config.clone();
                     config.cpu.engine = engine;
                     if paged {
@@ -100,6 +114,16 @@ fn generic_isa_top_of_large_ram_round_trips_on_both_engines_and_through_paging()
                                 provides: vec![],
                             });
                         }
+                    }
+                    if differential {
+                        pc_harness::differential::report(
+                            &format!("large-ram-{board}-{total_mib}-paged-{paged}"),
+                            &config,
+                            100_000,
+                            2_000_000,
+                        )
+                        .unwrap();
+                        continue;
                     }
                     let mut assembled = assembly::assemble_mounted_with_jit(
                         &config,
@@ -134,4 +158,10 @@ fn generic_isa_top_of_large_ram_round_trips_on_both_engines_and_through_paging()
             }
         }
     }
+}
+
+#[test]
+#[ignore = "differential engine campaign: 128/255/256 MiB RAM, flat and paged"]
+fn diff_engines_large_ram() {
+    large_ram_campaign(true);
 }

@@ -1,5 +1,31 @@
 # Status
 
+## Differential CPU engine campaign (2026-12-02)
+
+Measured against x86jit `260351feb926619032660a41d741433d11db2d0e`: all 65
+open workload variants matched across the CI selection and opt-in matrix,
+comparing 521,464,986 retired instructions per schedule at 5,406 sampled
+checkpoints plus initial states. Every variant also matched final state without
+periodic/frame checkpoints and with a different cap interval and phase. Warm
+workloads require compiled retirement in all three schedules. Fixed-length
+Bochs-window and short V86 fixtures are explicit cold exceptions; warm V86
+coverage remains mandatory in JemmEx and ceiling probes.
+
+The 33 ignored campaign functions keep 56 representative variants in the golden
+gate (199 seconds in the local gate-equivalent measurement). The slower 386
+test386 run and eight extra large-RAM variants require `UNEMUPC_DIFF_LONG=1`.
+The IBM 5170's 80286 has no JIT, so AT goldens retain their interpreter-only gate.
+
+Checkpoints cover CPU registers and public interrupt/A20 state, RAM, synchronized
+devices, all writable media sectors and display state. SMC tests prove compiled
+execution of the patched routine before its first patch and compare its final
+state after patching. The private Windows 95 hook now preserves the primary's
+execution policy and complete run history, and reports only safe error
+categories; real private media were not run here. See
+[commands §Differential engine campaign](commands.md#differential-engine-campaign)
+for the commands, remaining CPU/TLB exclusions and observation costs. Matching
+sampled states do not prove every possible JIT path or transient state.
+
 ## Generic ISA port 61h refresh timer (2026-12-02)
 
 The generic 386/486 ISA boards now toggle port 61h bit 4 every 18 PIT input

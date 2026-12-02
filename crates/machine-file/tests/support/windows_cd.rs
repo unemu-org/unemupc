@@ -370,6 +370,7 @@ pub fn run_cd(previous: Staged) -> Option<Staged> {
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 continue;
             }
@@ -432,12 +433,20 @@ pub fn run_cd(previous: Staged) -> Option<Staged> {
                 } else if !sent {
                     match action {
                         Action::Keys(keys) => {
-                            assembly::inject_scancodes(&mut assembled.machine, keyboard, keys)
+                            inject_diff_scancodes(&mut assembled.machine, keyboard, keys)
                         }
                         Action::Media(change) => {
                             let outcome = assembled
                                 .change_cdrom(DeviceId::IdeSecondary, *change)
                                 .map_err(|error| error.to_string());
+                            if outcome.is_ok() {
+                                differential_event(
+                                    pc_harness::differential::ScriptedEvent::CdChange {
+                                        controller: DeviceId::IdeSecondary,
+                                        action: *change,
+                                    },
+                                );
+                            }
                             say!("{stage:?} {what}: {outcome:?}");
                             media_results.push((what.clone(), outcome));
                         }

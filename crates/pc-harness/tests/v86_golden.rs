@@ -182,3 +182,20 @@ fn i486_dx_v86_monitor_rom() {
 fn i486_cpuid_v86_monitor_rom() {
     qualify(CpuChip::I80486DxCpuid);
 }
+
+#[test]
+#[ignore = "differential engine campaign: open workload"]
+fn diff_engines_v86() {
+    let Some(rom) = fixtures::fixture("i386-v86-test/i386-v86-test.bin") else {
+        return;
+    };
+    for chip in [CpuChip::I80386, CpuChip::I80486Dx] {
+        pc_harness::differential::report(
+            &format!("v86-{}", chip.name()),
+            &board(rom.clone(), chip),
+            64,
+            CAP,
+        )
+        .unwrap();
+    }
+}

@@ -562,3 +562,18 @@ pub fn sb16_opl3_serving(chip: CpuChip) {
         );
     }
 }
+
+pub fn diff_engines_sb16_opl3(chip: CpuChip) {
+    for word in [false, true] {
+        let Some(config) = sound_config(chip, word) else {
+            return;
+        };
+        pc_harness::differential::report(
+            &format!("seabios-sb16-opl3-{}-word-{word}", chip.name()),
+            &config,
+            1_000_000,
+            15_000_000,
+        )
+        .unwrap();
+    }
+}

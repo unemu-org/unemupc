@@ -278,3 +278,24 @@ fn framebuffer_stores_retire_as_fast_as_ram_stores() {
     let per_frame = started.elapsed().as_secs_f64() / f64::from(frames) * 1e3;
     eprintln!("1024x768x32 scanout: {per_frame:.2} ms per frame");
 }
+
+#[test]
+#[ignore = "differential engine campaign: open workload"]
+fn diff_engines_bochs_vbe() {
+    for (name, rom) in [
+        ("bochs-lfb32", LFB32),
+        ("bochs-lfb16", LFB16),
+        ("bochs-window", WINDOW),
+        ("bochs-speed-ram", SPEED_RAM),
+        ("bochs-speed-lfb", SPEED_LFB),
+        ("bochs-speed-bank", SPEED_BANK),
+    ] {
+        pc_harness::differential::report(
+            name,
+            &config(rom, CpuEngine::Interpreter),
+            100_000,
+            2_000_000,
+        )
+        .unwrap();
+    }
+}

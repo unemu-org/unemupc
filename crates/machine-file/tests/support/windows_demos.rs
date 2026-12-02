@@ -661,6 +661,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
     let started = Instant::now();
     let mut milestones: Vec<(String, u64, u64)> = Vec::new();
     let mut milestone = |what: String, retired: u64, at: u64| {
+        request_differential_milestone();
         say!(
             "{stage:?} {what}: retired={retired}; virtual={at}; wall={:?}",
             started.elapsed()
@@ -745,6 +746,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 continue;
             }
@@ -854,7 +856,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
         let mut next = None;
         match phase {
             Phase::Starting if text.contains("Starting Windows 95") => {
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &F8);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &F8);
                 milestone("boot message: F8".into(), retired, now);
                 next = Some(Phase::Menu);
             }
@@ -865,16 +867,12 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                 };
                 let mut keys = command_keys(&choice.to_string());
                 keys.extend(ENTER);
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &keys);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &keys);
                 milestone(format!("startup menu: item {choice}"), retired, now);
                 next = Some(Phase::Prompt);
             }
             Phase::Prompt if text.lines().any(|line| line.trim_end().ends_with("C:\\>")) => {
-                assembly::inject_scancodes(
-                    &mut assembled.machine,
-                    keyboard,
-                    &command_keys(DOS_BATCH),
-                );
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &command_keys(DOS_BATCH));
                 milestone("command prompt: batch file".into(), retired, now);
                 window = Window::new(retired, now, &ports, delivered(&assembled));
                 next = Some(Phase::Batch);
@@ -891,7 +889,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                     "FINDINGS batch file: {}",
                     window.summary(retired, now, &ports, delivered(&assembled), per_second)
                 );
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &CTRL_ALT_DEL);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &CTRL_ALT_DEL);
                 milestone("batch done: Ctrl+Alt+Del".into(), retired, now);
                 next = Some(Phase::Reboot);
             }
@@ -906,7 +904,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                     }
                     step_start = rgb.as_ref().unwrap().2.clone();
                     desktop_before = step_start.clone();
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, &script[0].keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, &script[0].keys);
                     milestone(format!("step 1: {}", script[0].what), retired, now);
                     window = Window::new(retired, now, &ports, delivered(&assembled));
                     window.late_from = late_from(script[0].wait, now);
@@ -1016,11 +1014,7 @@ pub fn run_demos(previous: Staged) -> Option<Staged> {
                     if script[step].what == START_MENU_KEYS.0 {
                         desktop_before = step_start.clone();
                     }
-                    assembly::inject_scancodes(
-                        &mut assembled.machine,
-                        keyboard,
-                        &script[step].keys,
-                    );
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, &script[step].keys);
                     milestone(
                         format!("step {}: {}", step + 1, script[step].what),
                         retired,

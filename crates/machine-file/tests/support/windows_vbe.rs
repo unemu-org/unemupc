@@ -657,6 +657,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
     let started = Instant::now();
     let mut milestones: Vec<(String, u64, u64)> = Vec::new();
     let mut milestone = |what: String, retired: u64, at: u64| {
+        request_differential_milestone();
         say!(
             "{stage:?} {what}: retired={retired}; virtual={at}; wall={:?}",
             started.elapsed()
@@ -753,6 +754,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 continue;
             }
@@ -849,7 +851,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
         let mut next = None;
         match phase {
             Phase::Starting if text.contains("Starting Windows 95") => {
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &F8);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &F8);
                 milestone(
                     format!("round {} boot message: F8", round + 1),
                     retired,
@@ -864,7 +866,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                 };
                 let mut keys = command_keys(&choice.to_string());
                 keys.extend([0x1c, 0x9c]);
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &keys);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &keys);
                 milestone(
                     format!("round {} startup menu: item {choice}", round + 1),
                     retired,
@@ -873,7 +875,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                 next = Some(Phase::Prompt);
             }
             Phase::Prompt if text.lines().any(|line| line.trim_end().ends_with("C:\\>")) => {
-                assembly::inject_scancodes(
+                inject_diff_scancodes(
                     &mut assembled.machine,
                     keyboard,
                     &command_keys(current.batch),
@@ -901,7 +903,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     .any(|line| line.trim().starts_with(current.marker))
                     && text.lines().any(|line| line.trim_end().ends_with("C:\\>")) =>
             {
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &CTRL_ALT_DEL);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &CTRL_ALT_DEL);
                 milestone(
                     format!("round {} batch done: Ctrl+Alt+Del", round + 1),
                     retired,
@@ -945,7 +947,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     step = 0;
                     step_start = pixels.clone();
                     let (_, keys) = current.script[0];
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     held = None;
                     next = Some(Phase::Script);
                 } else if idle_for >= UNANSWERED_HOLD {
@@ -1001,14 +1003,14 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     // opens for Shut Down.
                     dos_desktop = after.clone();
                     let (what, keys) = &dos_keys[0];
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     milestone(format!("round {} {what}", round + 1), retired, now);
                     held = None;
                     next = Some(Phase::DosPrompt);
                 } else {
                     step += 1;
                     let (what, keys) = current.script[step];
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     held = None;
                     if step + 1 == current.script.len() {
                         // The last key leaves the desktop: nothing settles after it.
@@ -1039,7 +1041,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                 step_start = after.clone();
                 held = None;
                 if let Some((what, keys)) = dos_keys.get(index + 1) {
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     milestone(format!("round {} {what}", round + 1), retired, now);
                     phase_began = now;
                 } else {
@@ -1047,7 +1049,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     // with the Start menu.
                     step = 1;
                     let (_, keys) = current.script[step];
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     next = Some(Phase::Script);
                 }
             }
@@ -1073,6 +1075,7 @@ pub fn run_vbe(previous: Staged) -> Option<Staged> {
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 round += 1;
                 next = Some(Phase::Starting);

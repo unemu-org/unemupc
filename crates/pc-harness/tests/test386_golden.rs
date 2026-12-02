@@ -433,3 +433,23 @@ fn test386_i386_serving_in_process_matches_every_access_returning() {
     assert_eq!(compared.outputs[0].last(), Some(&0xFF));
     assert!(compared.served_accesses.ports > 0);
 }
+
+#[test]
+#[ignore = "differential engine campaign: open workload"]
+fn diff_engines_test386() {
+    let Some(rom) = fixtures::fixture("test386/test386.bin") else {
+        return;
+    };
+    for chip in [CpuChip::I80386, CpuChip::I80486Dx] {
+        if chip == CpuChip::I80386 && !pc_harness::differential::long_campaign_enabled() {
+            continue;
+        }
+        pc_harness::differential::report(
+            &format!("test386-{}", chip.name()),
+            &board(rom.clone(), chip),
+            100_000,
+            CAP,
+        )
+        .unwrap();
+    }
+}

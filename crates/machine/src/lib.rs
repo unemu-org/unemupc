@@ -722,6 +722,28 @@ impl<C: Cpu> Machine<C> {
         self
     }
 
+    /// Host cooperation limit, retained when replaying execution boundaries.
+    pub fn step_limit(&self) -> NonZeroU64 {
+        self.step_limit
+    }
+
+    /// Apply the host execution settings recorded by a differential replay.
+    /// Clock rates and hardware wiring still come from the machine configuration.
+    pub fn set_run_policy(
+        &mut self,
+        idle: Option<u64>,
+        steps: NonZeroU64,
+        scheduler: SchedulerEngine,
+        in_process: bool,
+        turbo: bool,
+    ) {
+        self.idle_limit = idle;
+        self.step_limit = steps;
+        self.engine = scheduler;
+        self.set_in_process_devices(in_process);
+        self.set_turbo(turbo);
+    }
+
     /// Serve the accesses in [`SERVED_RANGES`] while the CPU runs, instead of
     /// returning from the CPU for each one (on by default; see
     /// `backlog/docs/design/scheduler.md` §In-process device access). Either

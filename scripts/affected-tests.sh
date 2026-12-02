@@ -86,14 +86,18 @@ def runner_files: ["crates/pc-harness/src/", "crates/unemupc/src/"];
 # repository root reads both machines/ and vendor/.
 def data_rules: [
   {prefix: "crates/pc-harness/tests/support/", goldens: true,
-   crates: ["assembly", "machine-file", "pc-config", "pc-harness", "unemupc"],
+   crates: ["assembly", "machine-file", "pc-config", "pc-harness", "unemu-pc-core", "unemupc"],
    why: "golden test support shared by several crates"},
+  {prefix: "crates/pc-config/tests/fixtures/", goldens: true,
+   crates: ["unemu-pc-core"], why: "config fixtures shared with content binding tests"},
+  {prefix: "scripts/user-media-disk.sh", goldens: false,
+   crates: ["machine-file"], why: "media utility invoked by machine-file tests"},
   {prefix: "machines/README.md", goldens: false,
    crates: ["machine-file"], why: "machine-file guide that tests quote"},
   {prefix: "machines/", goldens: true,
-   crates: ["machine-file", "pc-harness", "unemupc"], why: "shipped machine file"},
+   crates: ["debug", "gdb", "machine-file", "pc-harness", "unemupc"], why: "shipped machine file"},
   {prefix: "vendor/", except: "[.]md$", goldens: true,
-   crates: ["assembly", "machine-file", "pc-harness", "unemupc"],
+   crates: ["assembly", "debug", "gdb", "machine-file", "pc-harness", "unemupc"],
    why: "fixture script, pin or notice"},
   {prefix: "tools/bench-floppies/", goldens: false,
    crates: ["pc-harness"], why: "benchmark floppy sources a pc-harness test builds"}
@@ -132,7 +136,7 @@ def classify($members):
     elif $f == "deny.toml" then
       {class: "deny", crates: [], goldens: false, deny: true, why: "dependency policy"}
     elif $data != null then
-      {class: "crate", crates: ($data.crates + [$owner.name // empty] | unique),
+      {class: "crate", crates: ($data.crates + [$owner.name // empty] | unique | map(select(. as $name | $members | any(.name == $name)))),
        goldens: $data.goldens, deny: false, why: $data.why}
     elif $owner != null then
       (emulation_crates | has($owner.name)) as $emulation
@@ -667,6 +671,9 @@ step() {
 run_tests() {
   local name=$1 selection=$2 filter=() libtest=() expr= test
   shift 2
+  if [[ $selection != fast && $selection != user-roms && ( " $* " == *" --workspace "* || " $* " == *" -p pc-harness "* || " $* " == *" -p machine-file "* ) ]]; then
+    set -- "$@" --features pc-harness/jit-counters,machine-file/jit-counters
+  fi
   if [[ $runner == nextest ]]; then
     case "$selection" in
       fast) ;;

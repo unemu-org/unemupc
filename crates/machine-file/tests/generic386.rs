@@ -133,3 +133,27 @@ fn generic386_seabios_mouse_aux_and_bios_handler() {
 fn user_media_doom_demo_386() {
     generic_isa::user_media_doom_demo(assembly::CpuChip::I80386);
 }
+
+#[test]
+#[ignore = "differential engine campaign: FreeDOS protected-mode workload"]
+fn diff_engines_generic386_jemmex() {
+    generic_isa::diff_engines_seabios_freedos_jemmex_v86(assembly::CpuChip::I80386);
+}
+
+#[test]
+#[ignore = "differential engine campaign: FreeDOS protected-mode workload"]
+fn diff_engines_generic386_dos32a_raw() {
+    generic_isa::diff_engines_seabios_freedos_dos32a(assembly::CpuChip::I80386, false);
+}
+
+#[test]
+#[ignore = "differential engine campaign: FreeDOS protected-mode workload"]
+fn diff_engines_generic386_dos32a_vcpi() {
+    generic_isa::diff_engines_seabios_freedos_dos32a(assembly::CpuChip::I80386, true);
+}
+
+#[test]
+#[ignore = "differential engine campaign: SeaBIOS SB16 and OPL3"]
+fn diff_engines_generic386_sb16_opl3() {
+    generic_isa::diff_engines_sb16_opl3(assembly::CpuChip::I80386);
+}

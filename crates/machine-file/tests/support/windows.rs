@@ -21,6 +21,66 @@ use std::{
 #[path = "private_diagnostics.rs"]
 mod private_diagnostics;
 
+thread_local! {
+    static DIFFERENTIAL_MILESTONE_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ENGINE_COMPARISON: std::cell::RefCell<Option<pc_harness::differential::LiveComparison>> = const { std::cell::RefCell::new(None) };
+}
+
+fn request_differential_milestone() {
+    DIFFERENTIAL_MILESTONE_PENDING.set(true);
+}
+
+fn differential_event(event: pc_harness::differential::ScriptedEvent) {
+    ENGINE_COMPARISON.with_borrow_mut(|comparison| {
+        if let Some(comparison) = comparison {
+            comparison
+                .event(event)
+                .expect("private differential input failed");
+        }
+    });
+}
+
+fn differential_milestone(assembled: &mut assembly::AssembledMachine) {
+    ENGINE_COMPARISON.with_borrow_mut(|comparison| {
+        if let Some(comparison) = comparison {
+            comparison
+                .milestone(assembled)
+                .expect("private engine differential failed");
+        }
+    });
+}
+
+fn inject_diff_scancodes(
+    machine: &mut machine::Machine<cpu::X86JitCpu>,
+    keyboard: usize,
+    bytes: &[u8],
+) {
+    assembly::inject_scancodes(machine, keyboard, bytes);
+    differential_event(pc_harness::differential::ScriptedEvent::Keys {
+        device: keyboard,
+        bytes: bytes.to_vec(),
+    });
+}
+
+fn inject_diff_mouse(
+    machine: &mut machine::Machine<cpu::X86JitCpu>,
+    mouse: usize,
+    dx: i32,
+    dy: i32,
+    buttons: u8,
+) -> bool {
+    let accepted = assembly::inject_mouse(machine, mouse, dx, dy, buttons);
+    if accepted {
+        differential_event(pc_harness::differential::ScriptedEvent::Mouse {
+            device: mouse,
+            dx,
+            dy,
+            buttons,
+        });
+    }
+    accepted
+}
+
 /// Every progress and findings line of the runner goes through [`emit`].
 macro_rules! say {
     ($($arg:tt)*) => {
@@ -994,7 +1054,12 @@ fn assemble_stage(
             .drives
             .retain(|drive| matches!(drive.kind, DriveKind::HardDisk { .. }));
     }
-    let jit = std::env::var_os("UNEMUPC_PROBE_ENGINE").is_some_and(|value| value == "jit");
+    let differential = std::env::var_os("UNEMUPC_DIFF_ENGINES").is_some_and(|value| value == "1");
+    let jit = !differential
+        && std::env::var_os("UNEMUPC_PROBE_ENGINE").is_some_and(|value| value == "jit");
+    if differential {
+        config.cpu.engine = assembly::CpuEngine::Interpreter;
+    }
     if jit {
         config.cpu.engine = assembly::CpuEngine::Jit;
     }
@@ -1097,6 +1162,26 @@ fn assemble_stage(
         }
     }
     assembled.machine.enable_delivery_log().unwrap();
+    DIFFERENTIAL_MILESTONE_PENDING.set(false);
+    ENGINE_COMPARISON.with_borrow_mut(|comparison| {
+        *comparison = differential.then(|| {
+            let interval = std::env::var("UNEMUPC_DIFF_INTERVAL").map_or(2_000_000, |value| {
+                value
+                    .parse::<u64>()
+                    .expect("positive differential interval")
+            });
+            let interval =
+                std::num::NonZeroU64::new(interval).expect("nonzero differential interval");
+            pc_harness::differential::LiveComparison::new(
+                &config,
+                &policy,
+                &directory.join("engine-differential"),
+                interval,
+            )
+            .expect("private differential assembly failed")
+        });
+    });
+    differential_milestone(&mut assembled);
     assembled
 }
 
@@ -1106,8 +1191,19 @@ fn run_slice(
     assembled: &mut assembly::AssembledMachine,
     ports: &mut Ports,
 ) -> Result<machine::RunOutcome, machine::MachineError> {
+    if DIFFERENTIAL_MILESTONE_PENDING.replace(false) {
+        differential_milestone(assembled);
+    }
     let cap = assembled.machine.virtual_time() + 10_000;
-    let result = assembled.machine.run_bounded(Some(cap));
+    let result = ENGINE_COMPARISON.with_borrow_mut(|comparison| {
+        if let Some(comparison) = comparison {
+            Ok(comparison
+                .run_to(assembled, cap)
+                .expect("private engine differential failed"))
+        } else {
+            assembled.machine.run_bounded(Some(cap))
+        }
+    });
     let mut events = assembled.machine.bus_mut().take_open_bus_trace();
     for index in assembled.device_index.values() {
         let device = assembled.machine.bus_mut().device_mut(*index).unwrap();
@@ -1350,11 +1446,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                     && answered < WIN95_ANSWERS.len()
                 {
                     let (what, answer) = WIN95_ANSWERS[answered];
-                    assembly::inject_scancodes(
-                        &mut assembled.machine,
-                        keyboard,
-                        &answer.scancodes(),
-                    );
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, &answer.scancodes());
                     answered += 1;
                     held = None;
                     say!(
@@ -1365,7 +1457,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
             }
         }
         if !boot_menu_selected && text.contains("Startup Menu") && text.contains("without CD-ROM") {
-            assembly::inject_scancodes(&mut assembled.machine, keyboard, &[0x03, 0x83, 0x1c, 0x9c]);
+            inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x03, 0x83, 0x1c, 0x9c]);
             boot_menu_selected = true;
             say!(
                 "{stage:?} floppy no-CD boot option: retired={retired}; wall={:?}",
@@ -1379,7 +1471,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
             // firmware leaves PIT counter 1 unprogrammed. F5 at this message is
             // MS-DOS 6's clean boot: both files are skipped and the shell
             // prompt appears directly.
-            assembly::inject_scancodes(&mut assembled.machine, keyboard, &[0x3f, 0xbf]);
+            inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x3f, 0xbf]);
             clean_boot = true;
             say!(
                 "{stage:?} MS-DOS clean boot (F5): retired={retired}; wall={:?}",
@@ -1387,7 +1479,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
             );
         }
         if !date_accepted && text.contains("Enter new date") {
-            assembly::inject_scancodes(&mut assembled.machine, keyboard, &[0x1c, 0x9c, 0x1c, 0x9c]);
+            inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x1c, 0x9c, 0x1c, 0x9c]);
             date_accepted = true;
         }
         if matches!(stage, Stage::Enhanced | Stage::EnhancedRefusedByDos7)
@@ -1407,7 +1499,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
         {
             let first = *first_graphics.get_or_insert(retired);
             if !setup_confirmed && retired.saturating_sub(first) >= 5_000_000 {
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &[0x1c, 0x9c]);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x1c, 0x9c]);
                 setup_confirmed = true;
                 say!(
                     "Install GUI confirmation ENTER: retired={retired}; wall={:?}",
@@ -1447,7 +1539,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 // shell's menu can start it, so its prompt proves the shell.
                 let mut keys = vec![0x38, 0x21, 0xa1, 0xb8, 0x13, 0x93];
                 keys.extend(command_keys("c:\\command.com\n"));
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, &keys);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &keys);
                 dos_launch = Some(retired);
                 say!(
                     "{stage:?} settled frame / File/Run COMMAND.COM: retired={retired}; wall={:?}",
@@ -1468,11 +1560,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 }
             {
                 dos_prompt = true;
-                assembly::inject_scancodes(
-                    &mut assembled.machine,
-                    keyboard,
-                    &command_keys("exit\n"),
-                );
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &command_keys("exit\n"));
                 exit_sent = Some(retired);
                 say!(
                     "{stage:?} DOS prompt / EXIT: retired={retired}; wall={:?}",
@@ -1498,7 +1586,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 })
             })
         {
-            assembly::inject_scancodes(
+            inject_diff_scancodes(
                 &mut assembled.machine,
                 keyboard,
                 &command_keys(stage.command()),
@@ -1628,6 +1716,14 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
 /// it checkpoints only completed sectors for diagnosis or a restart; no CPU
 /// state is resumed by a disk generation.
 fn close_stage(assembled: &mut assembly::AssembledMachine, execution_error: bool) {
+    differential_milestone(assembled);
+    ENGINE_COMPARISON.with_borrow_mut(|comparison| {
+        if let Some(mut comparison) = comparison.take() {
+            comparison
+                .finish()
+                .expect("private companion generation failed");
+        }
+    });
     if execution_error {
         for handle in &mut assembled.persistence {
             handle
@@ -1909,11 +2005,13 @@ fn boot_win95(
                     break;
                 }
                 restarts.extend(signal);
+                differential_milestone(&mut assembled);
                 milestone("board-signalled restart", retired, now, &mut milestones);
                 assembled
                     .before_cpu_reset()
                     .expect("private journal output failed");
                 assembled.machine.reset_cpu().unwrap();
+                differential_event(pc_harness::differential::ScriptedEvent::Reset);
                 held = None;
                 continue;
             }
@@ -1928,6 +2026,7 @@ fn boot_win95(
             ("paging", system.paging()),
         ] {
             if now_seen && seen.insert(what) {
+                differential_milestone(&mut assembled);
                 milestone(what, retired, now, &mut milestones);
             }
         }
@@ -1939,6 +2038,7 @@ fn boot_win95(
                     // Windows application running in the system VM.
                     if !v86_exit_seen && last.virtual_8086_before && !last.virtual_8086_after {
                         v86_exit_seen = true;
+                        differential_milestone(&mut assembled);
                         milestone("V86 exit delivery", retired, now, &mut milestones);
                     }
                     if !ring3_seen
@@ -1947,6 +2047,7 @@ fn boot_win95(
                         && !last.virtual_8086_before
                     {
                         ring3_seen = true;
+                        differential_milestone(&mut assembled);
                         milestone("ring-3 protected delivery", retired, now, &mut milestones);
                     }
                 }
@@ -1978,6 +2079,7 @@ fn boot_win95(
             continue;
         };
         if (pixels.width, pixels.height) == (640, 480) && seen.insert("640x480 graphics") {
+            differential_milestone(&mut assembled);
             milestone("640x480 graphics", retired, now, &mut milestones);
         }
         let held_for = held
@@ -1999,6 +2101,7 @@ fn boot_win95(
                 && v86_exit_seen
                 && ring3_seen
             {
+                differential_milestone(&mut assembled);
                 milestone("settled desktop", retired, now, &mut milestones);
                 frames.write(&frame, retired, true);
                 desktop = true;
@@ -2011,7 +2114,7 @@ fn boot_win95(
             {
                 let (what, keys) = FIRST_BOOT_ANSWERS[answered];
                 frames.write(&frame, retired, true);
-                assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                 answered += 1;
                 held = None;
                 say!(
@@ -2032,7 +2135,7 @@ fn boot_win95(
                 Input::Mouse(packets) if sent < packets.len() => {
                     if assembled.mouse_input_ready() {
                         let (dx, dy, buttons) = packets[sent];
-                        assert!(assembly::inject_mouse(
+                        assert!(inject_diff_mouse(
                             &mut assembled.machine,
                             mouse,
                             dx,
@@ -2044,7 +2147,7 @@ fn boot_win95(
                     }
                 }
                 Input::Keys(keys) if sent == 0 => {
-                    assembly::inject_scancodes(&mut assembled.machine, keyboard, keys);
+                    inject_diff_scancodes(&mut assembled.machine, keyboard, keys);
                     sent = 1;
                     held = None;
                     // The last key shuts Windows down: nothing settles after it.
@@ -2056,6 +2159,7 @@ fn boot_win95(
                         );
                         step += 1;
                         step_began = now;
+                        differential_milestone(&mut assembled);
                         milestone("shutdown requested", retired, now, &mut milestones);
                     }
                 }

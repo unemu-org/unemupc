@@ -110,15 +110,12 @@ fn project_iso_contains_boot_catalogue_and_root_file() {
 #[test]
 #[ignore = "slow: FreeDOS, HIMEMX, UDVD2 and SHSUCDX list and read a CD file"]
 fn freedos_lists_and_reads_iso_with_open_cd_driver() {
-    let scratch = std::env::temp_dir().join(format!("unemu-cdrom-freedos-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(scratch.clone());
+    freedos_lists_and_reads_iso_with_open_cd_driver_with(false);
+}
+
+fn freedos_lists_and_reads_iso_with_open_cd_driver_with(differential: bool) {
+    let directory = machine_file::test_support::TempDir::new("unemu-cdrom-freedos");
+    let scratch = directory.path();
     let floppy = scratch.join("boot.img");
     let result = std::process::Command::new("bash")
         .arg(fixtures::root().join("vendor/freedos/fetch-cdrom.sh"))
@@ -137,6 +134,10 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver() {
         .find(|d| d.controller == DeviceId::Fdc)
         .unwrap()
         .image = ImageSource::Inline(std::fs::read(floppy).unwrap());
+    if differential {
+        pc_harness::differential::report("atapi-freedos", &config, 1_000_000, 30000000).unwrap();
+        return;
+    }
     let mut rig = assembly::assemble_with_observation(&config, &policy()).unwrap();
     let mut serial = String::new();
     let mut debug = String::new();
@@ -180,15 +181,12 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver() {
 #[test]
 #[ignore = "slow: SeaBIOS boots the data track of a generated mixed-mode BIN/CUE"]
 fn seabios_boots_project_mixed_mode_bin_cue() {
-    let scratch = std::env::temp_dir().join(format!("unemu-mixed-cd-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch).unwrap();
-    struct Cleanup(std::path::PathBuf);
-    impl Drop for Cleanup {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-    let _cleanup = Cleanup(scratch.clone());
+    seabios_boots_project_mixed_mode_bin_cue_with(false);
+}
+
+fn seabios_boots_project_mixed_mode_bin_cue_with(differential: bool) {
+    let directory = machine_file::test_support::TempDir::new("unemu-mixed-cd");
+    let scratch = directory.path();
     let mut bin = Vec::new();
     for (lba, cooked) in iso::image().as_chunks::<2048>().0.iter().enumerate() {
         let mut raw = [0; 2352];
@@ -218,6 +216,10 @@ fn seabios_boots_project_mixed_mode_bin_cue() {
     std::fs::write(&cue, "FILE mixed.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:00:32\n").unwrap();
     let mut config = configuration(false);
     config.drives.last_mut().unwrap().image = ImageSource::File(cue);
+    if differential {
+        pc_harness::differential::report("atapi-mixed-mode", &config, 1_000_000, 20000000).unwrap();
+        return;
+    }
     let mut rig = machine_file::assemble_with_observation(&config, &policy()).unwrap();
     let outcome = rig.machine.run_bounded(Some(100_000_000));
     let debug = rig
@@ -441,4 +443,28 @@ fn freedos_clonecd_machine_file_reads_good_file_and_reports_bad_sector() {
     );
     assert!(!serial.contains("CCD BAD READ UNEXPECTED"), "{serial}");
     assert!(serial.contains("CCDTEST DONE"), "{serial}");
+}
+
+#[test]
+#[ignore = "differential engine campaign: open workload"]
+fn diff_engines_atapi_cdrom() {
+    pc_harness::differential::report(
+        "atapi-el-torito",
+        &configuration(false),
+        1_000_000,
+        20_000_000,
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "differential engine campaign: ATAPI open workload"]
+fn diff_engines_freedos_lists_and_reads_iso_with_open_cd_driver() {
+    freedos_lists_and_reads_iso_with_open_cd_driver_with(true);
+}
+
+#[test]
+#[ignore = "differential engine campaign: ATAPI open workload"]
+fn diff_engines_seabios_boots_project_mixed_mode_bin_cue() {
+    seabios_boots_project_mixed_mode_bin_cue_with(true);
 }

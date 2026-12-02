@@ -356,6 +356,7 @@
         "machine-file",
         "pc-config",
         "pc-harness",
+        "unemu-pc-core",
         "unemupc"
       ],
       "tier": "goldens",
@@ -559,6 +560,7 @@
         "machine-file",
         "pc-config",
         "pc-harness",
+        "unemu-pc-core",
         "unemupc"
       ],
       "tier": "goldens",
@@ -645,6 +647,14 @@
       "golden_reasons": [
         ".cargo/config.toml: .cargo/config.toml has a [patch] section: a dependency is not the pinned one, so everything"
       ]
+    }
+  },
+  {
+    "name": "shared content configs and the media utility select their readers",
+    "changed": ["crates/pc-config/tests/fixtures/open-at.pc.toml", "scripts/user-media-disk.sh"],
+    "expect": {
+      "seeds": ["machine-file", "pc-config", "unemu-pc-core"],
+      "tier": "goldens"
     }
   }
 ]

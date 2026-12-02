@@ -150,3 +150,20 @@ fn paging_i486_dx_golden() {
 fn paging_i486_cpuid_golden() {
     run(CpuChip::I80486DxCpuid);
 }
+
+#[test]
+#[ignore = "differential engine campaign: paging, permissions and aliases"]
+fn diff_engines_i386_paging() {
+    let Some(rom) = fixtures::fixture("i386-paging-test/i386-paging-test.bin") else {
+        return;
+    };
+    for chip in [CpuChip::I80386, CpuChip::I80486Dx] {
+        pc_harness::differential::report(
+            &format!("paging-{}", chip.name()),
+            &board(rom.clone(), chip),
+            64,
+            50_000,
+        )
+        .unwrap();
+    }
+}

@@ -523,3 +523,14 @@ fn vbe_program_rebuilds_identically() {
     );
     assert_eq!(std::fs::read(&binary).unwrap(), PROGRAM);
 }
+
+#[test]
+#[ignore = "differential engine campaign: SeaVGABIOS VBE functions"]
+fn diff_engines_generic486_vbe_bios() {
+    let Some(mut config) = vbe_machine() else {
+        return;
+    };
+    add_floppy(&mut config, PROGRAM);
+    pc_harness::differential::report("seavgabios-vbe-functions", &config, 1_000_000, 20_000_000)
+        .unwrap();
+}

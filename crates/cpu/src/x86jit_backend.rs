@@ -3960,3 +3960,156 @@ mod engine_tests {
 #[cfg(test)]
 #[path = "debug_tests.rs"]
 mod debug_tests;
+
+/// Read-only register comparison for engine tests; Intel 80386 Programmer's
+/// Reference Manual §2.3 and Intel 80387 Programmer's Reference Manual §3.
+/// See `backlog/docs/commands.md` §Differential engine campaign.
+impl X86JitCpu {
+    /// Physical CPU-backed RAM, including device-owned data RAM such as an
+    /// off-screen framebuffer. No bytes are read and no mapping is changed.
+    pub fn comparison_ram_regions(&self) -> Vec<std::ops::Range<u64>> {
+        self.dma_regions
+            .iter()
+            .filter(|(_, kind)| *kind == RegionKind::Ram)
+            .map(|(range, _)| range.clone())
+            .collect()
+    }
+
+    /// Named architectural state, with arithmetic flags materialised rather
+    /// than comparing the interpreter's and JIT's lazy flag representations.
+    /// Host pointers, translation caches and compilation counters are excluded.
+    /// Values are diagnostic representations, not a persistence format.
+    pub fn comparison_registers(&self) -> Vec<(&'static str, String)> {
+        let state = &self.cpu.cpu;
+        vec![
+            ("gpr", format!("{:x?}", state.gpr)),
+            ("rip", format!("{:x}", state.rip)),
+            ("rflags", format!("{:x}", state.rflags())),
+            (
+                "selectors",
+                format!(
+                    "{:x?}",
+                    [state.cs, state.ds, state.es, state.ss, state.fs, state.gs]
+                ),
+            ),
+            ("fs_base", format!("{:x}", state.fs_base)),
+            ("gs_base", format!("{:x}", state.gs_base)),
+            ("legacy", format!("{:x?}", state.legacy)),
+            ("debug_test", format!("{:x?}", state.debug_test_registers)),
+            (
+                "task",
+                format!("{:x?}", (state.task_io_map_base, state.task_debug_trap)),
+            ),
+            (
+                "x87",
+                format!(
+                    "{:x?}",
+                    (
+                        state.fpr,
+                        state.fpu_top,
+                        state.fpu_cw,
+                        state.fpu_sw,
+                        state.fpu_empty,
+                        state.fpu_fip,
+                        state.fpu_fdp,
+                        state.fpu_fop,
+                        state.fpu_fcs,
+                        state.fpu_fds
+                    )
+                ),
+            ),
+            ("mxcsr", format!("{:x}", state.mxcsr)),
+            ("xmm", format!("{:x?}", state.xmm)),
+            ("ymm_hi", format!("{:x?}", state.ymm_hi)),
+            ("zmm_hi", format!("{:x?}", state.zmm_hi)),
+            ("kmask", format!("{:x?}", state.kmask)),
+            (
+                "numeric_error",
+                format!("{:?}", state.external_numeric_error),
+            ),
+            ("irq_ready", format!("{}", self.irq_ready())),
+            ("pending_irq", format!("{}", self.has_pending_irq())),
+            ("pending_nmi", format!("{}", self.cpu.has_pending_nmi())),
+            ("nmi_ready", format!("{}", self.cpu.nmi_ready())),
+            (
+                "a20",
+                format!(
+                    "{:?}",
+                    (self.cpu.a20_enabled(), self.cpu.pending_a20_enabled())
+                ),
+            ),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_reads_pending_a20_and_nmi_without_consuming_them() {
+        let mut cpu = X86JitCpu::new_i286_bare(0x200000, 0, 0x1000, RealSegments::flat(0)).unwrap();
+        cpu.map_ram(0, 0x2000).unwrap();
+        cpu.map_mmio(0x100000, 0x1000).unwrap();
+        cpu.write_mem(0x1000, &[0xb8, 0xff, 0xff, 0x8e, 0xd8, 0xa0, 0x10, 0])
+            .unwrap();
+        assert!(matches!(
+            cpu.run(Some(100)).unwrap(),
+            CpuStop::MmioRead { .. }
+        ));
+        let before = cpu.comparison_registers();
+        cpu.set_a20_enabled(false);
+        let pending = cpu.comparison_registers();
+        assert_ne!(
+            before.iter().find(|(k, _)| *k == "a20"),
+            pending.iter().find(|(k, _)| *k == "a20")
+        );
+        assert_eq!(cpu.cpu.pending_a20_enabled(), Some(false));
+        assert_eq!(pending, cpu.comparison_registers());
+        let mut cpu = X86JitCpu::new_i386_bare(0, 0, RealSegments::flat(0)).unwrap();
+        let before = cpu.comparison_registers();
+        cpu.cpu.raise_nmi().unwrap();
+        let pending = cpu.comparison_registers();
+        assert_ne!(
+            before.iter().find(|(k, _)| *k == "pending_nmi"),
+            pending.iter().find(|(k, _)| *k == "pending_nmi")
+        );
+        assert!(cpu.cpu.has_pending_nmi());
+        assert_eq!(pending, cpu.comparison_registers());
+    }
+
+    #[test]
+    fn comparison_registers_include_hidden_debug_and_numeric_state_without_mutation() {
+        let mut cpu = X86JitCpu::new_i386_bare(0, 0x1000, RealSegments::flat(0)).unwrap();
+        let original = cpu.cpu.cpu.clone();
+        let before = cpu.comparison_registers();
+        assert_eq!(before, cpu.comparison_registers());
+        type Change = (&'static str, fn(&mut CpuState));
+        let changes: [Change; 8] = [
+            ("gpr", |s| s.gpr[7] ^= 1),
+            ("rflags", |s| s.flags.cf = !s.flags.cf),
+            ("legacy", |s| s.legacy.cr2 ^= 0x1000),
+            ("legacy", |s| s.legacy.segments[0].base ^= 0x1000),
+            ("debug_test", |s| s.debug_test_registers[0] ^= 1),
+            ("x87", |s| s.fpr[0][0] ^= 1),
+            ("x87", |s| s.fpu_sw ^= 1),
+            ("xmm", |s| s.xmm[0] ^= 1),
+        ];
+        for (name, change) in changes {
+            cpu.cpu.cpu = original.clone();
+            change(&mut cpu.cpu.cpu);
+            let after = cpu.comparison_registers();
+            let value = |values: &Vec<(&str, String)>| {
+                values
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .unwrap()
+                    .1
+                    .clone()
+            };
+            assert_ne!(value(&before), value(&after), "{name}");
+        }
+        cpu.cpu.cpu = original;
+        assert_eq!(before, cpu.comparison_registers());
+    }
+}

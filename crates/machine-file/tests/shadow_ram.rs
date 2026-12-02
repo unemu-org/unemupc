@@ -437,3 +437,45 @@ fn a_firmware_that_never_writes_the_register_keeps_the_area_writable() {
         );
     }
 }
+
+#[test]
+#[ignore = "differential engine campaign: stores compiled before shadow lock"]
+fn diff_engines_shadow_ram() {
+    use pc_harness::differential::{Campaign, Prepared, ScriptedEvent};
+    let temp = machine_file::test_support::TempDir::new("differential-shadow");
+    let rom = warm_then_lock();
+    let mut campaign = Campaign::new(std::num::NonZeroU64::new(100_000).unwrap(), 10_000_000);
+    campaign.events.push((
+        5_000_000,
+        ScriptedEvent::PortWrite {
+            port: 0x80,
+            size: 1,
+            value: 0xaa,
+        },
+    ));
+    let summary = pc_harness::differential::compare(
+        |engine| {
+            let assembled = machine(&temp, &rom, engine);
+            let config = machine_file::load_with_options(
+                temp.path().join("machine.toml"),
+                assembly::AssemblyOptions {
+                    allow_unlisted_firmware: true,
+                },
+            )?;
+            Ok(Prepared::new(config, assembled))
+        },
+        &campaign,
+    )
+    .unwrap();
+    summary.require_compiled().unwrap();
+    eprintln!(
+        "DIFF_RESULT|shadow-ram|{}|{}|{}|{}|compiled_retired={:?}|controls={:?}",
+        summary.instructions,
+        summary.checkpoints,
+        summary.compiled_blocks,
+        summary.outcome,
+        summary.compiled_retired,
+        summary.control_compiled_retired
+    );
+    assert_eq!(summary.outcome, "Halted");
+}

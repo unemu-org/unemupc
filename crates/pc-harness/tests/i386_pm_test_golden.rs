@@ -198,3 +198,12 @@ fn i386_protected_mode_schedulers_and_run_chunks_agree() {
         );
     }
 }
+
+#[test]
+#[ignore = "differential engine campaign: open workload"]
+fn diff_engines_i386_pm_test() {
+    let Some(rom) = fixtures::fixture(IMAGE) else {
+        return;
+    };
+    pc_harness::differential::report("i386-pm", &board(rom), 4096, CAP).unwrap();
+}

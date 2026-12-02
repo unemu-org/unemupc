@@ -24,6 +24,7 @@ extern crate self as pc_harness;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
+pub mod differential;
 pub mod jitdump;
 
 use anyhow::{Context, Result};

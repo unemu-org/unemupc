@@ -1104,3 +1104,171 @@ output directory as an artifact. The workflow appends only `summary.md` to the
 job summary and removes the entire output directory, including scratch images
 and raw logs, even after failure. Local users must keep those files private and
 delete them when finished.
+
+## Differential engine campaign
+
+The reusable `pc_harness::differential` runner mounts the same configuration
+independently for the interpreter and JIT. Writable disks get separate volatile
+overlays; immutable bases retain the normal full SHA-256 verification. Run the
+open campaign, including the ignored workloads, with:
+
+```sh
+UNEMUPC_REQUIRE_FIXTURES=1 UNEMUPC_DIFF_LONG=1 cargo test --offline --no-fail-fast \
+  -p pc-harness -p machine-file \
+  --features pc-harness/jit-counters,machine-file/jit-counters \
+  diff_engines_ -- --ignored --nocapture
+cargo test --offline -p pc-harness --lib differential
+```
+
+The full matrix uses `UNEMUPC_DIFF_LONG=1`. Without it, the same 33 test
+functions retain 56 workload variants: test386 runs on the 486, and large RAM
+uses 128 MiB on the 386 and 256 MiB on the 486, both flat and paged. The slower
+386 test386 run and the other eight large-RAM variants require that explicit
+opt-in. Other campaign workloads remain in the goldens gate. The local gate-equivalent
+CI selection passed in 199 seconds (180.12 seconds inside libtest binaries);
+the full selection exceeded five minutes. These are local measurements, not a
+guarantee for other CI hosts.
+
+All long cases use the `diff_engines_` name prefix. Append a more specific
+substring, such as `diff_engines_smc_` or `diff_engines_generic386_dos32a_raw`,
+to select a subset. Run through the shared-machine cargo wrapper when working
+under a supervisor brief. No private media test is selected by this prefix.
+The CPU revision is the exact `Cargo.lock` pin; rerun the campaign when it moves.
+
+Each checkpoint compares retired instructions, virtual ticks and virtual steps,
+all general registers, materialised flags, segment selectors and caches, control
+and table registers, debug/test registers, x87 registers/environment, vector
+registers, interrupt readiness, pending NMI/readiness, effective and queued A20,
+hashes of physical RAM (including off-screen CPU-backed video RAM), every
+synchronized device snapshot, mounted disk sectors, and display picture
+serials/hashes. Observation serials increase when a captured picture changes.
+Checkpoint diagnostics print no guest code, memory bytes, media paths or digest
+values. RAM and sector hashes retain all 256 SHA-256 bits; picture fingerprints
+retain the first 64. Device snapshots compare byte-for-byte. Hashes are diagnostic
+fingerprints, not collision proofs.
+
+Media checks hash every readable 512-byte ATA/floppy sector, a conservative
+superset of written/overlay sectors. They cover every controller/unit and floppy
+catalogue entry, including ejected media, and include ATA's completed sectors
+before an active command submits its batch. Partial ATA words remain device
+snapshot state; floppy DMA commits its bytes at completion. Sector mismatches
+name only controller index, unit, catalogue entry and LBA. Reads use the existing
+sector-media interface; immutable bases remain read-only and retain full SHA-256
+verification. Read-only optical media have no written sectors. This deliberately
+avoids changing persistence or splitting active write batches. Cost grows with
+mounted capacity: one 32-byte digest per sector plus full streaming reads at each
+check of writable media, rather than only the size of the written overlay.
+Immutable, write-protected fixed disks are fully hashed once per independently
+mounted run and reuse that fingerprint at later checks; no command can change
+those sectors. Their normal full base-image SHA-256 verification is retained.
+Removable floppy catalogues are reread because insertion can change their view.
+
+Device coverage is bounded by each device's existing `save()` contract. At this
+CPU pin the public x86jit API exposes only a pending-IRQ boolean, not its vector,
+and no separate STI/SS shadow or raw NMI blocking/remembered bits. Those values
+remain excluded; NMI pending/readiness and interrupt readiness do not fully
+replace them. No CPU dependency change is made to obtain them. The public VM API
+also has no non-mutating guest-linear translation/permission probe using the
+vcpu's current TLB; its memory probes address physical backing. Running extra
+guest instructions at arbitrary private checkpoints would change architectural
+state, page-table accessed/dirty bits, fault state and the TLB being observed.
+Therefore no checkpoint TLB probe or raw cache comparison is claimed. Existing
+test-owned CPU ceiling programs exercise paged aliases and CPL3 access, while
+the open paging/V86 goldens exercise permission faults; they provide behavioural
+coverage, not a fingerprint of all effective translations at each checkpoint.
+
+The open runner checks every clocked frame stop as well as the periodic retired
+instruction boundary. Input boundaries use the existing scancode injection path
+and the same absolute virtual steps on both machines. When halted-time rounding
+passes the requested step, input is delivered once at the first reachable
+boundary, with the same applied time on both engines. Explicit virtual-step
+milestones support session scripts and external device events. Halted time is
+bounded by the workload's absolute virtual-step limit; it does not count as a
+retired instruction. The limits intentionally leave room after boot for device
+activity and the scripted ECHO-to-file/DIR session.
+
+| Workload | Retired instructions per periodic checkpoint | Virtual-step limit |
+| --- | ---: | ---: |
+| Generic 386/486 POST | 1,000,000 | 24,000,000 |
+| Generic FreeDOS boot/session | 1,000,000 | 25,000,000 |
+| DOS/32A raw/VCPI and JemmEx | 1,000,000 | 24,000,000 |
+| ATAPI El Torito | 1,000,000 | 20,000,000 |
+| SeaVGABIOS VBE functions | 1,000,000 | 20,000,000 |
+| i386 protected mode | 4,096 | 500,000 |
+| i386/486 paging and V86 | 64 | 50,000 |
+| test386 | 100,000 | 100,000,000 |
+| Bochs VBE synthetic programs | 100,000 | 2,000,000 |
+| CPU speed ceiling probes | 100,000 | 1,000,000 |
+| SMC stress, each mode | 100,000 | 20,000,000 |
+| Shadow RAM warm/lock | 100,000 | 10,000,000 |
+| Large RAM, each size/board/mode | 100,000 | 2,000,000 |
+| Synthetic SB16 byte/word, OPL | 251 | 24,000 |
+
+These intervals keep full-RAM hashing out of the instruction loop. Raster stops
+can produce substantially more checkpoints than the periodic interval alone.
+The 128/255/256 MiB tests deliberately pay the cost of hashing all populated RAM.
+The SMC fixture is assembled at test time by NASM from
+`tools/differential/smc.asm`, with `MODE=0..3`: real, protected 16-bit, flat
+32-bit and paged 32-bit. It warms a callable routine, patches immediates and
+absolute displacements, rewrites an opcode, writes through a distinct linear
+alias under paging, mutates hot data on the executable page, and copies a new
+routine over it with REP MOVSB. Before the first patch a port marker stops an
+additional JIT run. Its compiled-retirement counter must exceed 40,000; all
+instructions outside the padded target before that marker total fewer than
+40,000 (including page-table setup). This proves the patched routine itself
+executed compiled code. Sixteen rewrite rounds retain a warm SMC workload in
+every mode. That same stopped machine then performs the patches and must reach
+the campaign's identical final state.
+
+On divergence the runner reports the component, checkpoint, last matching
+checkpoint, both instruction counts, CS:EIP, decoding mode and paging status.
+It constructs fresh machines, replays the matching cap/input history, and
+reduces the actual differing window by sixteen down to single steps. A mismatch
+inside the replayed prefix discards the suffix back to the last actual matching
+observation and narrows that earlier window, even if the previous interval was
+already one. Halted-time rounding that prevents a smaller reachable boundary is
+reported explicitly. A mismatch
+that fails to reproduce is reported as such, rather than called a pass. The
+first single-step difference is local to the last observed matching window;
+sparse checkpoints cannot rule out an earlier transient divergence that had
+already reconverged. The log's `DIFF_RESULT` lines record compared instructions,
+checkpoint count, compiled blocks published and stopping outcome. With the
+`jit-counters` feature, `compiled_retired` additionally counts instructions
+that actually executed in compiled code. Publication
+alone does not prove that compiled code executed. The goldens gate and affected
+golden runner enable these counters. Warm workloads require positive compiled
+retirement in the sampled run and both controls. Explicit cold exceptions are
+the fixed 112-instruction Bochs window and 867-instruction V86 fixtures (both
+chips); those finish without enough hot repetition to guarantee compilation in
+an uninterrupted run. Warm V86 coverage comes from JemmEx and the CPU ceiling
+probes. SB16 synthetic runs use 24,000 steps to warm their post-setup loop.
+
+Every open workload also runs both engines with no periodic/frame checkpoints
+(input boundaries and final state only), and with interval `N * 7 / 5 + 1` and
+phase `interval / 3`. All three final states and stopping outcomes must agree.
+The final picture hash is compared across schedules; observation serials are
+excluded there because they count samples. Each schedule still compares picture
+serials between engines. These controls expose changes hidden or introduced by
+short execution caps and require additional CPU work.
+
+The IBM 5170/80286 configuration cannot select the JIT. Its existing POST,
+FreeDOS and AT-only goldens remain interpreter regression gates. The synthetic
+audio programs additionally run on a generic 486 for differential coverage;
+this is not evidence that an AT JIT exists.
+
+For local Windows 95 stages, opt in with `UNEMUPC_DIFF_ENGINES=1` on the existing
+`user_media_win95_stage*` commands. `UNEMUPC_DIFF_INTERVAL` sets the retired
+instruction sampling interval (default 2,000,000). The interpreter drives the
+existing stage script and a JIT companion receives the same keyboard, mouse and
+explicit reset events at the same virtual steps. Stage milestones force checks.
+The companion synchronizes the primary's HLT idle limit, host step cap,
+scheduler, served-device-access policy and turbo selection before execution;
+replay factories retain the same settings. It records every requested run cap,
+policy change, event and milestone, including unobserved short slices. Replay
+uses the live runner's absence of raster stops before refining a mismatch.
+Assembly, input, persistence and replay failures at this private boundary keep
+only a safe error category; underlying host errors and paths are discarded.
+Separate copies of the initial journals preserve their replayed generations;
+base images are never rewritten. The private hook is not part of the open
+campaign and must be run locally by the maintainer. Its diagnostics contain
+addresses, counts and component names, with guest code bytes withheld.
