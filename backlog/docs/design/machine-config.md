@@ -1827,10 +1827,11 @@ actual shipped binary. No firmware rebuild is required.
 through `vendor/freedos/fetch-cdrom.sh`, with the existing pinned FreeDOS kernel
 and shell plus FreeDOS 1.4's HIMEMX 3.38 (GPL-1.0-or-later OR Artistic-1.0, with public-domain changes), UDVD2 2022-12-12
 (freeware with source) and SHSUCDX 3.09 (freeware with source). The script
-checks each original package's SHA-256, retains the complete upstream archive
-as the source/licence reference and copies only the runtime files into the
-uncommitted floppy. Tests require cached packages (`FREEDOS_CD_OFFLINE=1`)
-and never download. The guest loads HIMEMX and UDVD2 in FDCONFIG.SYS, assigns
+takes the three original packages from the published FreeDOS 1.4 floppy
+source archive that `vendor/freedos/fetch-jemm.sh` fetches and verifies,
+checks each package's SHA-256, and copies only the runtime files into the
+uncommitted floppy; the archive stays the source/licence reference. It never
+downloads anything itself. The guest loads HIMEMX and UDVD2 in FDCONFIG.SYS, assigns
 D: with SHSUCDX, then runs DIR and TYPE. Serial-console capture verifies the
 directory entry, exact project file marker and completion. No proprietary
 fixture bytes are used or committed.

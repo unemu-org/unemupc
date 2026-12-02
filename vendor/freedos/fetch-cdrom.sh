@@ -17,20 +17,19 @@ check() {
         exit 1
     fi
 }
+# The packages come from the published FreeDOS 1.4 floppy source archive,
+# which vendor/freedos/fetch-jemm.sh fetches and verifies (the fixtures CI
+# lane runs it before the goldens). Run that script first if it is missing.
+ARCHIVE="$HERE/floppy-1.4/freedos-1.4-floppy-src.tar"
+if [ ! -f "$ARCHIVE" ]; then
+    echo "missing $ARCHIVE: run vendor/freedos/fetch-jemm.sh first" >&2
+    exit 1
+fi
 package() {
     local category="$1" name="$2" hash="$3" member="$4" output="$5"
-    local cached="$HERE/build/floppy-1.4/packages/$category/$name.zip"
-    local url="https://www.ibiblio.org/pub/micro/pc-stuff/freedos/files/repositories/1.4/$category/$name.zip"
-    if [ ! -f "$cached" ]; then
-        cached="$WORK/$name.zip"
-        if [ "${FREEDOS_CD_OFFLINE:-0}" = 1 ]; then
-            echo "missing CD fixture package: fetch $url" >&2
-            exit 1
-        fi
-        curl -fsSL "$url" -o "$cached"
-    fi
-    check "$cached" "$hash"
-    unzip -p "$cached" "$member" > "$WORK/$output"
+    tar -xOf "$ARCHIVE" "freedos-1.4-floppy-src/packages/$category/$name.zip" > "$WORK/$name.zip"
+    check "$WORK/$name.zip" "$hash"
+    unzip -p "$WORK/$name.zip" "$member" > "$WORK/$output"
 }
 package drivers udvd2 c90d6611bb32e3dd3b7362db2b0a680665c6efcb9d0490dd2bbb8cb187fbe3a7 BIN/UDVD2.SYS UDVD2.SYS
 package base shsucdx 411eacf4f4b64cace0031462004f6018352de5de3509698734a2cb0f967de05d BIN/shsucdx.com SHSUCDX.COM

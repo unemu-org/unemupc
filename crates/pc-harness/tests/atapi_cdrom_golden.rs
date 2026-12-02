@@ -123,7 +123,6 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver() {
     let result = std::process::Command::new("bash")
         .arg(fixtures::root().join("vendor/freedos/fetch-cdrom.sh"))
         .arg(&floppy)
-        .env("FREEDOS_CD_OFFLINE", "1")
         .output()
         .unwrap();
     assert!(
