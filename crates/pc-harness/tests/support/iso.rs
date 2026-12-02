@@ -28,13 +28,20 @@ fn record(lba: u32, length: u32, name: &[u8], directory: bool) -> Vec<u8> {
 /// The boot program uses no filesystem or host compiler: its entire machine
 /// code is emitted below and contains only our own diagnostic marker.
 pub fn image() -> Vec<u8> {
+    image_with(b"UNEMUCD", CONTENT)
+}
+
+/// [`image`] with another volume identifier (up to 32 d-characters) and
+/// README.TXT contents (up to one sector), so two discs differ in both.
+pub fn image_with(volume: &[u8], content: &[u8]) -> Vec<u8> {
+    assert!(volume.len() <= 32 && content.len() <= 2048);
     let mut image = vec![0; 32 * 2048];
     let pvd = &mut image[16 * 2048..17 * 2048];
     pvd[..7].copy_from_slice(b"\x01CD001\x01");
     pvd[8..40].fill(b' ');
     pvd[8..13].copy_from_slice(b"UNEMU");
     pvd[40..72].fill(b' ');
-    pvd[40..47].copy_from_slice(b"UNEMUCD");
+    pvd[40..40 + volume.len()].copy_from_slice(volume);
     both32(&mut pvd[80..88], 32);
     both16(&mut pvd[120..124], 1);
     both16(&mut pvd[124..128], 1);
@@ -69,7 +76,7 @@ pub fn image() -> Vec<u8> {
     let root = [
         record(21, 2048, &[0], true),
         record(21, 2048, &[1], true),
-        record(24, CONTENT.len() as u32, b"README.TXT;1", false),
+        record(24, content.len() as u32, b"README.TXT;1", false),
     ]
     .concat();
     image[21 * 2048..21 * 2048 + root.len()].copy_from_slice(&root);
@@ -91,6 +98,6 @@ pub fn image() -> Vec<u8> {
     }
     program.extend_from_slice(&[0xF4, 0xEB, 0xFD]);
     image[23 * 2048..23 * 2048 + program.len()].copy_from_slice(&program);
-    image[24 * 2048..24 * 2048 + CONTENT.len()].copy_from_slice(CONTENT);
+    image[24 * 2048..24 * 2048 + content.len()].copy_from_slice(content);
     image
 }

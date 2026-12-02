@@ -52,8 +52,10 @@ Measured: SeaBIOS boots a project-made no-emulation El Torito ISO; FreeDOS with
 HIMEMX, UDVD2 and SHSUCDX lists and reads its README.TXT. The open driver
 packages are already available in the FreeDOS 1.4 fixture cache, and
 `vendor/freedos/fetch-cdrom.sh` pins and extracts them into a disposable boot
-floppy. Windows 95 protected-mode CD acceptance still requires the supervisor's
-local installed user-media run. CD audio, BIN/CUE, raw sectors, subchannels,
+floppy. Measured locally: installed Windows 95 detects the drive through the
+Add New Hardware wizard, drives it in protected mode through ESDI_506.PDR (no
+MSCDEX), reads a file from D: and sees a disc swapped through the core's
+media API ([user media § Windows 95 CD-ROM](user-media.md#windows-95-cd-rom-protected-mode-atapi-access)). CD audio, BIN/CUE, raw sectors, subchannels,
 sector-error maps and DPM remain deferred. See
 [machine configuration § ATAPI CD-ROM](design/machine-config.md#atapi-cd-rom).
 

@@ -1117,6 +1117,55 @@ thread holds the count, is open. Stage 5's exit stall (the VMM spinning
 after the driver's INT 10h mode 3 set, with the card left in the same
 plane-2 state) has the same shape as behaviour 2.
 
+### Windows 95 CD-ROM: protected-mode ATAPI access
+
+`user_media_win95_cdrom` starts from the installed system of stage 4 (the
+same variables and retained-directory fallbacks as stage 5, without the
+driver package) and adds an ATAPI CD-ROM as the secondary IDE master
+(170h/376h, IRQ 15) with two project-made ISO images in its catalogue, built
+in the test by the shared builder in `crates/pc-harness/tests/support/iso.rs`.
+Each disc's root holds README.TXT with our own known text; the two differ in
+volume identifier and text.
+
+```sh
+cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_cdrom -- --ignored --nocapture
+```
+
+The installed system knows only the IDE channel setup detected, the primary
+one, so at first Windows never touches 170h. The runner opens the Add New
+Hardware wizard (`control sysdm.cpl @1` from the Run dialog) and lets its
+detection run, as on a machine a drive was added to. It then restarts
+Windows from Shut Down, copies `D:\README.TXT` to `C:\CDREAD1.TXT` with
+`command /c copy` from the Run dialog, ejects the disc and inserts the
+second through the core's media API (`AssembledMachine::change_cdrom`),
+copies again to `C:\CDREAD2.TXT` and shuts down. After the run it reads
+both files from a snapshot of C: with mtools.
+
+**MEASURED** (2026-12-02, interpreter, x86jit pin `260351fe`, about three
+minutes of host time):
+
+- Detection takes about 1.7 billion retired instructions. It probes the
+  secondary channel (about 15,000 accesses); Finish installs the second
+  IDE controller and the CD-ROM without asking for a restart, and the drive
+  is read at once.
+- The registry gains `SCSI\UNEMU___ATAPI_CD-ROM____1`: ESDI_506.PDR reports
+  the ATAPI drive to the SCSI enumerator, the protected-mode path. No
+  startup file names MSCDEX or a real-mode CD-ROM driver, and IOS.LOG lists
+  only the absent floppy units (00, 01) as real-mode.
+- Windows gives the drive the letter D:. `CDREAD1.TXT` holds the first
+  disc's README.TXT and `CDREAD2.TXT` the second's: Windows saw the swap.
+  The tray changes were accepted (no PREVENT MEDIUM REMOVAL lock held).
+- Secondary-channel commands over the whole run: PACKET A0h 106,
+  IDENTIFY PACKET A1h 6, IDENTIFY ECh 4 (aborted with the ATAPI signature),
+  DEVICE RESET 08h 2. Packets by operation code: TEST UNIT READY 51,
+  REQUEST SENSE 18, INQUIRY 2, READ(10) 18, READ TOC 6, MODE SENSE(10) 8,
+  PLAY AUDIO(10) 3 (refused with ILLEGAL REQUEST; the disc has no audio).
+- The boot log records CDFS, CDVSD, CDTSD and VOLTRACK loading with
+  success; Windows ends in the firmware's APM power-off.
+
+No change to the ATAPI model was needed; the device gained a port-access
+trace so the runner can count its commands and packets.
+
 ### Windows 95 findings (2026-11-25)
 
 **MEASURED**, Windows 95 OSR2 source and MS-DOS 7.1 boot floppy, CPU pin

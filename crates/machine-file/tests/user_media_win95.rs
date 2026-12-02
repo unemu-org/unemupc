@@ -4,7 +4,7 @@
 
 #[path = "support/windows.rs"]
 mod windows;
-use windows::{resume, run, run_demos, run_vbe, ResumeCopy, Stage, Staged};
+use windows::{resume, run, run_cd, run_demos, run_vbe, ResumeCopy, Stage, Staged};
 
 /// Setup's disk after its file copy: a copy of a retained stage-2 directory
 /// when UNEMUPC_USER_WIN95_STAGE2_DIR names one, else a fresh stage 2. The
@@ -57,10 +57,11 @@ fn user_media_win95_stage4() {
     }
 }
 
-/// The system with the VESA driver: stage 5 on a copy of a retained
-/// stage-4 directory when one is named, else on the earlier stages first.
-fn vbe_disk() -> (Option<Staged>, Option<ResumeCopy>) {
-    let (desktop, copy) = match resume("UNEMUPC_USER_WIN95_STAGE4_DIR") {
+/// The system after the second boot: a copy of a retained stage-4
+/// directory when UNEMUPC_USER_WIN95_STAGE4_DIR names one, else the earlier
+/// stages first.
+fn desktop_disk() -> (Option<Staged>, Option<ResumeCopy>) {
+    match resume("UNEMUPC_USER_WIN95_STAGE4_DIR") {
         Some((disk, copy)) => (Some(disk), Some(copy)),
         None => {
             let (first, copy) = first_boot_disk();
@@ -69,8 +70,24 @@ fn vbe_disk() -> (Option<Staged>, Option<ResumeCopy>) {
                 copy,
             )
         }
-    };
+    }
+}
+
+/// The system with the VESA driver: stage 5 on the system of stage 4.
+fn vbe_disk() -> (Option<Staged>, Option<ResumeCopy>) {
+    let (desktop, copy) = desktop_disk();
     (desktop.and_then(run_vbe), copy)
+}
+
+/// The system of stage 4 with an ATAPI CD-ROM: files read from two
+/// project-made discs, swapped through the core's media API.
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY and UNEMUPC_USER_WIN95_KEY"]
+fn user_media_win95_cdrom() {
+    let (desktop, _copy) = desktop_disk();
+    if let Some(disk) = desktop {
+        run_cd(disk);
+    }
 }
 
 #[test]

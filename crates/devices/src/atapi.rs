@@ -13,7 +13,9 @@
 //! read operation leave room for other image formats without changing the PIO
 //! state machine. Bases have a verified SHA-256 identity and are never writable.
 
-use device::{Device, DeviceError, NextEvent, VClock};
+use device::{
+    AccessDir, Device, DeviceError, NextEvent, TraceBuffer, TraceEvent, TracePolicy, VClock,
+};
 
 const READY: u8 = 0x40;
 const DRQ: u8 = 8;
@@ -90,6 +92,10 @@ pub struct Atapi {
     control_port: u16,
     media: Vec<Box<dyn CdMedia>>,
     state: State,
+    /// Latest bus time seen, for trace timestamps only.
+    now: VClock,
+    /// Run-scoped access record; not part of hardware snapshots.
+    trace: TraceBuffer,
 }
 
 impl Atapi {
@@ -111,6 +117,8 @@ impl Atapi {
                 tray: inserted,
                 ..State::default()
             },
+            now: VClock::default(),
+            trace: TraceBuffer::default(),
         };
         drive.reset_state();
         Ok(drive)
@@ -574,13 +582,7 @@ impl Atapi {
             }),
         }
     }
-}
-
-impl Device for Atapi {
-    fn name(&self) -> &'static str {
-        "atapi"
-    }
-    fn port_read(&mut self, port: u16, size: u8) -> Result<u32, DeviceError> {
+    fn read_register(&mut self, port: u16, size: u8) -> Result<u32, DeviceError> {
         let offset = self.offset(port, size)?;
         if self.state.regs[6] & 0x10 != 0 && matches!(offset, 0 | 7 | 8) {
             return Ok(if offset == 0 { 0xFFFF } else { 0 });
@@ -594,7 +596,7 @@ impl Device for Atapi {
             u32::from(self.state.regs[if offset == 8 { 7 } else { offset }])
         })
     }
-    fn port_write(&mut self, port: u16, size: u8, value: u32) -> Result<(), DeviceError> {
+    fn write_register(&mut self, port: u16, size: u8, value: u32) -> Result<(), DeviceError> {
         let offset = self.offset(port, size)?;
         let byte = value as u8;
         match offset {
@@ -623,6 +625,40 @@ impl Device for Atapi {
         }
         Ok(())
     }
+    fn trace_port(&mut self, port: u16, size: u8, dir: AccessDir, value: u32) {
+        self.trace.push(TraceEvent::Port {
+            at: self.now,
+            port,
+            size,
+            dir,
+            value,
+        });
+    }
+}
+
+impl Device for Atapi {
+    fn name(&self) -> &'static str {
+        "atapi"
+    }
+    fn port_read(&mut self, port: u16, size: u8) -> Result<u32, DeviceError> {
+        let value = self.read_register(port, size)?;
+        self.trace_port(port, size, AccessDir::Read, value);
+        Ok(value)
+    }
+    fn port_write(&mut self, port: u16, size: u8, value: u32) -> Result<(), DeviceError> {
+        self.write_register(port, size, value)?;
+        self.trace_port(port, size, AccessDir::Write, value);
+        Ok(())
+    }
+    fn set_trace_policy(&mut self, policy: TracePolicy) {
+        self.trace.set_policy(policy);
+    }
+    fn trace_dropped(&self) -> u64 {
+        self.trace.dropped()
+    }
+    fn take_trace(&mut self) -> Vec<TraceEvent> {
+        self.trace.take()
+    }
     fn mmio_read(&mut self, addr: u64, _: u8) -> Result<u64, DeviceError> {
         Err(DeviceError::UnmappedRegister {
             kind: "mmio",
@@ -635,7 +671,9 @@ impl Device for Atapi {
             offset: addr,
         })
     }
-    fn tick(&mut self, _: VClock) {}
+    fn tick(&mut self, now: VClock) {
+        self.now = self.now.max(now);
+    }
     fn next_event(&self, _: VClock) -> NextEvent {
         NextEvent::Dormant
     }
@@ -1319,5 +1357,31 @@ mod tests {
         assert_eq!(get(&mut b, 7), READY | ERR);
         put(&mut b, 1, 0);
         sense(&mut b, [5, 0x20, 0]);
+    }
+
+    #[test]
+    fn port_accesses_are_traced_with_bus_time_and_kept_out_of_snapshots() {
+        let mut b = bus();
+        b.device_mut()
+            .set_trace_policy(TracePolicy::Ring { capacity: 8 });
+        b.tick(5);
+        put(&mut b, 7, 0xA1);
+        let status = get(&mut b, 7);
+        let events = b.device_mut().take_trace();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            events[0],
+            TraceEvent::Port { at, port: 0x177, size: 1, dir: AccessDir::Write, value: 0xA1 }
+                if at >= VClock(5)
+        ));
+        assert!(matches!(
+            events[1],
+            TraceEvent::Port { port: 0x177, dir: AccessDir::Read, value, .. }
+                if value == u32::from(status)
+        ));
+        let saved = b.device().save();
+        put(&mut b, 6, 0);
+        assert_eq!(b.device().save()[..saved.len()], saved[..]);
+        assert_eq!(b.device().trace_dropped(), 0);
     }
 }

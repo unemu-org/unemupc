@@ -102,6 +102,12 @@ struct Ports {
     ata_drive: u8,
     /// Primary-channel commands by selected drive and command byte.
     ata_drive_commands: BTreeMap<(u8, u32), u64>,
+    /// Whether the secondary channel's last command was PACKET (A0h), so the
+    /// next data-register write starts the command packet.
+    atapi_packet_next: bool,
+    /// Secondary-channel command packets by operation code, the packet's
+    /// first byte. ATA/ATAPI-4, PACKET; SFF-8020i, command packets.
+    atapi_packets: BTreeMap<u8, u64>,
     recent: Vec<String>,
 }
 
@@ -125,7 +131,8 @@ impl Ports {
             };
             self.last_access = Some((*port, *dir, *size));
             let device = match port {
-                0x1f0..=0x1f7 | 0x170..=0x177 | 0x376 | 0x3f6 => "ATA",
+                0x1f0..=0x1f7 | 0x3f6 => "ATA",
+                0x170..=0x177 | 0x376 => "ATA secondary",
                 0x60 | 0x64 => "8042",
                 0x20..=0x21 | 0xa0..=0xa1 => "PIC",
                 0x40..=0x43 => "PIT",
@@ -153,6 +160,14 @@ impl Ports {
             };
             if let Some(kind) = reset_signal {
                 *self.reset_signals.entry(kind).or_default() += 1;
+            }
+            match *port {
+                0x177 => self.atapi_packet_next = *value == 0xa0,
+                0x170 if self.atapi_packet_next => {
+                    self.atapi_packet_next = false;
+                    *self.atapi_packets.entry(*value as u8).or_default() += 1;
+                }
+                _ => {}
             }
             match *port {
                 0x1f6 => self.ata_drive = ((value >> 4) & 1) as u8,
@@ -311,6 +326,7 @@ fn command_keys(command: &str) -> Vec<u8> {
     for c in command.chars() {
         let (code, shift) = match c {
             ':' => (0x27, true),
+            '@' => (0x03, true),
             '\\' => (0x2b, false),
             ' ' => (0x39, false),
             '/' => (0x35, false),
@@ -356,6 +372,9 @@ pub enum Stage {
     /// The system of the VBE stage with a disk of game demos as the IDE
     /// primary slave (D:): the DirectX runtime, then the demos.
     Win95Demos,
+    /// The installed system with an ATAPI CD-ROM as the secondary IDE
+    /// master: files read from two project-made discs, swapped in between.
+    Win95Cd,
     /// SYS C: from the DOS floppy, plus our startup files and XMS driver.
     SystemTransfer,
     /// Windows 3.1 SETUP /H from C:, back to DOS with WIN386.EXE installed.
@@ -375,7 +394,11 @@ impl Stage {
         match self {
             Self::Win95 | Self::Win95FileCopy => "c:\\win95\\setup /is /iq c:\\msbatch.inf\n",
             // Windows 95 starts from its own startup files; nothing is typed.
-            Self::Win95FirstBoot | Self::Win95SecondBoot | Self::Win95Vbe | Self::Win95Demos => "",
+            Self::Win95FirstBoot
+            | Self::Win95SecondBoot
+            | Self::Win95Vbe
+            | Self::Win95Demos
+            | Self::Win95Cd => "",
             Self::SystemTransfer => "c:\\sys31.bat\n",
             Self::Install => "c:\\inst31.bat\n",
             Self::Standard => "c:\\windows\\win /s c:\\windows\\progman.exe\n",
@@ -398,6 +421,7 @@ impl Stage {
                 | Self::Win95SecondBoot
                 | Self::Win95Vbe
                 | Self::Win95Demos
+                | Self::Win95Cd
         )
     }
 
@@ -408,7 +432,7 @@ impl Stage {
     fn win95(self) -> bool {
         matches!(
             self,
-            Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe | Self::Win95Demos
+            Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe | Self::Win95Demos | Self::Win95Cd
         ) || self.win95_boot()
     }
 
@@ -893,6 +917,11 @@ fn assemble_stage(
         drive.expected_sha256 = Some(hash.finalize().into());
         drive.image = ImageSource::File(path);
     }
+    if stage == Stage::Win95Cd {
+        let (card, drive) = cd::cd_drive();
+        config.devices.push(card);
+        config.drives.push(drive);
+    }
     let mut routes = vec![assembly::ObservationRequest {
         device: DeviceId::Vga,
         output: assembly::OutputKind::TextScanout,
@@ -1024,8 +1053,8 @@ fn report_stage_end(
 /// `None` without running when the private-media variables are unset.
 pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
     assert!(
-        !matches!(stage, Stage::Win95Vbe | Stage::Win95Demos),
-        "the VBE stages run through their own runners"
+        !matches!(stage, Stage::Win95Vbe | Stage::Win95Demos | Stage::Win95Cd),
+        "the VBE and CD-ROM stages run through their own runners"
     );
     let source = if stage.win95() {
         "UNEMUPC_USER_WIN95_DIR"
@@ -1360,7 +1389,8 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 Stage::Win95FirstBoot
                 | Stage::Win95SecondBoot
                 | Stage::Win95Vbe
-                | Stage::Win95Demos => false,
+                | Stage::Win95Demos
+                | Stage::Win95Cd => false,
             }
         {
             success = true;
@@ -2960,3 +2990,10 @@ mod vbe;
     reason = "only the Windows 95 stages install the VESA driver"
 )]
 pub use vbe::{run_demos, run_vbe};
+
+/// The Windows 95 stage with an ATAPI CD-ROM.
+#[allow(dead_code, reason = "only the Windows 95 stages read the CD-ROM")]
+#[path = "windows_cd.rs"]
+mod cd;
+#[allow(unused_imports, reason = "only the Windows 95 stages read the CD-ROM")]
+pub use cd::run_cd;
