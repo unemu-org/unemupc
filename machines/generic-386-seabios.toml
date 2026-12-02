@@ -20,7 +20,7 @@ extended_kib = 15360
 
 [firmware.bios]
 image = "../vendor/seabios/bios-1.17.0-isa.bin"
-sha256 = "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789"
+sha256 = "c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73"
 
 # SeaBIOS receives this video ROM through fw_cfg and copies it to C0000h.
 [[firmware.option_roms]]

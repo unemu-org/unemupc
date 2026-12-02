@@ -98,7 +98,7 @@ fn compose_reviewed_generic_firmware(board: &str, cpu: &str) {
         (
             "bios",
             "system-bios",
-            "seabios-1.17.0-unemu3-isa",
+            "seabios-1.17.0-unemu5-isa",
             "seabios/bios-1.17.0-isa.bin",
         ),
         (

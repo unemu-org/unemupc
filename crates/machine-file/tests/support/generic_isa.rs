@@ -69,11 +69,11 @@ pub fn shipped_file_has_listed_pinned_firmware_and_assembles(chip: CpuChip) {
     );
     assert_eq!(config.cpu.chip, chip);
     let entry = config.board.firmware_catalogue()[0];
-    assert_eq!(entry.id, "seabios-1.17.0-unemu3-isa");
+    assert_eq!(entry.id, "seabios-1.17.0-unemu5-isa");
     assert_eq!(entry.status, FirmwareStatus::Listed);
     assert_eq!(
         entry.sha256,
-        "c93805908ce514f97d4c38cdee319a17e7690ad5d879c243d5cc7cc6328dd789"
+        "c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73"
     );
     let bios = &config.images[config.system_bios_image.unwrap()];
     assert_eq!(bios.base, 0xE0000);
@@ -872,9 +872,9 @@ pub fn seabios_int10_modes_have_golden_frames(chip: CpuChip) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_530_228
+            8_528_433
         } else {
-            11_104_417
+            11_102_622
         }
     );
     assert_eq!(
@@ -1168,10 +1168,10 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         match (chip == CpuChip::I80386, ide) {
-            (true, false) => 10_718_712,
-            (true, true) => 10_816_425,
-            (false, false) => 13_318_759,
-            (false, true) => 13_416_472,
+            (true, false) => 10_718_488,
+            (true, true) => 10_816_201,
+            (false, false) => 13_318_535,
+            (false, true) => 13_416_248,
         }
     );
     let serial = serial_until(&mut assembled, chip, b"A:\\>");
@@ -1234,9 +1234,9 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
             assert_eq!(
                 retired,
                 if chip == CpuChip::I80386 {
-                    13_991_254
+                    13_991_030
                 } else {
-                    16_391_301
+                    16_391_077
                 }
             );
             return;
@@ -1415,17 +1415,17 @@ pub fn seabios_freedos_jemmex_v86(chip: CpuChip) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 if chip == CpuChip::I80386 {
-                    12_368_738
+                    12_368_544
                 } else {
-                    14_968_159
+                    14_967_772
                 }
             );
             assert_eq!(
                 text_sha256(&text),
                 if chip == CpuChip::I80386 {
-                    "b83ae37f4694d8146f3ef4ca3184c84a49efc27efcb55f6f0b82dbe79731dce9"
+                    "120ce39049b51e042ffd6b2852ebef823b49a3086a7f879c23247c7415f20301"
                 } else {
-                    "42dde890811404b77db10b9913e6aad1c6b857269aa9db4636554c42c1a8e88f"
+                    "1b3ea4172bdde7491300c16397c21d574f47e9b0d08d92a4e688532f7f7127d2"
                 }
             );
             assert!(text.contains("V86-AFTER-LOAD"));
@@ -1684,10 +1684,10 @@ pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 match (chip, vcpi) {
-                    (CpuChip::I80386, false) => 13_391_361,
-                    (CpuChip::I80386, true) => 14_567_365,
-                    (_, false) => 15_991_408,
-                    (_, true) => 17_067_412,
+                    (CpuChip::I80386, false) => 13_391_137,
+                    (CpuChip::I80386, true) => 14_567_171,
+                    (_, false) => 15_991_184,
+                    (_, true) => 17_067_218,
                 }
             );
             assert_eq!(
@@ -1696,10 +1696,10 @@ pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
                     (CpuChip::I80386, false) =>
                         "4690215855180e22e1fda558b078091b25ca42b5f0375a83866f9d809fe3f886",
                     (CpuChip::I80386, true) =>
-                        "b89ce13b2337dce6f5032213378b2f9bdc67d90e35ce3bb26b13cc84d6f0bca3",
+                        "5ee0d073fbca0266485f77fbfbc3c2d17623a2a08ee87a1b489c5f98a092f89d",
                     (_, false) =>
                         "3272ede0290c83dcfe3a6dfc9fa8624d9f1c98bfa9994d9fd95ae67958902add",
-                    (_, true) => "90c6697061ae575eb35a47c1412e3df3d4cd7130c6a8ac611a63b277a2e18cef",
+                    (_, true) => "dd81a53a6f095e69d9c4d07ba26457fe5c7790f001d8a83c25e969b37c4d8bc6",
                 }
             );
             let keyboard = assembled.device_index[&DeviceId::Keyboard];
@@ -1721,10 +1721,10 @@ pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
                     assert_eq!(
                         assembled.machine.cpu().retired(),
                         match (chip, vcpi) {
-                            (CpuChip::I80386, false) => 13_681_873,
-                            (CpuChip::I80386, true) => 14_857_877,
-                            (_, false) => 16_581_920,
-                            (_, true) => 17_657_924,
+                            (CpuChip::I80386, false) => 13_681_649,
+                            (CpuChip::I80386, true) => 14_857_683,
+                            (_, false) => 16_581_696,
+                            (_, true) => 17_657_730,
                         }
                     );
                     assert_eq!(
@@ -1733,11 +1733,11 @@ pub fn seabios_freedos_dos32a(chip: CpuChip, vcpi: bool) {
                             (CpuChip::I80386, false) =>
                                 "9fc9126c386e48828de20e872ab2bc86bfb1b90b9ff308f0363faa467f8c4d30",
                             (CpuChip::I80386, true) =>
-                                "b72f3e676b549527111648e80d7874237691a5027a221d7c64391680cfd03410",
+                                "ad8f088c160cb1a72db76dbc748dfa1c61f0b7a0ae53cf8d50f34a2ca00d703b",
                             (_, false) =>
                                 "b642c73744bde5c06e9853a4e336e33578e635ef219b7ad811d5fd4ff14c056f",
                             (_, true) =>
-                                "c45f344719fa957cae5cebf34fad345926483822c45807862ff0fd730ac4daa4",
+                                "2e69864190b9f8a91a2a6388a5fc6b944238bb5476018592142951a6c11123da",
                         }
                     );
                     return;

@@ -162,7 +162,7 @@ pub const MACHINE_KEYS: &[Row] = &[
 /// Firmware catalogue entries, by id (`assembly::BoardModel::firmware_catalogue`). A
 /// release that does not list an entry refuses its bytes.
 pub const CATALOGUE: &[Row] = &[
-    ("seabios-1.17.0-unemu3-isa", Release(0, 0, 6)),
+    ("seabios-1.17.0-unemu5-isa", Release(0, 0, 6)),
     ("seavgabios-1.17.0-unemu4-stdvga", Release(0, 0, 6)),
     ("seavgabios-1.17.0-unemu4-bochs", Release(0, 0, 6)),
     ("kiselev-xi8088-1.0.2", BASELINE),
