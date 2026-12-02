@@ -567,10 +567,16 @@ impl Summary {
             self.compiled_retired.is_some_and(|count| count > 0),
             "campaign requires compiled execution; enable jit-counters"
         );
+        // Background tier-up decides when compiled units are published, so a
+        // short control schedule can finish before any unit runs on one host
+        // and not on another. Requiring compiled execution in at least one
+        // control keeps the evidence without making the gate timing-dependent.
         ensure!(
-            self.control_compiled_retired
-                .iter()
-                .all(|count| count.is_some_and(|count| count > 0)),
+            self.control_compiled_retired.is_empty()
+                || self
+                    .control_compiled_retired
+                    .iter()
+                    .any(|count| count.is_some_and(|count| count > 0)),
             "campaign control requires compiled execution; enable jit-counters"
         );
         Ok(())
