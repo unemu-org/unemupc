@@ -600,6 +600,20 @@ fn state_replies_own_bytes_and_load_restores_tick_and_picture_state() {
 #[test]
 fn timeline_survives_status_reads_and_load_clears_in_all_presentation_modes() {
     use machine_view::threaded::PictureUpdate;
+    fn wait_for_publication(
+        c: &mut Controller,
+        wakes: &Receiver<()>,
+        predicate: impl std::ops::Fn(&SessionSnapshot) -> bool,
+    ) {
+        // Command replies precede publication, so only published status can
+        // guarantee that the matching timeline pictures are available.
+        loop {
+            let update = next_update(c, wakes, &mut Vec::new()).unwrap();
+            if predicate(&update.snapshot) {
+                return;
+            }
+        }
+    }
     fn select(
         c: &Controller,
         wakes: &Receiver<()>,
@@ -631,7 +645,7 @@ fn timeline_survives_status_reads_and_load_clears_in_all_presentation_modes() {
             .unwrap();
         c.send(SessionCommand::FastForward(fast_forward));
         c.occlude(false);
-        wait_for(&mut c, &wakes, |snapshot| snapshot.halted);
+        wait_for_publication(&mut c, &wakes, |snapshot| snapshot.halted);
         assert!(!c.presentation_active());
         let between_ticks = crate::refresh::plan(
             Duration::from_millis(70),
@@ -665,7 +679,7 @@ fn timeline_survives_status_reads_and_load_clears_in_all_presentation_modes() {
             .recv()
             .unwrap()
             .unwrap();
-        wait_for(&mut c, &wakes, |snapshot| {
+        wait_for_publication(&mut c, &wakes, |snapshot| {
             snapshot.ticks == Ticks(0) && snapshot.occluded
         });
         let loaded = select(&c, &wakes, between_ticks.select_at);
