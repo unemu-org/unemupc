@@ -84,6 +84,132 @@ fn identification_version_unknown_and_reply_order() {
     assert_eq!(bus.port_read(0x22C, 1).unwrap(), 0);
 }
 
+/// The Windows 95 SB16 driver sends E3h after configuring the card and
+/// polls the read status for the copyright string; without it the driver
+/// refuses the card.
+#[test]
+fn copyright_string_ends_with_nul_and_fits_the_reply_queue() {
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0xE3]);
+    let mut reply = Vec::new();
+    while bus.port_read(0x22E, 1).unwrap() & 0x80 != 0 {
+        reply.push(bus.port_read(0x22A, 1).unwrap() as u8);
+    }
+    assert_eq!(reply, COPYRIGHT_REPLY);
+}
+
+const COPYRIGHT_REPLY: &[u8] = b"COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.\0";
+
+/// Snapshot offset of the reply queue's length byte: the magic and the 31
+/// state words come first.
+const REPLY_LENGTH_AT: usize = 8 + 31 * 8;
+
+fn read_replies(device: &mut dyn Device, count: usize) -> Vec<u8> {
+    (0..count)
+        .map(|_| device.port_read(0x22A, 1).unwrap() as u8)
+        .collect()
+}
+
+fn restored(snapshot: &[u8]) -> Sb16 {
+    let mut device = Sb16::new(0x220, 1);
+    device.restore(snapshot).unwrap();
+    assert_eq!(device.save(), snapshot);
+    device
+}
+
+#[test]
+fn copyright_reply_survives_snapshots_whole_and_partly_read() {
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0xE3]);
+    let whole = bus.device().save();
+    assert_eq!(usize::from(whole[REPLY_LENGTH_AT]), COPYRIGHT_REPLY.len());
+    let mut device = restored(&whole);
+    assert_eq!(
+        read_replies(&mut device, COPYRIGHT_REPLY.len()),
+        COPYRIGHT_REPLY
+    );
+    let head = read_replies(bus.device_mut(), 10);
+    let partly = bus.device().save();
+    let mut device = restored(&partly);
+    let mut reply = head;
+    reply.extend(read_replies(&mut device, COPYRIGHT_REPLY.len() - 10));
+    assert_eq!(reply, COPYRIGHT_REPLY);
+    // Past the NUL the queue is empty: no data available, reads FFh.
+    assert_eq!(device.port_read(0x22E, 1).unwrap(), 0);
+    assert_eq!(device.port_read(0x22A, 1).unwrap(), 0xFF);
+}
+
+/// A snapshot from before the queue grew holds at most 16 replies; it still
+/// restores, in order.
+#[test]
+fn snapshot_with_sixteen_queued_replies_restores() {
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0xE1; 8]);
+    let snapshot = bus.device().save();
+    assert_eq!(snapshot[REPLY_LENGTH_AT], 16);
+    let mut device = restored(&snapshot);
+    assert_eq!(
+        read_replies(&mut device, 17),
+        [[4, 5]; 8]
+            .concat()
+            .into_iter()
+            .chain([0xFF])
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn reply_queue_holds_sixty_four_bytes_and_drops_the_sixty_fifth() {
+    assert_eq!(REPLY_LIMIT, 64);
+    // Nine version replies, one E0h reply and the copyright string: 64 bytes.
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0xE1; 9]);
+    command(&mut bus, &[0xE0, 0x0F, 0xE3]);
+    let full = bus.device().save();
+    assert_eq!(full[REPLY_LENGTH_AT], 64);
+    let mut device = restored(&full);
+    let mut expected = [[4, 5]; 9].concat();
+    expected.push(0xF0);
+    expected.extend(COPYRIGHT_REPLY);
+    assert_eq!(read_replies(&mut device, 64), expected);
+    assert_eq!(device.port_read(0x22A, 1).unwrap(), 0xFF);
+    // A sixty-fifth reply is dropped.
+    command(&mut bus, &[0xE0, 0x0F]);
+    let queue = REPLY_LENGTH_AT..REPLY_LENGTH_AT + 65;
+    assert_eq!(bus.device().save()[queue.clone()], full[queue]);
+    // A snapshot claiming 65 queued replies is refused.
+    let mut oversized = full.clone();
+    oversized[REPLY_LENGTH_AT] = 65;
+    oversized.insert(REPLY_LENGTH_AT + 1, 0);
+    let mut device = Sb16::new(0x220, 1);
+    assert!(device.restore(&oversized).is_err());
+}
+
+#[test]
+fn reset_during_a_partial_copyright_read_leaves_only_aah() {
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0xE3]);
+    assert_eq!(read_replies(bus.device_mut(), 5), b"COPYR");
+    bus.port_write(0x226, 1, 1).unwrap();
+    bus.port_write(0x226, 1, 0).unwrap();
+    assert_eq!(bus.port_read(0x22E, 1).unwrap(), 0x80);
+    assert_eq!(bus.port_read(0x22A, 1).unwrap(), 0xAA);
+    assert_eq!(bus.port_read(0x22E, 1).unwrap(), 0);
+    assert_eq!(bus.port_read(0x22A, 1).unwrap(), 0xFF);
+}
+
+/// The Windows 95 SB16 driver probes for the optional Advanced Signal
+/// Processor with 0Fh 83h and polls the read status for the register's
+/// value; it waits in ring 0 for as long as no byte arrives.
+#[test]
+fn asp_register_read_answers_zero_without_an_asp() {
+    let (mut bus, _) = rig();
+    command(&mut bus, &[0x04, 0xFA, 0x0F, 0x83]);
+    assert_eq!(bus.port_read(0x22E, 1).unwrap(), 0x80);
+    assert_eq!(bus.port_read(0x22A, 1).unwrap(), 0);
+    assert_eq!(bus.port_read(0x22E, 1).unwrap(), 0);
+}
+
 #[test]
 fn forced_irq_is_level_until_eight_bit_acknowledgement() {
     let (mut bus, _) = rig();
@@ -368,7 +494,6 @@ fn unsupported_command_arguments_do_not_become_dac_or_dma_commands() {
         (0x05, 2),
         (0x08, 1),
         (0x0E, 2),
-        (0x0F, 1),
         (0x15, 2),
         (0x16, 2),
         (0x17, 2),

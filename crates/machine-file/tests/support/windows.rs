@@ -108,7 +108,122 @@ struct Ports {
     /// Secondary-channel command packets by operation code, the packet's
     /// first byte. ATA/ATAPI-4, PACKET; SFF-8020i, command packets.
     atapi_packets: BTreeMap<u8, u64>,
+    /// The Sound Blaster 16's ports and what was written to them.
+    sound: SoundPorts,
     recent: Vec<String>,
+}
+
+/// Accesses to the Sound Blaster 16 (220h-22Fh), its FM ports (388h-38Bh)
+/// and the MPU-401 ports (330h-331h), and the writes parsed the way the card
+/// reads them. Creative Sound Blaster Series Hardware Programming Guide, §2
+/// DSP I/O Ports, §4 CT1745 Mixer and §6 DSP Commands; Roland MPU-401
+/// Technical Reference, UART mode.
+#[derive(Default, Debug)]
+pub(crate) struct SoundPorts {
+    /// Accesses by port and direction.
+    pub accesses: BTreeMap<(u16, &'static str), u64>,
+    /// DSP commands written to 22Ch with their argument bytes. Block lengths
+    /// vary, so the commands that carry one keep only their first argument.
+    pub dsp_commands: BTreeMap<(u8, Vec<u8>), u64>,
+    /// The DSP command whose argument bytes are still being written, its
+    /// arguments so far and how many remain.
+    dsp_pending: Option<(u8, Vec<u8>, u8)>,
+    /// The mixer index last written to 224h.
+    mixer_index: u8,
+    /// Mixer data writes by index and value.
+    pub mixer_writes: BTreeMap<(u8, u8), u64>,
+    /// Mixer indices read back through 225h.
+    pub mixer_reads: BTreeSet<u8>,
+    /// Bytes written to the MPU-401 command (331h) and data (330h) ports.
+    pub mpu_writes: BTreeMap<(u16, u8), u64>,
+    /// Values written to the DSP reset port 226h.
+    pub resets: BTreeMap<u8, u64>,
+    /// The card's accesses in order, repeats of one access folded into a
+    /// count, up to [`SOUND_SEQUENCE_LIMIT`] entries: (port, direction,
+    /// value, count).
+    pub sequence: Vec<(u16, &'static str, u8, u64)>,
+}
+
+/// Entries of [`SoundPorts::sequence`] kept.
+const SOUND_SEQUENCE_LIMIT: usize = 512;
+
+impl SoundPorts {
+    /// Argument bytes that follow a DSP command, as the Creative Sound Blaster
+    /// Series Hardware Programming Guide §6 lists them (the same table as the
+    /// card model's).
+    fn dsp_arguments(command: u8) -> u8 {
+        match command {
+            0x04 | 0x08 | 0x0F | 0x10 | 0x38 | 0x40 | 0xE0 | 0xE2 | 0xE4 | 0xF9 => 1,
+            0x05 | 0x0E | 0x14..=0x17 | 0x24 | 0x41 | 0x42 | 0x48 | 0x74..=0x77 | 0x80 | 0xFA => 2,
+            0xB0..=0xCF => 3,
+            _ => 0,
+        }
+    }
+
+    /// Commands whose arguments past the first are a block length.
+    fn keeps_first_argument_only(command: u8) -> bool {
+        matches!(command, 0x14 | 0x24 | 0x48 | 0x80 | 0xB0..=0xCF)
+    }
+
+    fn observe(&mut self, port: u16, dir: AccessDir, value: u32) {
+        let direction = if dir == AccessDir::Write {
+            "write"
+        } else {
+            "read"
+        };
+        *self.accesses.entry((port, direction)).or_default() += 1;
+        if (0x220..=0x22f).contains(&port) {
+            let entry = (port, direction, value as u8);
+            match self.sequence.last_mut() {
+                Some((p, d, v, count)) if (*p, *d, *v) == entry => *count += 1,
+                _ => {
+                    if self.sequence.len() < SOUND_SEQUENCE_LIMIT {
+                        self.sequence.push((entry.0, entry.1, entry.2, 1));
+                    }
+                }
+            }
+        }
+        if dir != AccessDir::Write {
+            if port == 0x225 {
+                self.mixer_reads.insert(self.mixer_index);
+            }
+            return;
+        }
+        let byte = value as u8;
+        match port {
+            0x226 => {
+                // Reset clears the DSP's command parser.
+                self.dsp_pending = None;
+                *self.resets.entry(byte).or_default() += 1;
+            }
+            0x224 => self.mixer_index = byte,
+            0x225 => {
+                *self
+                    .mixer_writes
+                    .entry((self.mixer_index, byte))
+                    .or_default() += 1
+            }
+            0x330 | 0x331 => *self.mpu_writes.entry((port, byte)).or_default() += 1,
+            0x22c => {
+                let (command, mut arguments, remaining) = match self.dsp_pending.take() {
+                    Some((command, mut arguments, remaining)) => {
+                        arguments.push(byte);
+                        (command, arguments, remaining - 1)
+                    }
+                    None => (byte, Vec::new(), Self::dsp_arguments(byte)),
+                };
+                if remaining > 0 {
+                    self.dsp_pending = Some((command, arguments, remaining));
+                    return;
+                }
+                if Self::keeps_first_argument_only(command) {
+                    arguments.truncate(1);
+                }
+                *self.dsp_commands.entry((command, arguments)).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Ports {
@@ -140,11 +255,17 @@ impl Ports {
                 0x00..=0x0f | 0x80..=0x8f | 0xc0..=0xde => "DMA",
                 0x3f0..=0x3f5 | 0x3f7 => "FDC",
                 0x1ce..=0x1d0 => "DISPI",
+                0x220..=0x22f => "SB16",
+                0x330..=0x331 => "MPU-401",
+                0x388..=0x38b => "OPL",
                 _ => "other",
             };
             *self.accesses.entry(device).or_default() += 1;
             if device == "other" {
                 *self.other_ports.entry(*port).or_default() += 1;
+            }
+            if matches!(device, "SB16" | "MPU-401" | "OPL") {
+                self.sound.observe(*port, *dir, *value);
             }
             if matches!(port, 0x3ba | 0x3da) && *dir == AccessDir::Read {
                 self.attribute_data = false;
@@ -326,6 +447,7 @@ fn command_keys(command: &str) -> Vec<u8> {
     for c in command.chars() {
         let (code, shift) = match c {
             ':' => (0x27, true),
+            '"' => (0x28, true),
             '@' => (0x03, true),
             '\\' => (0x2b, false),
             ' ' => (0x39, false),
@@ -375,6 +497,10 @@ pub enum Stage {
     /// The installed system with an ATAPI CD-ROM as the secondary IDE
     /// master: files read from two project-made discs, swapped in between.
     Win95Cd,
+    /// The installed system with a Sound Blaster 16 at 220h, IRQ 5, DMA 1
+    /// and 5: the hardware wizard installs its driver, then a system sound
+    /// plays through it.
+    Win95Sound,
     /// SYS C: from the DOS floppy, plus our startup files and XMS driver.
     SystemTransfer,
     /// Windows 3.1 SETUP /H from C:, back to DOS with WIN386.EXE installed.
@@ -398,7 +524,8 @@ impl Stage {
             | Self::Win95SecondBoot
             | Self::Win95Vbe
             | Self::Win95Demos
-            | Self::Win95Cd => "",
+            | Self::Win95Cd
+            | Self::Win95Sound => "",
             Self::SystemTransfer => "c:\\sys31.bat\n",
             Self::Install => "c:\\inst31.bat\n",
             Self::Standard => "c:\\windows\\win /s c:\\windows\\progman.exe\n",
@@ -422,6 +549,7 @@ impl Stage {
                 | Self::Win95Vbe
                 | Self::Win95Demos
                 | Self::Win95Cd
+                | Self::Win95Sound
         )
     }
 
@@ -432,7 +560,12 @@ impl Stage {
     fn win95(self) -> bool {
         matches!(
             self,
-            Self::Win95 | Self::Win95FileCopy | Self::Win95Vbe | Self::Win95Demos | Self::Win95Cd
+            Self::Win95
+                | Self::Win95FileCopy
+                | Self::Win95Vbe
+                | Self::Win95Demos
+                | Self::Win95Cd
+                | Self::Win95Sound
         ) || self.win95_boot()
     }
 
@@ -922,6 +1055,9 @@ fn assemble_stage(
         config.devices.push(card);
         config.drives.push(drive);
     }
+    if stage == Stage::Win95Sound {
+        config.devices.push(sound::sound_card());
+    }
     let mut routes = vec![assembly::ObservationRequest {
         device: DeviceId::Vga,
         output: assembly::OutputKind::TextScanout,
@@ -1053,8 +1189,11 @@ fn report_stage_end(
 /// `None` without running when the private-media variables are unset.
 pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
     assert!(
-        !matches!(stage, Stage::Win95Vbe | Stage::Win95Demos | Stage::Win95Cd),
-        "the VBE and CD-ROM stages run through their own runners"
+        !matches!(
+            stage,
+            Stage::Win95Vbe | Stage::Win95Demos | Stage::Win95Cd | Stage::Win95Sound
+        ),
+        "the VBE, CD-ROM and sound stages run through their own runners"
     );
     let source = if stage.win95() {
         "UNEMUPC_USER_WIN95_DIR"
@@ -1390,7 +1529,8 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 | Stage::Win95SecondBoot
                 | Stage::Win95Vbe
                 | Stage::Win95Demos
-                | Stage::Win95Cd => false,
+                | Stage::Win95Cd
+                | Stage::Win95Sound => false,
             }
         {
             success = true;
@@ -2997,3 +3137,10 @@ pub use vbe::{run_demos, run_vbe};
 mod cd;
 #[allow(unused_imports, reason = "only the Windows 95 stages read the CD-ROM")]
 pub use cd::run_cd;
+
+/// The Windows 95 stage with a Sound Blaster 16.
+#[allow(dead_code, reason = "only the Windows 95 stages play sound")]
+#[path = "windows_sound.rs"]
+mod sound;
+#[allow(unused_imports, reason = "only the Windows 95 stages play sound")]
+pub use sound::run_sound;

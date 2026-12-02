@@ -413,7 +413,17 @@ For example, recording Bxh consumes and ignores mode and two length bytes;
 42h/80h consume two;
 38h/E2h/E4h consume one; 2Ch/98h/99h take none. E4h/E8h remain no-ops.
 Unknown opcodes consume one byte, and none of these commands emits a diagnostic.
-The reply queue keeps 16 oldest bytes
+Two commands outside Creative's guide reply because the Windows 95 SB16
+driver (SB16.VXD) waits for their bytes (**MEASURED**, user-media.md
+§Windows 95 Sound Blaster 16): E3h returns the DSP copyright string
+`COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.` and a NUL, as DOSBox-X and
+QEMU answer it, and 0Fh (read an Advanced Signal Processor register) returns
+00h for every register. The 0Fh reply is a deliberate minimal model of a card
+without an ASP: the Windows 95 driver accepts it and plays (**MEASURED**).
+DOSBox-X with its ASP emulation off also answers 00h for register 83h, which
+the driver reads most, but not for every register (01h for 05h, F8h for 09h);
+real hardware is **ASSUMED**. The other ASP commands stay no-ops.
+The reply queue keeps 64 oldest bytes, enough for the copyright string,
 and drops excess replies (**ASSUMED** bounded buffer policy). Empty reply reads
 return FFh and unused status bits read zero (**ASSUMED**).
 

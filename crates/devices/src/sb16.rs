@@ -34,9 +34,23 @@
 //! Reset defaults to 22050 Hz, unsigned mono and a 65536-byte legacy auto-init
 //! block (ASSUMED).
 //! ASSUMED: E0h returns the inverted argument and F2h immediately asserts the
-//! 8-bit IRQ; these compatibility probes are absent from this guide. The read
-//! reply queue retains at most 16 oldest bytes and drops excess replies. Empty
-//! reply reads return FFh; unused status bits read zero (ASSUMED).
+//! 8-bit IRQ; these compatibility probes are absent from this guide. E3h
+//! replies with the DSP's copyright string and a terminating NUL, as DOSBox
+//! and DOSBox-X answer it; the guide does not list E3h, and the Windows 95
+//! SB16 driver (SB16.VXD) stops initialising the card when the string never
+//! arrives.
+//! 0Fh, the Advanced Signal Processor's register read, replies 00h for every
+//! register: a deliberate minimal model of a card with no ASP fitted. The
+//! guide does not list the ASP commands; the Windows 95 SB16 driver waits in
+//! ring 0 for this byte while it probes for an ASP, and with 00h it goes on to
+//! play (MEASURED). For register 83h, the one
+//! the probe reads most, DOSBox-X also answers 00h with its ASP emulation
+//! off; for other registers it differs (01h for 05h, F8h for 09h), so this
+//! is not a copy of its register file (ASSUMED for real hardware). The other
+//! ASP commands (02h-05h, 0Eh) stay no-ops. The read reply
+//! queue retains at most [`REPLY_LIMIT`] oldest bytes, enough for the
+//! copyright string, and drops excess replies. Empty reply reads return FFh;
+//! unused status bits read zero (ASSUMED).
 //! Unsupported commands consume their complete known argument payload without a
 //! reply; unknown opcodes consume one byte (ASSUMED unsupported-command policy).
 //! Mixer +4/+5 and word IRQ acknowledge +F are claimed; OPL ports alias the
@@ -97,6 +111,12 @@ use device::{
     AccessDir, Device, DeviceError, DmaOp, DmaOutcome, DmaRequest, NextEvent, TraceBuffer,
     TraceEvent, TracePolicy, VClock,
 };
+
+/// Bytes the DSP's read queue holds; later replies are dropped.
+pub const REPLY_LIMIT: usize = 64;
+
+/// The DSP copyright string command E3h returns, before its NUL.
+const COPYRIGHT: &[u8] = b"COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
 
 /// Timestamped native output, consumed by assembly's device-lifetime RateSource.
 /// Creative Sound Blaster Series Hardware Programming Guide, §3 PCM data format.
@@ -510,14 +530,19 @@ impl Sb16 {
                 self.state.exit = true;
                 self.state.next_block = None;
             }
+            0x0F => self.state.reply.push_back(0),
             0xE0 => self.state.reply.push_back(!args[0]),
             // Epson Product Support Bulletin S-0172, Software, reports DSP 4.05
             // on a physical SB16; Creative's guide identifies SB16 as 4.xx.
             0xE1 => self.state.reply.extend([4, 5]),
+            0xE3 => {
+                self.state.reply.extend(COPYRIGHT);
+                self.state.reply.push_back(0);
+            }
             0xF2 => self.state.irq = true,
             _ => {}
         }
-        self.state.reply.truncate(16);
+        self.state.reply.truncate(REPLY_LIMIT);
     }
 
     fn record(&mut self, port: u16, size: u8, dir: AccessDir, value: u32) {
@@ -911,7 +936,7 @@ impl Sb16 {
         let v = values;
         let optional = |value| if value == u64::MAX { None } else { Some(value) };
         let mut lists = Vec::new();
-        for limit in [16, 3, if legacy { 1 } else { 3 }] {
+        for limit in [REPLY_LIMIT, 3, if legacy { 1 } else { 3 }] {
             let len = usize::from(*rest.first().ok_or_else(bad)?);
             rest = &rest[1..];
             if len > limit {

@@ -4,7 +4,7 @@
 
 #[path = "support/windows.rs"]
 mod windows;
-use windows::{resume, run, run_cd, run_demos, run_vbe, ResumeCopy, Stage, Staged};
+use windows::{resume, run, run_cd, run_demos, run_sound, run_vbe, ResumeCopy, Stage, Staged};
 
 /// Setup's disk after its file copy: a copy of a retained stage-2 directory
 /// when UNEMUPC_USER_WIN95_STAGE2_DIR names one, else a fresh stage 2. The
@@ -87,6 +87,18 @@ fn user_media_win95_cdrom() {
     let (desktop, _copy) = desktop_disk();
     if let Some(disk) = desktop {
         run_cd(disk);
+    }
+}
+
+/// The system of stage 4 with a Sound Blaster 16 at 220h, IRQ 5, DMA 1 and
+/// 5: the hardware wizard installs the card's driver, then a system sound
+/// plays through it.
+#[test]
+#[ignore = "local-only commercial media; set UNEMUPC_USER_WIN95_DIR, UNEMUPC_USER_DOS_FLOPPY and UNEMUPC_USER_WIN95_KEY"]
+fn user_media_win95_sb16() {
+    let (desktop, _copy) = desktop_disk();
+    if let Some(disk) = desktop {
+        run_sound(disk);
     }
 }
 

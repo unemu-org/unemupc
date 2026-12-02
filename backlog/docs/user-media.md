@@ -1166,6 +1166,62 @@ minutes of host time):
 No change to the ATAPI model was needed; the device gained a port-access
 trace so the runner can count its commands and packets.
 
+### Windows 95 Sound Blaster 16
+
+`user_media_win95_sb16` starts from the installed system of stage 4 (the
+same variables and retained-directory fallbacks as the CD-ROM stage) and
+adds the Sound Blaster 16 of `machines/generic-486-games.toml`: 220h, IRQ 5,
+DMA 1 and 5, OPL3 at 388h. The runner subscribes a sink to the mixed audio
+output and measures it by script step.
+
+```sh
+cargo test --offline --release -p machine-file --test user_media_win95 user_media_win95_sb16 -- --ignored --nocapture
+```
+
+Windows was installed without a sound card, so the runner opens the Add New
+Hardware wizard (`control sysdm.cpl @1`), lets its detection run and presses
+Finish. It then restarts Windows from Shut Down, plays the startup sound
+(`C:\WINDOWS\MEDIA\The Microsoft Sound.wav`, the one sound file setup
+installed; there is no CHORD.WAV) with `sndrec32 /play /close` from the Run
+dialog, and shuts down. The stage passes when the registry gains the card's
+device node; while Sound Recorder runs, the driver sets the file's rate,
+starts a Bxh/Cxh block and programs 8237A channel 1 to read memory, and the
+output carries audible frames (above -54 dBFS) for at least half the file's
+length and over at least half of it; and Windows ends in the firmware's APM
+power-off.
+
+**MEASURED** (2026-12-02, interpreter, x86jit pin `260351fe`, about seven
+minutes of host time):
+
+- Detection resets the DSP, reads version 4.05 (E1h) and mixer registers
+  80h/81h (02h: IRQ 5; 22h: DMA 1 and 5). Finish copies SB16.VXD,
+  SB16SND.DRV and SBFM.DRV from the setup files on C: and loads the driver
+  at once; no restart prompt was needed for playback. SYSTEM.INI gains a
+  `wave=` line. The registry gains `Root\*PNPB003` (Sound Blaster 16
+  compatible) and `Root\*PNPB02F` (game port); nothing names 330h.
+- SB16.VXD writes mixer 80h = 02h and 81h = 22h, then sends E3h and waits
+  for the DSP copyright string, then probes for the optional Advanced Signal
+  Processor (03h, 04h F9h/FAh/FCh, 05h, 0Eh, 0Fh 83h/05h) and waits in ring
+  0 for each 0Fh reply. The model answered neither at first: the driver gave
+  up after 512 status polls without E3h's string, and without the 0Fh byte
+  Windows hung at the next restart (391 million reads of 22Eh). Both now
+  reply (`crates/devices/src/sb16.rs`, `audio.md` §SB16 8-bit output).
+- Playback: 41h 5622h (22,050 Hz, the file's rate: 22,050 Hz, mono, 8-bit,
+  6.12 s), C6h 00h (8-bit auto-init, unsigned mono), 8237A channel 1 mode
+  59h with a 2,752-byte buffer (page register 83h = FFh), and D0h/DAh to
+  stop. The
+  mixed output carries the sound twice: at logon (Windows plays the startup
+  sound itself) and under Sound Recorder, each 229,500 frames above -54 dBFS
+  over 5.76 s, peak 3,215 at the levels the driver sets (mixer 30h-33h E0h).
+- MPU-401: the wizard's detection writes FFh (reset) to 331h twice and polls
+  331h, reading FFh from the empty bus, as other detection modules probe the
+  same ports; it records no MIDI port, and SB16.VXD never touches 330h-331h.
+  An MPU-401 stub is not needed for the driver to bind or play.
+
+Device Manager's problem codes live only in the running configuration
+manager and are not read; the game port node's status in particular is
+unknown (port 201h reads FFh).
+
 ### Windows 95 findings (2026-11-25)
 
 **MEASURED**, Windows 95 OSR2 source and MS-DOS 7.1 boot floppy, CPU pin
