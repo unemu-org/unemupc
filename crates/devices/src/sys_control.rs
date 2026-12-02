@@ -8,24 +8,34 @@
 //! pin changes feed the audio observer; analogue filtering is not modelled.
 //! See `backlog/docs/design/audio.md` §PC speaker.
 //! See `backlog/docs/design/scheduler.md` §Device migration inventory.
+//! Generic ISA boards instead use an independent refresh timer; see
+//! `backlog/docs/design/machine-files.md` §Generic 386 ISA board.
 //!
 //! ## Coverage matrix
 //! Modelled:
 //! - Bits 0..3: stored gate, speaker-data and error-check controls.
 //! - Bit 0 drives the shared PIT's channel-2 GATE in Modes 0, 2 and 3.
-//! - Bits 4/5: refresh detect and OUT2 sampled at the virtual PIT access clock.
+//! - Bit 4: PIT1 refresh detect, or the generic board's independent timer.
+//! - Bit 5: OUT2 sampled at the virtual PIT access clock.
 //! - Bits 6/7: no parity or I/O-channel-check error is reported.
 //!
 //! Not modelled: speaker analogue filtering, DRAM transfers, error latching and NMIs.
-//! Without PIT wiring, refresh stays low and OUT2 stays at its idle high level.
+//! Without PIT wiring, PIT1 refresh stays low and OUT2 stays at its idle high level.
 //!
 //! Snapshots contain the control nibble and absolute trace clock. The shared
-//! PIT snapshot owns the refresh flip-flop, gate and counter phases; restoring
+//! PIT snapshot owns the AT refresh flip-flop, gate and counter phases; restoring
 //! either device never replays an edge or overwrites the other's saved state.
+//! The independent timer derives its phase from the saved absolute clock;
+//! its selection is board wiring, like the PIT connection, not snapshot state.
 
 use crate::pit8253::SharedPit8253;
 
+use device::clock::{ClockDomain, PIT};
 use device::{AccessDir, Device, DeviceError, NextEvent, TraceEvent, VClock};
+
+/// Intel 8254 datasheet, Mode 2: count 18 gives one refresh request per
+/// 18 input clocks, about 15.09 microseconds at the AT oscillator frequency.
+const CHIPSET_REFRESH: ClockDomain = PIT.divided_by(18);
 
 /// Stable device name reported by [`Device::name`].
 const NAME: &str = "sys-control";
@@ -63,13 +73,15 @@ const SNAPSHOT_LEN: usize = 1 + 1 + 8;
 ///
 /// Decodes the one port [`SYS_CONTROL_PORT`]. Writes store the low control
 /// nibble; reads return that nibble in the low bits plus status in the high bits,
-/// sampled from the PIT at the virtual access clock.
+/// sampled from the PIT or board refresh timer at the virtual access clock.
 #[derive(Default)]
 pub struct SysControl {
     /// The guest-written control nibble (bits 0..=3); high bits are always clear.
     control: u8,
-    /// Optional AT timer wiring; absent timers leave refresh low and OUT2 high.
+    /// Optional AT timer wiring; absent timers leave PIT1 refresh low and OUT2 high.
     pit: Option<SharedPit8253>,
+    /// Generic motherboard refresh timer, independent of PIT programming.
+    chipset_refresh: bool,
     /// Trace events observed since the last [`Device::take_trace`].
     trace: device::TraceBuffer,
     /// Virtual time of the most recent [`Device::tick`], stamped onto traces.
@@ -105,6 +117,22 @@ impl SysControl {
         self
     }
 
+    /// Select the generic ISA board's free-running refresh request timer.
+    ///
+    /// IBM Personal Computer AT Technical Reference, System Board, System
+    /// Timers and I/O Port B, ties refresh detect to counter 1; Intel 8254
+    /// datasheet, Mode 2, defines its usual count-18 request period. The
+    /// generic boards preserve that period with an independent timer so
+    /// firmware need not program counter 1. This is an emulator board policy,
+    /// not a model of a particular chipset. The first toggle is at 18 PIT
+    /// clocks after the virtual epoch; reads and PIT writes cannot move it.
+    /// OUT2 and the speaker still use the shared PIT.
+    #[must_use]
+    pub fn with_chipset_refresh(mut self) -> Self {
+        self.chipset_refresh = true;
+        self
+    }
+
     /// IBM Personal Computer AT Technical Reference, System Timers and
     /// System Board I/O, Port B: bit 4 toggles per refresh request; bit 5
     /// samples counter 2 OUT. Sampling itself never advances either phase.
@@ -113,6 +141,11 @@ impl SysControl {
             .pit
             .as_ref()
             .map_or((false, true), |pit| pit.status(self.now));
+        let refresh = if self.chipset_refresh {
+            CHIPSET_REFRESH.edges_at(self.now) & 1 != 0
+        } else {
+            refresh
+        };
         let value = (self.control & CONTROL_MASK)
             | if refresh { REFRESH_DETECT } else { 0 }
             | if out2 { TIMER2_OUT } else { 0 };
@@ -549,6 +582,76 @@ mod tests {
     #[test]
     fn reset_sys_control_then_pit_keeps_timer2_gate_low() {
         reset_pair_then_check_timer2_gate(false);
+    }
+
+    #[test]
+    fn chipset_refresh_uses_virtual_time_with_counter1_unprogrammed_or_reprogrammed() {
+        let pit = SharedPit8253::default();
+        let mut sys = MockBus::new(Box::new(
+            SysControl::new()
+                .with_pit(pit.clone())
+                .with_chipset_refresh(),
+        ));
+        let mut timer = MockBus::new(Box::new(pit));
+        for at in [0, 1, 17, 18, 19, 35, 36, 53, 54, 1_000_008] {
+            sys.device_mut().sync(VClock::from_pit(at));
+            for _ in 0..4 {
+                assert_eq!(
+                    sys.port_read(0x61, 1).unwrap() & 0x10 != 0,
+                    (at / 18) & 1 != 0,
+                    "unprogrammed counter 1, PIT clock {at}"
+                );
+            }
+        }
+        timer.device_mut().sync(VClock::from_pit(1_000_008));
+        // A different counter-1 period must not change the board timer's phase.
+        timer.port_write(0x43, 1, 0x74).unwrap();
+        timer.port_write(0x41, 1, 4).unwrap();
+        timer.port_write(0x41, 1, 0).unwrap();
+        sys.port_write(0x61, 1, 0xFF).unwrap();
+        for at in 1_000_008..1_000_080 {
+            sys.device_mut().sync(VClock::from_pit(at));
+            assert_eq!(
+                sys.port_read(0x61, 1).unwrap() & 0x1F,
+                0x0F | if (at / 18) & 1 != 0 { 0x10 } else { 0 },
+                "reprogrammed counter 1, PIT clock {at}"
+            );
+        }
+        assert_eq!(sys.device().next_event(sys.clock()), NextEvent::Dormant);
+    }
+
+    #[test]
+    fn chipset_refresh_restore_reset_and_sparse_sync_preserve_phase() {
+        let mut sys = MockBus::new(Box::new(SysControl::new().with_chipset_refresh()));
+        sys.device_mut().sync(VClock::from_pit(53));
+        let snapshot = sys.device().save();
+        sys.device_mut().sync(VClock::from_pit(54));
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0x10);
+        sys.device_mut().restore(&snapshot).unwrap();
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0);
+        sys.device_mut().sync(VClock::from_pit(54));
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0x10);
+        sys.device_mut().sync(VClock(u64::MAX));
+        let expected = if CHIPSET_REFRESH.edges_at(VClock(u64::MAX)) & 1 != 0 {
+            0x10
+        } else {
+            0
+        };
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, expected);
+        sys.device_mut().reset();
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0);
+        sys.device_mut().sync(VClock::from_pit(18));
+        assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0x10);
+    }
+
+    #[test]
+    fn at_refresh_stays_low_until_counter1_is_programmed() {
+        let pit = SharedPit8253::default();
+        let mut sys = MockBus::new(Box::new(SysControl::new().with_pit(pit)));
+        for at in [0, 18, 36, 54, 1_000_008] {
+            sys.device_mut().sync(VClock::from_pit(at));
+            assert_eq!(sys.port_read(0x61, 1).unwrap() & 0x10, 0);
+        }
     }
 
     #[test]

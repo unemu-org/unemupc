@@ -475,7 +475,14 @@ pub fn assemble_preverified(
                 Box::new(vga)
             }
             DeviceKind::Mda(_) => Box::new(MdaText::new()),
-            DeviceKind::SysControl(_) => Box::new(SysControl::new().with_pit(pit.clone())),
+            DeviceKind::SysControl(_) => {
+                let sys = SysControl::new().with_pit(pit.clone());
+                Box::new(if config.board.is_generic_isa() {
+                    sys.with_chipset_refresh()
+                } else {
+                    sys
+                })
+            }
             DeviceKind::Post(c) => Box::new(PostPort::with_port(c.port)),
             DeviceKind::SysCtrlPortA => Box::new(SysCtrlPortA::with_board_lines(
                 Rc::clone(&reset_signal),

@@ -4,7 +4,7 @@
 //! shadow.c qemu_prep_reset. See machine-files.md §Generic 386 ISA board.
 
 use super::*;
-use crate::{BoardModel, CpuChip, FpuChip, PortWindow, RamRegion};
+use crate::{AssemblyOptions, BoardModel, CpuChip, FpuChip, PortWindow, RamRegion};
 use cpu::{Cpu, CpuReg, DmaAccess};
 
 fn board() -> MachineConfig {
@@ -30,6 +30,104 @@ fn board() -> MachineConfig {
         RamRegion::new(0x100000, 15 << 20),
     ];
     config
+}
+
+fn refresh_board(model: BoardModel) -> MachineConfig {
+    let mut config = board();
+    config.board = model;
+    config.clock = model.default_clock();
+    (config.cpu.chip, config.cpu.fpu) = match model {
+        BoardModel::Generic386Isa => (CpuChip::I80386, FpuChip::None),
+        BoardModel::Generic486Isa => (CpuChip::I80486Dx, FpuChip::Integrated),
+        _ => unreachable!(),
+    };
+    config
+}
+
+#[test]
+fn generic_isa_refresh_toggles_at_count18_boundaries_without_pit1() {
+    for model in [BoardModel::Generic386Isa, BoardModel::Generic486Isa] {
+        let mut assembled = assemble_with_options(
+            &refresh_board(model),
+            AssemblyOptions {
+                allow_unlisted_firmware: true,
+            },
+        )
+        .unwrap();
+        let bus = assembled.machine.bus_mut();
+        for at in [0, 17, 18, 19, 35, 36, 53, 54, 1_000_008] {
+            bus.tick_due(device::VClock::from_pit(at));
+            for _ in 0..4 {
+                assert_eq!(
+                    bus.port_read(0x61, 1).unwrap() & 0x10 != 0,
+                    (at / 18) & 1 != 0,
+                    "{model:?}, PIT clock {at}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generic_isa_refresh_wait_completes_with_interrupts_disabled() {
+    // Project-owned reset program: CLI; save port 61h; spin until bit 4
+    // differs; set AX to BEEFh; HLT. No PIT counter is programmed.
+    let program = [
+        0xFA, 0xE4, 0x61, 0x88, 0xC4, 0xE4, 0x61, 0x30, 0xE0, 0xA8, 0x10, 0x74, 0xF8, 0xB8, 0xEF,
+        0xBE, 0xF4,
+    ];
+    for model in [BoardModel::Generic386Isa, BoardModel::Generic486Isa] {
+        let mut config = refresh_board(model);
+        let ImageSource::Inline(bytes) = &mut config.images[0].source else {
+            panic!("expected inline BIOS");
+        };
+        bytes[0x1FFF0..0x1FFF5].copy_from_slice(&[0xEA, 0, 0x10, 0, 0xF0]);
+        bytes[0x11000..0x11000 + program.len()].copy_from_slice(&program);
+        let mut assembled = assemble_with_options(
+            &config,
+            AssemblyOptions {
+                allow_unlisted_firmware: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            assembled.machine.run_bounded(Some(10_000)).unwrap(),
+            machine::RunOutcome::Halted,
+            "{model:?} must leave the refresh wait"
+        );
+        assert_eq!(assembled.machine.cpu().reg(CpuReg::Rax), 0xBEEF);
+        assert!(!assembled.machine.cpu().irq_ready());
+        assert!(assembled.machine.virtual_time() < 10_000);
+    }
+
+    let mut rom = vec![0xF4; 0x8000];
+    rom[..program.len()].copy_from_slice(&program);
+    rom[0x7FF0..0x7FF5].copy_from_slice(&[0xEA, 0, 0, 0, 0xF8]);
+    let config = crate::bios(rom, Some(vec![0; 1_474_560]));
+    assert_eq!(config.board, BoardModel::Ibm5170);
+    let mut assembled = assemble_with_options(
+        &config,
+        AssemblyOptions {
+            allow_unlisted_firmware: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        assembled.machine.run_bounded(Some(100)).unwrap(),
+        machine::RunOutcome::RetiredCapReached,
+        "5170 must keep waiting while counter 1 is unprogrammed"
+    );
+    assert!(!assembled.machine.cpu().irq_ready());
+    let bus = assembled.machine.bus_mut();
+    for (port, byte) in [(0x43, 0x74), (0x41, 18), (0x41, 0)] {
+        bus.port_write(port, 1, byte).unwrap();
+    }
+    assert_eq!(
+        assembled.machine.run_bounded(Some(10_000)).unwrap(),
+        machine::RunOutcome::Halted
+    );
+    assert_eq!(assembled.machine.cpu().reg(CpuReg::Rax), 0xBEEF);
+    assert!(!assembled.machine.cpu().irq_ready());
 }
 
 #[test]

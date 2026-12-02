@@ -314,6 +314,20 @@ These motherboard devices are required, with fixed resources. fw_cfg serves
 register-level `vga` card with the Listed SeaVGABIOS standard-VGA ROM. The shared 8042/92h A20 line retains OR arbitration; either
 source can enable A20. No selectable chipset or shadow-register model is added.
 
+Port 61h bit 4 uses a free-running board refresh timer, independent of PIT
+counter 1. Its state toggles every 18 PIT input clocks (about 15.09 microseconds),
+starting low at virtual time zero. Reads at the same virtual time return the
+same phase; counter-1 programming and port-61h writes do not restart it.
+This is the generic boards' emulator policy, not a claim to model a particular
+386/486 chipset. It preserves the period obtained by programming the AT's
+counter 1 in mode 2 with count 18 (IBM Personal Computer AT Technical Reference,
+System Board, System Timers and I/O Port B; Intel 8254 datasheet, Mode 2).
+The timer is derived from the exact board clock domain and absolute virtual
+time, including halted time, with no host clock. Snapshots recover its phase
+from the saved access clock. The IBM 5170 retains its counter-1-driven
+refresh flip-flop; bit 5, GATE2 and speaker output still use the PIT on all
+boards. DRAM refresh transfers are not modelled.
+
 Conventional RAM is 640 KiB. Extended RAM starts at 1 MiB, in 64 KiB
 steps, from zero through **261,120 KiB (255 MiB)**, for a 256 MiB total
 address extent. For 128 MiB total, set `extended_kib = 130048`; for 255 MiB
@@ -654,7 +668,8 @@ DX and integrated FPU. Changing only its CPU model selects the CPUID variant.
 Both use the `seabios-1.17.0-unemu5-isa` catalogue image and hash;
 its compatible-board list includes both generic ISA boards.
 
-The 486 shares the 386 board's 640 KiB conventional RAM, up to 255 MiB extended
+The 486 shares the 386 board's independent port-61h refresh timer,
+640 KiB conventional RAM, up to 255 MiB extended
 RAM in 64 KiB steps, 128-byte CMOS, OR-wired 8042/92h A20 sources, debug console,
 fw_cfg, writable C0000h–FFFFFh shadow and pristine high reset copy. Sparse
 backing reserves 4 GiB while committing only the mapped population. CPU-only

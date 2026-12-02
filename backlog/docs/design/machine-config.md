@@ -447,6 +447,13 @@ Map**, **Keyboard Controller**, and **Real-Time Clock/CMOS RAM Information**.
 | 9. `SysControl` | 61h control/status | Shares PIT state: refresh flip-flop from OUT1, OUT2 status, bit-0 GATE2; bit 1 AND OUT2 feeds the speaker audio source |
 | 10. `Post` | Diagnostic latch at 80h by default | Optional, relocatable diagnostic decode |
 
+On the generic 386/486 ISA boards, the assembler selects an independent
+refresh timer for `SysControl` bit 4: it toggles every 18 PIT input clocks
+from virtual time zero, regardless of counter-1 programming. This board
+policy leaves the IBM 5170's OUT1 flip-flop and all boards' counter-2/speaker
+wiring intact. See [machine files §Generic 386 ISA board](machine-files.md#generic-386-isa-board)
+for the timing contract and source references.
+
 The **IBM Personal Computer AT Technical Reference** (September 1985),
 System Board, **Direct Memory Access**, pp. 1-9–1-11, supplies the two-bank
 address/page wiring. The word bank uses local channel numbers 0–3 for system

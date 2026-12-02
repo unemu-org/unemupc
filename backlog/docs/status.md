@@ -1,5 +1,25 @@
 # Status
 
+## Generic ISA port 61h refresh timer (2026-12-02)
+
+The generic 386/486 ISA boards now toggle port 61h bit 4 every 18 PIT input
+clocks (about 15.09 microseconds) from absolute virtual time, independently
+of counter 1. Firmware that leaves counter 1 unprogrammed can therefore use
+refresh-bit delay loops with interrupts disabled. The IBM 5170 keeps its
+counter-1 OUT-driven refresh flip-flop; OUT2, GATE2 and speaker wiring are
+unchanged. This is a generic board policy, not a particular chipset model;
+see [machine files §Generic 386 ISA board](design/machine-files.md#generic-386-isa-board).
+
+Mock-bus regressions cover the virtual-time boundaries, sparse/repeated
+reads, PIT reprogramming, reset and snapshot restore. A project-owned reset
+program spins on bit 4 with CLI, reaches its success marker on both generic
+boards without PIT setup, and on the 5170 waits until counter 1 is programmed.
+Private MS-DOS 6.22 / Windows 3.1 media were not run here. The harness keeps
+its F5 clean-boot workaround pending a supervisor rerun; remove the
+`clean_boot` local and the `Stage::SystemTransfer` / `Starting MS-DOS` F5
+injection block in `crates/machine-file/tests/support/windows.rs` when that
+run confirms the startup path works. No firmware or CPU pin changes.
+
 ## Generic ISA boards accept up to 256 MiB RAM (2026-12-02)
 
 `generic-386-isa` and `generic-486-isa` now accept `extended_kib` through
