@@ -369,7 +369,7 @@ exact retired-instruction counts. The 286 constructors keep their existing
 flat backing and memory maps.
 
 [`machines/generic-386-seabios.toml`](../../../machines/generic-386-seabios.toml)
-uses 15 MiB of extended RAM and the `seabios-1.17.0-unemu5-isa` catalogue entry.
+uses 15 MiB of extended RAM and the `seabios-1.17.0-unemu6-isa` catalogue entry.
 At CPU pin `b7c10b6f` (x86jit), reset installs the core's
 `CpuState::i386_reset`: CS=F000h, hidden base FFFF0000h, EIP=FFF0h and
 EDX=0303h. Intel 80386 PRM §10.1 specifies DH=03h; DL=03h is the core's
@@ -417,18 +417,19 @@ a RAM marker and checking the 386 reset signature, CS hidden base, A20 source
 combinations and reset-storm report. No IBM 5170 reset wiring is changed.
 
 The firmware is built from `unemu-org/seabios`, pinned at release
-`v1.17.0-unemu5`, commit `af26c0657df76c20d61fe6d203bc973ebda4fd0f`: upstream rel-1.17.0 plus the
+`v1.17.0-unemu6`, commit `13dac8ec61fb16dc41cdc348d476ecf6639c4ff5`: upstream rel-1.17.0 plus the
 fork's documented 80386 compatibility fixes, its Bochs VBE mode fix, its
 serial-console receive fix, its SeaVGABIOS current-mode fix and its generic ISA
-shadow RAM lock. The initial fix replaces inline
+shadow RAM lock, extra-stack ownership guard and dedicated 512-byte resume
+stack. The initial fix replaces inline
 `BSWAP` in `__swab32` with 386-compatible C. The second fix probes the math
 coprocessor before reporting it in the BDA equipment word and enabling IRQ13.
 The fork is the source of truth;
 fixes go upstream (`upc-o0j.23`). The catalogue ID distinguishes this fix set
 from the former upstream fixture, while its ROM filename stays unchanged.
 All three SeaBIOS catalogue entries pin the verified release source archive
-`vendor/seabios/build/seabios-1.17.0-unemu5-src.tar` (SHA-256
-`bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf`).
+`vendor/seabios/build/seabios-1.17.0-unemu6-src.tar` (SHA-256
+`cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7`).
 It includes the rebuild recipe of all three ROMs. The maintainer once replaced
 the `v1.17.0-unemu1` release and tag under the same name to include both 80386
 fixes, before any external users existed. Release `v1.17.0-unemu2` changed
@@ -445,7 +446,17 @@ therefore `seavgabios-1.17.0-unemu4-stdvga` (was
 `seavgabios-1.17.0-unemu2-bochs`). Release `v1.17.0-unemu5` changes only
 the system BIOS, catalogued as `seabios-1.17.0-unemu5-isa`: it uses the
 generic ISA shadow RAM control to lock the ROM shadows after POST. Both
-SeaVGABIOS ROMs keep their bytes and IDs. ROM filenames stay unchanged.
+SeaVGABIOS ROMs keep their bytes and IDs. Release `v1.17.0-unemu6` changes
+the system BIOS to `seabios-1.17.0-unemu6-isa`: nested BIOS entries no longer
+reuse an extra stack owned by a suspended handler, and resume has its own
+512-byte stack. ROM filenames stay unchanged.
+
+The project-owned `tools/nesttest/nesttest.asm` is assembled by NASM at test
+time. On the generic 486 with FreeDOS it single-steps the BIOS timer handler
+and reenters INT 15h C0h or 86h on the BIOS stack, both in real mode and under
+JemmEx. A real-mode INT 19h case reboots from the owned stack and repeats the
+C0h check. Every case requires `NESTTEST-PASS`; the C0h real-mode case runs
+in the ordinary suite and the longer variants are ignored goldens.
 
 **MEASURED at CPU pin `b7c10b6f` (2026-11-24):** the shipped diskless
 machine completes POST within a 10,000,000-step bound. Port 402h reports
@@ -666,7 +677,7 @@ rejected. Other boards reject `"integrated"`.
 
 The shipped `machines/generic-486-seabios.toml` explicitly selects the early
 DX and integrated FPU. Changing only its CPU model selects the CPUID variant.
-Both use the `seabios-1.17.0-unemu5-isa` catalogue image and hash;
+Both use the `seabios-1.17.0-unemu6-isa` catalogue image and hash;
 its compatible-board list includes both generic ISA boards.
 
 The 486 shares the 386 board's independent port-61h refresh timer,

@@ -2,9 +2,9 @@
 step=10000 retired=7794
 > regs
 mode=protected32 bits=32 cpl=0 paging=false a20=true
-eax=000f7b0a ecx=00006c8e edx=00000000 ebx=00fb8ae0
-esp=00006f5c ebp=00007480 esi=000ee1b2 edi=00fb92d2
-eip=000f17f1 eflags=00000016
+eax=000f7a0a ecx=00006c8e edx=00000000 ebx=00fb8ae0
+esp=00006f5c ebp=00007480 esi=000ee0d2 edi=00fb92d2
+eip=000f1711 eflags=00000016
 cs=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
 ds=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
 es=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
@@ -12,12 +12,12 @@ ss=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
 fs=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
 gs=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
 cr0=00000011 cr2=00000000 cr3=00000000 cr4=unavailable
-gdtr base=000f8b40 limit=0037
-idtr base=000f8b7e limit=0000
+gdtr base=000f8aa0 limit=0037
+idtr base=000f8ade limit=0000
 ldtr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
 tr=0000 base=00000000 limit=00000000 attr=0000 unusable=false
 > gdt
-gdt base=000f8b40 limit=00000037 entries=7
+gdt base=000f8aa0 limit=00000037 entries=7
 selector=0000 type=reserved base=00000000 limit=00000000 dpl=0 present=false
 selector=0008 base=00000000 limit=ffffffff attr=c09b unusable=false
 selector=0010 base=00000000 limit=ffffffff attr=c093 unusable=false
@@ -31,11 +31,11 @@ physical=000f0000 page_bytes=0 rw=true user=true
 > xlat cs:0
 0008:00000000 linear=00000000 physical=00000000
 > u
-0008:000f17f1 linear=000f17f1 physical=000f17f1 bytes=f3a4 rep movsb [edi],[esi]
-0008:000f17f3 linear=000f17f3 physical=000f17f3 bytes=89d8 mov eax,ebx
-0008:000f17f5 linear=000f17f5 physical=000f17f5 bytes=2dc0d90e00 sub eax,0ed9c0h
-0008:000f17fa linear=000f17fa physical=000f17fa bytes=83c410 add esp,10h
-0008:000f17fd linear=000f17fd physical=000f17fd bytes=bae0c80e00 mov edx,0ec8e0h
-0008:000f1802 linear=000f1802 physical=000f1802 bytes=81fa84cd0e00 cmp edx,0ecd84h
-0008:000f1808 linear=000f1808 physical=000f1808 bytes=730b jae short 000f1815h
-0008:000f180a linear=000f180a physical=000f180a bytes=8b0a mov ecx,[edx]
+0008:000f1711 linear=000f1711 physical=000f1711 bytes=f3a4 rep movsb [edi],[esi]
+0008:000f1713 linear=000f1713 physical=000f1713 bytes=89d8 mov eax,ebx
+0008:000f1715 linear=000f1715 physical=000f1715 bytes=2de0d80e00 sub eax,0ed8e0h
+0008:000f171a linear=000f171a physical=000f171a bytes=83c410 add esp,10h
+0008:000f171d linear=000f171d physical=000f171d bytes=ba00c60e00 mov edx,0ec600h
+0008:000f1722 linear=000f1722 physical=000f1722 bytes=81faa4ca0e00 cmp edx,0ecaa4h
+0008:000f1728 linear=000f1728 physical=000f1728 bytes=730b jae short 000f1735h
+0008:000f172a linear=000f172a physical=000f172a bytes=8b0a mov ecx,[edx]

@@ -69,11 +69,11 @@ pub fn shipped_file_has_listed_pinned_firmware_and_assembles(chip: CpuChip) {
     );
     assert_eq!(config.cpu.chip, chip);
     let entry = config.board.firmware_catalogue()[0];
-    assert_eq!(entry.id, "seabios-1.17.0-unemu5-isa");
+    assert_eq!(entry.id, "seabios-1.17.0-unemu6-isa");
     assert_eq!(entry.status, FirmwareStatus::Listed);
     assert_eq!(
         entry.sha256,
-        "c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73"
+        "8a82992bdd89304511c05b8d1b80063aa8a1a379520d2b02e9cda7f47f803119"
     );
     let bios = &config.images[config.system_bios_image.unwrap()];
     assert_eq!(bios.base, 0xE0000);
@@ -900,9 +900,9 @@ pub fn seabios_int10_modes_have_golden_frames(chip: CpuChip) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_528_433
+            8_530_096
         } else {
-            11_102_622
+            11_104_092
         }
     );
     assert_eq!(
@@ -960,6 +960,12 @@ fn freedos_config(chip: CpuChip, ide: bool) -> Option<assembly::MachineConfig> {
     config.cpu.chip = chip;
     Some(config)
 }
+
+#[path = "nesttest.rs"]
+#[allow(dead_code)]
+mod nesttest;
+#[allow(unused_imports)]
+pub use nesttest::seabios_nested_interrupt;
 
 fn games_config(chip: CpuChip) -> Option<assembly::MachineConfig> {
     freedos_config(chip, true)?;
@@ -1461,17 +1467,17 @@ fn seabios_freedos_jemmex_v86_with(chip: CpuChip, differential: bool) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 if chip == CpuChip::I80386 {
-                    12_368_544
+                    12_467_725
                 } else {
-                    14_967_772
+                    14_968_535
                 }
             );
             assert_eq!(
                 text_sha256(&text),
                 if chip == CpuChip::I80386 {
-                    "120ce39049b51e042ffd6b2852ebef823b49a3086a7f879c23247c7415f20301"
-                } else {
                     "1b3ea4172bdde7491300c16397c21d574f47e9b0d08d92a4e688532f7f7127d2"
+                } else {
+                    "120ce39049b51e042ffd6b2852ebef823b49a3086a7f879c23247c7415f20301"
                 }
             );
             assert!(text.contains("V86-AFTER-LOAD"));
@@ -1748,10 +1754,10 @@ fn seabios_freedos_dos32a_with(chip: CpuChip, vcpi: bool, differential: bool) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 match (chip, vcpi) {
-                    (CpuChip::I80386, false) => 13_391_137,
+                    (CpuChip::I80386, false) => 13_491_137,
                     (CpuChip::I80386, true) => 14_567_171,
                     (_, false) => 15_991_184,
-                    (_, true) => 17_067_218,
+                    (_, true) => 17_167_218,
                 }
             );
             assert_eq!(
@@ -1785,10 +1791,10 @@ fn seabios_freedos_dos32a_with(chip: CpuChip, vcpi: bool, differential: bool) {
                     assert_eq!(
                         assembled.machine.cpu().retired(),
                         match (chip, vcpi) {
-                            (CpuChip::I80386, false) => 13_681_649,
-                            (CpuChip::I80386, true) => 14_857_683,
+                            (CpuChip::I80386, false) => 13_781_649,
+                            (CpuChip::I80386, true) => 14_857_858,
                             (_, false) => 16_581_696,
-                            (_, true) => 17_657_730,
+                            (_, true) => 17_757_730,
                         }
                     );
                     assert_eq!(

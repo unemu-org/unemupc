@@ -2,10 +2,10 @@
 
 [`fetch.sh`](fetch.sh) builds `bios-1.17.0-isa.bin` from
 [unemu-org/seabios](https://github.com/unemu-org/seabios), pinned at release
-**v1.17.0-unemu5**, commit
-`af26c0657df76c20d61fe6d203bc973ebda4fd0f`. The fork is the source of truth:
+**v1.17.0-unemu6**, commit
+`13dac8ec61fb16dc41cdc348d476ecf6639c4ff5`. The fork is the source of truth:
 upstream **rel-1.17.0** (`b52ca86e`) plus the documented fix set in
-[`README.unemu.md`](https://github.com/unemu-org/seabios/blob/af26c0657df76c20d61fe6d203bc973ebda4fd0f/README.unemu.md).
+[`README.unemu.md`](https://github.com/unemu-org/seabios/blob/13dac8ec61fb16dc41cdc348d476ecf6639c4ff5/README.unemu.md).
 Its initial code fix (`d98685dd`) replaces `__swab32`'s inline `bswapl` with
 C that compiles for `-march=i386`. BSWAP requires a 486, and upstream reaches
 it through fw_cfg, ATA and block commands. The second fix probes the math
@@ -47,7 +47,14 @@ control at 51Ch–51Fh and locks the option ROMs and F0000h–FFFFFh after
 POST. Reboot unlocks the shadow before restoring the pristine BIOS. Both
 SeaVGABIOS ROMs keep their `v1.17.0-unemu4` bytes and catalogue IDs.
 
-The catalogue identifies this image as `seabios-1.17.0-unemu5-isa`, separating
+Release `v1.17.0-unemu6` guards the BIOS extra stack while a suspended
+handler owns it. Nested interrupt entries stay on the caller's stack,
+`stack_hop_back` preserves a valid caller anchor, and resume uses its own
+512-byte stack. POST, INT 18h, INT 19h and resume reset the ownership state.
+This prevents a nested BIOS call from overwriting a DOS VM's suspended
+INT 08h handler under Windows 95. Both SeaVGABIOS ROMs remain unchanged.
+
+The catalogue identifies this image as `seabios-1.17.0-unemu6-isa`, separating
 its bytes and provenance from the original upstream fixture. The output
 filename and version suffix stay unchanged. The board is `generic-386-isa`
 (`machines/generic-386-seabios.toml`); existing 286 machines do not use it.
@@ -124,13 +131,13 @@ our fragment to `.config`, runs
 resolution, then runs `make`. Options hidden by disabled dependencies count
 as disabled.
 
-The script also writes `build/seabios-1.17.0-unemu5-src.tar`, exactly the
-2,867,200-byte source asset of release `v1.17.0-unemu5`. It archives the same
-commit with prefix `seabios-1.17.0-unemu5/` and checks
+The script also writes `build/seabios-1.17.0-unemu6-src.tar`, exactly the
+2,877,440-byte source asset of release `v1.17.0-unemu6`. It archives the same
+commit with prefix `seabios-1.17.0-unemu6/` and checks
 `SOURCE_ARCHIVE_SHA256` before installing it. This is the byte stream of:
 
 ```sh
-GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c tar.umask=0002 archive --format=tar --prefix=seabios-1.17.0-unemu5/ af26c065
+GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git -c core.autocrlf=false -c tar.umask=0002 archive --format=tar --prefix=seabios-1.17.0-unemu6/ 13dac8ec
 ```
 
 All three catalogue entries pin this archive: the catalogue pins, for each
@@ -179,10 +186,10 @@ pinned `src/Kconfig`. Unspecified settings take that revision's defaults.
 
 | Input / output | SHA-256 |
 |---|---|
-| Pinned commit's `git archive --format=tar` (umask 0002) | `f9514d80ecb63e88e636fdf7fcfdd5054bae1915d4b635d6be267dd036320224` |
-| `build/seabios-1.17.0-unemu5-src.tar` (release source asset) | `bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf` |
+| Pinned commit's `git archive --format=tar` (umask 0002) | `9de5cca6696360531edc2952bd08ab9f68553b92b25671ff4c2bbdee753b3b0c` |
+| `build/seabios-1.17.0-unemu6-src.tar` (release source asset) | `cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7` |
 | Our `config` fragment | `d1958e10e395c8eb00ea9e99ab1c6fe86cf1acb9a0480d0f7a1b551fa4fe8e2a` |
-| `bios-1.17.0-isa.bin` | `c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73` |
+| `bios-1.17.0-isa.bin` | `8a82992bdd89304511c05b8d1b80063aa8a1a379520d2b02e9cda7f47f803119` |
 
 **MEASURED on 2026-11-25:** the pinned recipe passed all source, configuration
 and output checks for the replacement release. It produced the 131,072-byte
@@ -204,8 +211,21 @@ SeaVGABIOS ROMs below; two clean builds of the fork's release recipe gave
 the same bytes.
 
 **MEASURED on 2026-12-02:** the installed `v1.17.0-unemu5` system BIOS
-and release source archive match the hashes above. Both SeaVGABIOS ROMs
+(`c26490bf…`) and release source archive (`bc467029…`) matched their
+then-current pins. Both SeaVGABIOS ROMs
 match their unchanged `v1.17.0-unemu4` hashes below.
+
+The table above pins the published `v1.17.0-unemu6` release. Its source
+archive is 2,877,440 bytes; its system BIOS is 131,072 bytes. Run the recipe
+to verify the installed fixtures against these pins.
+
+**MEASURED on 2026-12-03:** a cached ROM matching the published unemu6
+system-BIOS hash passes the generic 386/486 service, FreeDOS, JemmEx,
+DOS/32A, SB16/OPL3 and VBE goldens. All five NESTTEST cases pass: nested
+INT 15h C0h and 86h in real mode and under JemmEx, and INT 19h reboot in
+real mode. All five fail against unemu5. This verifies execution against
+the release bytes; the fetch recipe and source archive still require
+verification when the release fixtures are installed.
 
 **READ:** `scripts/buildversion.py:43–57,114–131` supports release tarballs
 through `.version`; `scripts/tarball.sh:23–38` packages it that way. The

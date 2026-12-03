@@ -5,6 +5,35 @@
 mod generic_isa;
 
 #[test]
+fn generic486_seabios_nesttest_c0_real() {
+    generic_isa::seabios_nested_interrupt("", false);
+}
+
+#[test]
+#[ignore = "long SeaBIOS nested RTC wait golden"]
+fn generic486_seabios_nesttest_86_real() {
+    generic_isa::seabios_nested_interrupt("W", false);
+}
+
+#[test]
+#[ignore = "long SeaBIOS nested call under JemmEx golden"]
+fn generic486_seabios_nesttest_c0_jemmex() {
+    generic_isa::seabios_nested_interrupt("", true);
+}
+
+#[test]
+#[ignore = "long SeaBIOS nested RTC wait under JemmEx golden"]
+fn generic486_seabios_nesttest_86_jemmex() {
+    generic_isa::seabios_nested_interrupt("W", true);
+}
+
+#[test]
+#[ignore = "long SeaBIOS INT 19h reboot from an owned stack golden"]
+fn generic486_seabios_nesttest_int19_real() {
+    generic_isa::seabios_nested_interrupt("R", false);
+}
+
+#[test]
 fn generic486_dx_shipped_file_has_listed_pinned_firmware_and_assembles() {
     generic_isa::shipped_file_has_listed_pinned_firmware_and_assembles(assembly::CpuChip::I80486Dx);
 }

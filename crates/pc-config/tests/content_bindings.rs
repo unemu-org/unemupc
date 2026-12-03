@@ -861,7 +861,7 @@ fn generic_boards_reject_reviewed_system_bios_in_video_slot() {
             .sha256();
         BindingItem::new(id, K::FirmwareRom, entry.size, digest).with_roles(vec![role.into()])
     };
-    let system = item("system", "seabios-1.17.0-unemu5-isa", "system-bios");
+    let system = item("system", "seabios-1.17.0-unemu6-isa", "system-bios");
     let video = item("adapter", "seavgabios-1.17.0-unemu4-stdvga", "video-bios");
     for (board, cpu) in [
         ("generic-386-isa", "80386dx"),
@@ -880,7 +880,7 @@ fn generic_boards_reject_reviewed_system_bios_in_video_slot() {
             BindingUse::new("video", "manifest", vec![video.clone()]),
         ];
         plan.resolve(&uses).unwrap();
-        uses[1].items[0] = item("adapter", "seabios-1.17.0-unemu5-isa", "video-bios");
+        uses[1].items[0] = item("adapter", "seabios-1.17.0-unemu6-isa", "video-bios");
         let error = plan.resolve(&uses).unwrap_err();
         assert!(
             error

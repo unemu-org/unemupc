@@ -210,7 +210,7 @@ const VGABIOS_0_8A_UNEMU_3_SOURCE_ARCHIVE: &str =
 const XTIDE_SOURCE_ARCHIVE: &str =
     "7bbd5de269f4e1d52ae30b52531fcda842709b9ae49166ac249f9b37187b91e8";
 const SEABIOS_SOURCE_ARCHIVE: &str =
-    "bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf";
+    "cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7";
 
 impl std::fmt::Display for FirmwareDistribution {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -466,11 +466,12 @@ impl FirmwareEntry {
 }
 
 /// SeaBIOS ISA build from the unemu 80386-compatible fork. SeaBIOS rel-1.17.0,
-/// POST shadow RAM and QEMU CMOS memory sizing; see firmware-and-machine-classes.md §3.6.
+/// POST shadow RAM, extra-stack ownership and a dedicated resume stack;
+/// see firmware-and-machine-classes.md §3.6.
 pub const SEABIOS_1_17_0_ISA: FirmwareEntry = FirmwareEntry {
-    id: "seabios-1.17.0-unemu5-isa",
+    id: "seabios-1.17.0-unemu6-isa",
     kind: FirmwareKind::SystemBios,
-    sha256: "c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73",
+    sha256: "8a82992bdd89304511c05b8d1b80063aa8a1a379520d2b02e9cda7f47f803119",
     size: 131072,
     base: FirmwareBase::TopOfFirstMib,
     scan_window: None,
@@ -484,7 +485,7 @@ pub const SEABIOS_1_17_0_ISA: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu5 af26c0657df76c20d61fe6d203bc973ebda4fd0f (rel-1.17.0 plus 80386 byte swap, coprocessor probe, serial console receive fix and generic ISA shadow RAM lock), ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu6 13dac8ec61fb16dc41cdc348d476ecf6639c4ff5 (rel-1.17.0 plus 80386 byte swap, coprocessor probe, serial console receive fix, generic ISA shadow RAM lock, extra stack ownership guard and dedicated 512-byte resume stack), ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -512,7 +513,7 @@ pub const SEAVGABIOS_1_17_0_STDVGA: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu5 af26c0657df76c20d61fe6d203bc973ebda4fd0f (current mode taken from the standard video mode byte when it disagrees with the saved mode; bytes unchanged since v1.17.0-unemu4), standard VGA ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu6 13dac8ec61fb16dc41cdc348d476ecf6639c4ff5 (current mode taken from the standard video mode byte when it disagrees with the saved mode; bytes unchanged since v1.17.0-unemu4), standard VGA ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -546,7 +547,7 @@ pub const SEAVGABIOS_1_17_0_BOCHS: FirmwareEntry = FirmwareEntry {
     distribution: FirmwareDistribution::Open {
         fetch: "vendor/seabios/fetch.sh",
         license: "LGPL-3.0-only",
-        provenance: "unemu-org/seabios v1.17.0-unemu5 af26c0657df76c20d61fe6d203bc973ebda4fd0f (planar 4 bpp VBE modes dropped; current mode taken from the standard video mode byte when it disagrees with the saved mode; bytes unchanged since v1.17.0-unemu4), Bochs VBE ISA configuration",
+        provenance: "unemu-org/seabios v1.17.0-unemu6 13dac8ec61fb16dc41cdc348d476ecf6639c4ff5 (planar 4 bpp VBE modes dropped; current mode taken from the standard video mode byte when it disagrees with the saved mode; bytes unchanged since v1.17.0-unemu4), Bochs VBE ISA configuration",
         source_archive_sha256: Some(SEABIOS_SOURCE_ARCHIVE),
     },
     parts: &[],
@@ -2518,12 +2519,12 @@ mod tests {
             };
             assert_eq!(
                 source_archive_sha256,
-                Some("bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf"),
+                Some("cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7"),
                 "{}",
                 entry.id
             );
-            assert!(provenance.contains("v1.17.0-unemu5"));
-            assert!(provenance.contains("af26c0657df76c20d61fe6d203bc973ebda4fd0f"));
+            assert!(provenance.contains("v1.17.0-unemu6"));
+            assert!(provenance.contains("13dac8ec61fb16dc41cdc348d476ecf6639c4ff5"));
         }
     }
 

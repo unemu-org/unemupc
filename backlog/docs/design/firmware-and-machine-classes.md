@@ -501,9 +501,9 @@ built and ran nothing. Prebuilt-image measurements are recorded in Sources.
 Machine/core availability below is the spike's source assessment at x86jit
 pin `8979fc9`, not a SeaBIOS boot result.
 
-**Firmware source (2026-11-25).** The shipped build now pins the source of
+**Firmware source (2026-12-03).** The shipped build now pins the source of
 truth, [unemu-org/seabios](https://github.com/unemu-org/seabios), at release
-`v1.17.0-unemu5`, commit `af26c0657df76c20d61fe6d203bc973ebda4fd0f`: upstream rel-1.17.0 plus the
+`v1.17.0-unemu6`, commit `13dac8ec61fb16dc41cdc348d476ecf6639c4ff5`: upstream rel-1.17.0 plus the
 fix set in the fork's `README.unemu.md`. The initial code fix replaces
 `__swab32`'s inline `bswapl` with C compiled for the 80386 (`byteorder.h:15–20`).
 Upstream's inline instruction requires a 486 despite `-march=i386`; the
@@ -528,7 +528,12 @@ was drawn as the desktop's VBE mode into the desktop's framebuffer
 (user-media.md, stage 5). Both SeaVGABIOS ROMs change; the system BIOS
 bytes do not. Release `v1.17.0-unemu5` adds the generic ISA shadow RAM
 lock described below: only the system BIOS changes, and both SeaVGABIOS
-ROMs keep their bytes and IDs. The old fixture shut down
+ROMs keep their bytes and IDs. Release `v1.17.0-unemu6` additionally guards
+the extra stack while a suspended handler owns it: nested interrupt entries
+use the caller's stack, `stack_hop_back` retains a valid caller anchor, and
+resume uses a dedicated 512-byte stack. POST, INT 18h, INT 19h and resume
+reset the ownership state. This prevents a nested BIOS call from overwriting
+a Windows 95 DOS VM's suspended INT 08h handler. The old fixture shut down
 on #UD at `0008:000F510B`, after 3,582 retired instructions. Fixes belong in
 the fork and go upstream (`upc-o0j.23`), rather than in CPU or board workarounds.
 Source citations below retain the spike's upstream revision unless marked fork.
@@ -676,9 +681,9 @@ exports the cached commit without changing its checkout, and fixes `.version` pl
 wrong image size, then a non-fixed build version, then an upstream dirty-build
 hostname suffix, before checking output SHA-256.
 
-| Fixture | Build state (2026-11-24) | Catalogue / board |
+| Fixture | Build state | Catalogue / board |
 |---|---|---|
-| `vendor/seabios/bios-1.17.0-isa.bin` | Built from the fork; two independent builds matched by `cmp` (MEASURED); output SHA-256 pinned in the fixture | `seabios-1.17.0-unemu5-isa`, Listed, on both generic ISA boards; earlier firmware passed diskless POST, INT 15h memory queries and keyboard reset/resume at `b7c10b6f` |
+| `vendor/seabios/bios-1.17.0-isa.bin` | Output SHA-256 pinned; a cached unemu6 ROM matching it passes the generic ISA goldens (MEASURED, 2026-12-03); earlier fork builds reproduced independently | `seabios-1.17.0-unemu6-isa`, Listed, on both generic ISA boards; earlier firmware passed diskless POST, INT 15h memory queries and keyboard reset/resume at `b7c10b6f` |
 
 The board and catalogue entry assemble and run diskless POST to the boot
 failure message; the FreeDOS profiles below additionally qualify floppy boot.
@@ -728,16 +733,17 @@ IRQ5, and verify completion and EOI without changing firmware or its catalogue
 status. See [the machine-file sound contract](machine-files.md#freedos-floppy-and-ide-profiles)
 and [the optional local DOOM sound probe](../user-media.md#sound-variant).
 
-**Implemented catalogue entry.** `seabios-1.17.0-unemu5-isa` is **Listed**, not
+**Implemented catalogue entry.** `seabios-1.17.0-unemu6-isa` is **Listed**, not
 Tested: a 131,072-byte system BIOS at E0000h, SHA-256
-`c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73`.
+`8a82992bdd89304511c05b8d1b80063aa8a1a379520d2b02e9cda7f47f803119`.
 It is open firmware (LGPL-3.0-only), built by `vendor/seabios/fetch.sh`
-from release `v1.17.0-unemu5`, fork commit
-`af26c0657df76c20d61fe6d203bc973ebda4fd0f`. It replaces
-`seabios-1.17.0-unemu3-isa` (`c9380590…`, unchanged in `v1.17.0-unemu4`)
-with the generic ISA shadow RAM lock. The system BIOS and both
+from release `v1.17.0-unemu6`, fork commit
+`13dac8ec61fb16dc41cdc348d476ecf6639c4ff5`. It replaces
+`seabios-1.17.0-unemu5-isa` (`c26490bf…`) with the extra-stack ownership
+guard and dedicated resume stack, retaining the generic ISA shadow RAM lock.
+The system BIOS and both
 SeaVGABIOS entries pin the release source archive, SHA-256
-`bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf`,
+`cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7`,
 which includes the rebuild recipe of all three ROMs and documentation as
 well as the fixes. ROM filenames stay unchanged.
 The catalogue declares an 80386 minimum, AT keyboard/PICs and 128-byte CMOS. It belongs to both
@@ -927,7 +933,7 @@ records existing components, not demonstrated SeaBIOS compatibility.
 | Big real mode after `transition16big` | `romlayout.S:87–117`; `stacks.c:291` | Missing: fixed real-mode limit (`lift/mod.rs:4962`) | R2: `xj-srh.4 (x86jit)` acceptance |
 | Fixed EFLAGS.ID, CPUID #UD | `x86.c:10–23` | Missing: CPUID lifted in every mode (`lift/mod.rs:2371`) | R3: `xj-srh.17 (x86jit)` |
 | Triple-fault CPU reset, port 92h bit 0 | `misc.c:134–145`; `resume.c:141` | 92h device reset on Bare uses existing warm-restart path (documented edge/readback; pulse timing ASSUMED); triple-fault reset pending | `upc-o0j.14`; `xj-srh.6 (x86jit)` |
-| Writable C0000h–FFFFFh during POST, then protected ROM shadows | `post.c:290–299`; fork `src/fw/shadow.c`, `make_bios_writable()` / `make_bios_readonly()`; `optionroms.c:467` | Implemented on both generic ISA boards; pinned `v1.17.0-unemu5` locks the option ROMs and F0000h–FFFFFh after POST through 51Ch–51Fh; IBM 5170 unchanged | `upc-o0j.12`; `upc-hde.11` |
+| Writable C0000h–FFFFFh during POST, then protected ROM shadows | `post.c:290–299`; fork `src/fw/shadow.c`, `make_bios_writable()` / `make_bios_readonly()`; `optionroms.c:467` | Implemented on both generic ISA boards; pinned `v1.17.0-unemu6` locks the option ROMs and F0000h–FFFFFh after POST through 51Ch–51Fh; IBM 5170 unchanged | `upc-o0j.12`; `upc-hde.11` |
 | BIOS copy at FFFE0000h–FFFFFFFFh | `shadow.c:22,169–196` | Separate read-only copy implemented; CPU reset fetch still blocked | `upc-o0j.12`; `xj-srh.12 (x86jit)` |
 | At least ~1.25 MiB contiguous RAM | `malloc.c:413–456` | Partial | `upc-o0j.6` |
 | CMOS 30h/31h, 34h/35h, 5Bh–5Dh | `paravirt.c:240–254,588` | Partial: `cmos-qemu-layout` capability exists; enabled by the SeaBIOS entry with the board. Full derivation and a Rust-configured 128-byte DS12887-compatible RTC exist on Bare rigs; validation requires `rtc-cmos-128`, preventing high RAM fields from aliasing type-47 geometry | `upc-o0j.11`; `upc-o0j.6` |

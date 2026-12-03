@@ -84,8 +84,8 @@ fn seabios_boots_project_el_torito_iso() {
     );
     assert!(outcome.is_ok(), "{outcome:?}");
     assert!(debug.contains("UNEMU EL TORITO BOOT OK\n"), "{debug}");
-    assert_eq!(rig.machine.cpu().retired(), 10_798_316);
-    assert_eq!(rig.machine.virtual_time(), 10_885_896);
+    assert_eq!(rig.machine.cpu().retired(), 10_799_471);
+    assert_eq!(rig.machine.virtual_time(), 10_887_051);
 }
 
 #[test]

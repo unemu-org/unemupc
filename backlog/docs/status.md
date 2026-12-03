@@ -101,6 +101,22 @@ current-play address preserves audio playback; read-error snapshots restore. Tes
 commercial SafeDisc/LaserLock compatibility is unverified. DPM remains deferred. See
 [machine configuration § ATAPI CD-ROM](design/machine-config.md#atapi-cd-rom).
 
+## SeaBIOS fork v1.17.0-unemu6: nested interrupt stack ownership (2026-12-03)
+
+The SeaBIOS machine files and catalogue pin `v1.17.0-unemu6`, commit
+`13dac8ec61fb16dc41cdc348d476ecf6639c4ff5`, as `seabios-1.17.0-unemu6-isa`
+(SHA-256 `8a82992bdd89304511c05b8d1b80063aa8a1a379520d2b02e9cda7f47f803119`).
+An extra-stack ownership guard keeps nested BIOS entries on the caller's
+stack while a suspended handler owns the BIOS stack. Resume has its own
+512-byte stack; POST, INT 18h, INT 19h and resume reset ownership. This fixes
+the overwrite of a Windows 95 DOS VM's INT 08h handler suspended at a trapped
+port read (#GP F000:D07C). Both SeaVGABIOS ROMs retain their unemu4 bytes and
+IDs. All three entries pin source archive
+`cc261051f5d03b55b18f0b24397cbed830c2e6d03f241e0656446d033d776bc7`.
+The NESTTEST goldens cover C0h/86h nested calls in real mode and under JemmEx,
+plus INT 19h reboot in real mode. See [the fixture recipe](../../vendor/seabios/README.md)
+and [machine-file qualification](design/machine-files.md#generic-386-isa-board).
+
 ## SeaBIOS fork v1.17.0-unemu5: generic ISA ROM shadows lock after POST (2026-12-02)
 
 The shipped SeaBIOS machine files and firmware catalogue now pin release `v1.17.0-unemu5`, commit `af26c0657df76c20d61fe6d203bc973ebda4fd0f`, as `seabios-1.17.0-unemu5-isa` (SHA-256 `c26490bfb3d4307c2308b6e414b531db2879b2acc06c1451a5176261efcd2e73`). Its only firmware change is the fallback to the generic ISA boards' shadow RAM control at 51Ch–51Fh: POST protects the option-ROM shadows and F0000h–FFFFFh, and reboot unlocks them before restoring the pristine BIOS. This prevents guest writes from damaging SeaVGABIOS. The i440FX/Q35 PAM paths are unchanged. Both SeaVGABIOS ROMs keep their `v1.17.0-unemu4` bytes and catalogue IDs; all three entries pin release source archive `bc467029ba39c54300b1f6a8e98a6ba8dbeb241a7e311554fd6b32fb90809adf`. JemmEx now reports system memory only in the unlocked 16 KiB granule (`ec00-efff`), instead of treating `c000-ffff` as writable RAM; the option-ROM and system-BIOS shadows are protected after POST. See [firmware design §3.6](design/firmware-and-machine-classes.md#36-phase-b-firmware-requirements-seabios-on-generic-386-isa) and [the fixture recipe](../../vendor/seabios/README.md).
