@@ -656,5 +656,133 @@
       "seeds": ["machine-file", "pc-config", "unemu-pc-core"],
       "tier": "goldens"
     }
+  },
+  {
+    "name": "a crate manifest selects the boundary check",
+    "changed": [
+      "crates/pc-core/Cargo.toml"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "a workspace manifest selects the boundary check",
+    "changed": [
+      "Cargo.toml"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "the lock file selects the boundary check",
+    "changed": [
+      "Cargo.lock"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "a pure Rust change skips the boundary check",
+    "changed": [
+      "crates/pc-core/src/core.rs"
+    ],
+    "expect": {
+      "boundaries": false,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "boundary shell changes select its check and self-test",
+    "changed": [
+      "scripts/crate-boundaries.sh"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": true
+    }
+  },
+  {
+    "name": "boundary source scanner changes select its check and self-test",
+    "changed": [
+      "scripts/crate-boundaries.py"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": true
+    }
+  },
+  {
+    "name": "boundary allow list changes select its check and self-test",
+    "changed": [
+      "scripts/crate-boundaries.allow"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": true
+    }
+  },
+  {
+    "name": "boundary external list changes select its check and self-test",
+    "changed": [
+      "scripts/crate-boundaries.external"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": true
+    }
+  },
+  {
+    "name": "boundary fixture changes select its check and self-test",
+    "changed": [
+      "scripts/crate-boundaries-fixtures/resolved/pass-one-copy.json"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": true
+    }
+  },
+  {
+    "name": "documentation changes skip the boundary check",
+    "changed": [
+      "backlog/docs/commands.md"
+    ],
+    "expect": {
+      "boundaries": false,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "full mode selects the boundary check",
+    "changed": [
+      "tools/new-tool.py"
+    ],
+    "expect": {
+      "boundaries": true,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "no changes skip the boundary check",
+    "changed": [],
+    "expect": {
+      "boundaries": false,
+      "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "an explicit full run selects the boundary check without changed files",
+    "changed": [],
+    "all": true,
+    "expect": {
+      "mode": "full",
+      "boundaries": true,
+      "boundaries_self_test": false
+    }
   }
 ]

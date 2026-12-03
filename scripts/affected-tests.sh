@@ -111,6 +111,8 @@ def full_files: "^(Cargo[.]toml|Cargo[.]lock|flake[.]nix|flake[.]lock|rust-toolc
 def docs_files: "^(backlog/.*|[^/]+[.]md|[.]agents/.*|[.]claude/.*|[.]serena/.*|LICENSE.*|LICENSES/.*|[.]markdownlint.*|[.]prettier.*|vendor/.+[.]md)$";
 def config_files: "^([.]github/.*|[.]forgejo/.*|[.]beads/.*|[.]pre-commit-config[.]yaml|[.]gitignore|[.]envrc)$";
 def runner_self: "^scripts/(affected-tests[.]sh|bead-gate[.]sh|testdata/affected-tests/.*)$";
+def boundary_scripts: "^scripts/crate-boundaries([.].*|-fixtures/.*)$";
+def boundary_inputs: "(^|/)Cargo[.]toml$|^Cargo[.]lock$";
 
 def has($x): any(.[]; . == $x);
 def ident: gsub("-"; "_");
@@ -217,6 +219,8 @@ else
     release_devices: ($affected | has("devices") and ($mode == "crates" or $mode == "full")),
     cli: ($affected | has("unemupc") and ($mode == "crates" or $mode == "full")),
     deny: ($files | any(.deny)),
+    boundaries: ($full or ($changed | any(test(boundary_inputs) or test(boundary_scripts)))),
+    boundaries_self_test: ($changed | any(test(boundary_scripts))),
     docs: [$files[] | select(.class == "docs") | .path],
     shell: [$changed[] | select(test("[.]sh$"))],
     self_test: ($changed | any(test(runner_self))),
@@ -340,6 +344,8 @@ print_plan_text() {
       "workspace scan tests: \(.scan_tests | list)",
       "release-profile devices tests: \(if .release_devices then "yes" else "no" end)"
      else empty end),
+    "crate boundaries: \(if .boundaries then "check" else "skip" end)"
+      + (if .boundaries_self_test then " and self-test" else "" end),
     "dependency policy (cargo deny): \(if .deny then "yes" else "no" end)",
     (if .mode != "none" then "checks: publication guard"
       + (if (.docs | length) > 0 then ", whitespace of the changed documentation" else "" end)
@@ -357,7 +363,9 @@ print_plan_vars() {
     "release_devices=\(if .release_devices then 1 else 0 end)",
     "cli=\(if .cli then 1 else 0 end)", "deny=\(if .deny then 1 else 0 end)",
     "docs=\(.docs | join(" "))", "shell=\(.shell | join(" "))",
-    "self_test=\(if .self_test then 1 else 0 end)"
+    "self_test=\(if .self_test then 1 else 0 end)",
+    "boundaries=\(if .boundaries then 1 else 0 end)",
+    "boundaries_self_test=\(if .boundaries_self_test then 1 else 0 end)"
   '
 }
 
@@ -371,6 +379,18 @@ failed_tests() {
     sed -nE 's/^test (.*) \.\.\. FAILED$/\1/p' "$2"
   fi | sort -u
 }
+
+# The boundary script invokes cargo directly; keep the caller's wrapper and
+# offline policy even in the Bash subprocesses it starts.
+check_boundaries() (
+  cargo() {
+    local cmd
+    read -r -a cmd <<< "${AFFECTED_CARGO:-cargo}"
+    command "${cmd[@]}" --offline "$@"
+  }
+  export -f cargo
+  bash scripts/crate-boundaries.sh "$@"
+)
 
 # ---------------------------------------------------------------- self-test
 
@@ -456,7 +476,8 @@ run_self_test() {
     # brings its own.
     got=$(plan "$data/metadata.json" "$tmp/changed" \
       "$(jq -c --slurpfile snapshot "$data/ignored.json" ".[$i].ignored // \$snapshot[0]" "$data/scenarios.json")" \
-      "$(jq -r ".[$i].tier // \"auto\"" "$data/scenarios.json")" false \
+      "$(jq -r ".[$i].tier // \"auto\"" "$data/scenarios.json")" \
+      "$(jq -r ".[$i].all // false" "$data/scenarios.json")" \
       "$(jq -r ".[$i].patch // \"\"" "$data/scenarios.json")")
     expect=$(jq -c ".[$i].expect" "$data/scenarios.json")
     # Compare only the fields the scenario names.
@@ -521,6 +542,24 @@ run_self_test() {
     echo "FAIL failed tests by name"
     echo "    expected: $expect"
     echo "    got:      $got"
+    failures=$((failures + 1))
+  fi
+
+  # A failing wrapper must be used by the guard subprocess and fail the
+  # check, rather than silently falling back to an unwrapped cargo.
+  cat > "$tmp/cargo-probe" <<'PROBE'
+printf '%s\n' "$@" > "$BOUNDARY_CARGO_LOG"
+exit 37
+PROBE
+  local status=0
+  BOUNDARY_CARGO_LOG="$tmp/boundary-cargo.log" AFFECTED_CARGO="bash $tmp/cargo-probe" \
+    check_boundaries > "$tmp/boundary-output.log" 2>&1 || status=$?
+  got=$(cat "$tmp/boundary-cargo.log" 2>/dev/null || true)
+  expect=$'--offline\nmetadata\n--format-version\n1\n--no-deps'
+  if [[ $status -eq 37 && $got == "$expect" ]]; then
+    echo "ok   boundary check uses the cargo wrapper offline and propagates failure"
+  else
+    echo "FAIL boundary check cargo wrapper (status $status, arguments: $got)"
     failures=$((failures + 1))
   fi
 
@@ -726,6 +765,14 @@ check_whitespace() {
 
 # Checks that need no build, for every change.
 if (( guard )); then step guard none bash scripts/publication-guard.sh; fi
+# --no-guard delegates only publication to bead-gate; boundaries still belong
+# here so the gate and a direct runner invocation enforce the same plan.
+if [[ $(field .boundaries_self_test) == true ]]; then
+  step crate-boundaries-self-test none check_boundaries --self-test
+fi
+if [[ $(field .boundaries) == true ]]; then
+  step crate-boundaries none check_boundaries
+fi
 docs=()
 while IFS= read -r path; do [[ -n $path ]] && docs+=("$path"); done < <(field '.docs[]')
 if (( ${#docs[@]} )); then step whitespace none check_whitespace "${docs[@]}"; fi

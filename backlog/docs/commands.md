@@ -454,7 +454,13 @@ workspace with the goldens. Every run starts with the checks that need no
 build: the publication guard (unless `--no-guard`), `git diff --check` of the
 changed documentation (untracked files included), `bash -n` of every changed
 shell script (`scripts/`, `vendor/*/fetch.sh` and `build.sh`) and, when the
-runner or its fixtures changed, its self-test. Documentation, script,
+runner or its fixtures changed, its self-test. Any `Cargo.toml` (including
+package metadata), `Cargo.lock`, boundary script, allow/external list or boundary
+fixture change also runs `scripts/crate-boundaries.sh`; full mode always runs
+it. Boundary script, list and fixture changes also run its `--self-test`.
+The plan shows both selections. The check reads Cargo metadata through
+`AFFECTED_CARGO`, offline, without building. `--no-guard` skips only publication,
+so the bead gate retains the boundary check. Documentation, script,
 repository and tracker configuration (`.github/`, `.beads/`) changes run only
 these. A Rust change anywhere under `crates/` also runs pc-config's
 `platform_ids`, which reads the core crates' sources, and an affected `devices`
