@@ -207,6 +207,7 @@ fn diskless_post(path: &Path, engine: CpuEngine) -> (Observed, u64) {
         Some(cranelift()),
     )
     .unwrap();
+    assembled.machine.set_jit_tier_up_background(false);
     assert_eq!(assembled.machine.cpu().engine(), engine);
     // SeaBIOS reaches "No bootable device." and halts within 24M steps at
     // the board's 33 MHz rate; 2M-step checkpoints split POST, the 32-bit
@@ -371,6 +372,7 @@ fn summing_loop(jit: Option<JitBackendFactory>) -> X86JitCpu {
 /// Run in fixed slices to the halt, recording what each slice completed,
 /// the retired count and the registers after it.
 fn slices(mut cpu: X86JitCpu) -> (Vec<(u64, u64, u64, u64)>, u64) {
+    cpu.set_tier_up_background(false);
     let mut seen = Vec::new();
     loop {
         let run = cpu.run_steps(4099, StepRunOptions::default()).unwrap();

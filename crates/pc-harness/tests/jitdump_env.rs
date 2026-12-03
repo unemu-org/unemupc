@@ -61,6 +61,7 @@ fn profile_child() {
             })),
         )
         .unwrap();
+        rig.machine.set_jit_tier_up_background(false);
         assert_eq!(
             rig.machine.run_bounded(Some(1_000_000)).unwrap(),
             machine::RunOutcome::RetiredCapReached

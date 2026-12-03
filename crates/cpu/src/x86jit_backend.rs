@@ -148,6 +148,16 @@ pub struct MemoryBackingStats {
 }
 
 impl X86JitCpu {
+    /// Measurement/test control for when hot blocks compile. Select before
+    /// execution: disabling background tier-up compiles on the vCPU at the
+    /// hotness threshold, so compiled evidence before a guest event does not
+    /// depend on host worker scheduling. Guest results and virtual time are
+    /// unchanged. This overrides the construction-time environment hook for
+    /// this CPU only; production runs normally keep background tier-up enabled.
+    pub fn set_tier_up_background(&mut self, enabled: bool) {
+        self.vm.set_tier_up_background(enabled);
+    }
+
     /// Diagnostic A/B switch; leave enabled in production. Disabling retains
     /// all single-access serving and changes only string chunk offers.
     pub fn set_string_io_enabled(&self, enabled: bool) {
@@ -4031,6 +4041,66 @@ mod i486_tests {
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+
+    #[test]
+    fn synchronous_tier_up_reaches_the_threshold_without_affecting_another_cpu() {
+        use std::sync::{
+            atomic::{AtomicU64, Ordering},
+            Arc,
+        };
+        use x86jit_core::{Backend, CachedBlock, CompiledPtr, GuestUnit, IrBlock, MemConsistency};
+
+        struct CompileProbe(Arc<AtomicU64>);
+
+        impl Backend for CompileProbe {
+            fn materialize(
+                &self,
+                ir: &IrBlock,
+                _: MemConsistency,
+                _: Option<(u64, u64)>,
+                _: u64,
+            ) -> CachedBlock {
+                CachedBlock::Interpreted(Arc::new(ir.clone()))
+            }
+
+            fn compiles_machine(&self) -> bool {
+                true
+            }
+
+            fn materialize_machine(
+                &self,
+                _: &IrBlock,
+                _: MemConsistency,
+                _: u64,
+                _: GuestUnit,
+            ) -> Option<CompiledPtr> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+
+        let rig = || {
+            let calls = Arc::new(AtomicU64::new(0));
+            let mut cpu = X86JitCpu::new_i386_bare(0, 0x1000, RealSegments::flat(0)).unwrap();
+            cpu.vm.backend = Box::new(CompileProbe(Arc::clone(&calls)));
+            cpu.vm.set_tier_up_after(Some(JIT_TIER_UP_AFTER));
+            cpu.set_tier_up_background(true);
+            cpu.map_ram(0, 0x2000).unwrap();
+            cpu.write_mem(0x1000, &[0xEB, 0xFE]).unwrap();
+            (cpu, calls)
+        };
+        let (mut foreground, foreground_calls) = rig();
+        let (mut background, background_calls) = rig();
+        foreground.set_tier_up_background(false);
+        for cpu in [&mut foreground, &mut background] {
+            cpu.run_steps(1000, StepRunOptions::default()).unwrap();
+            assert_eq!(cpu.retired(), 1000);
+        }
+        // The probe declines background work, so only a synchronous threshold
+        // can call materialization, independently of host scheduling.
+        assert_eq!(foreground_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(background_calls.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn sync_tier_up_env_selects_synchronous_compilation_only_for_one() {

@@ -133,6 +133,7 @@ fn large_ram_campaign(differential: bool) {
                         Some(JitBackendFactory(|| Box::new(pc_harness::jit_backend()))),
                     )
                     .unwrap();
+                    assembled.machine.set_jit_tier_up_background(false);
                     assert_eq!(
                         assembled.machine.run_bounded(Some(2_000_000)).unwrap(),
                         machine::RunOutcome::Halted

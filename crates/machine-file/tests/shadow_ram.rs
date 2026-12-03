@@ -382,6 +382,7 @@ fn stores_warmed_up_before_the_lock_are_dropped_after_it() {
     let warm_count = ((CALLS * 100) % 256) as u8;
     for engine in ENGINES {
         let mut assembled = machine(&temp, &rom, engine);
+        assembled.machine.set_jit_tier_up_background(false);
         let mut slices = 0;
         while assembled.machine.bus_mut().port_read(0x80, 1).unwrap() != 0x11 {
             let cap = assembled.machine.virtual_time() + 100_000;

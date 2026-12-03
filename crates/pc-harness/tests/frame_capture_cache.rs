@@ -40,7 +40,7 @@ fn raster_pc_with_engine(
     if engine == assembly::CpuEngine::Jit {
         config.cpu.chip = assembly::CpuChip::I80386;
     }
-    let assembled = assembly::assemble_mounted_with_jit(
+    let mut assembled = assembly::assemble_mounted_with_jit(
         &config,
         &assembly::ObservationPolicy {
             routes: vec![assembly::ObservationRequest {
@@ -62,6 +62,7 @@ fn raster_pc_with_engine(
         })),
     )
     .unwrap();
+    assembled.machine.set_jit_tier_up_background(false);
     let mut machine = PcMachine::from_assembled(&config, assembled).unwrap();
     let bus = machine.assembled_mut_for_test().machine.bus_mut();
     bus.port_write(0x3c2, 1, 0x63).unwrap();

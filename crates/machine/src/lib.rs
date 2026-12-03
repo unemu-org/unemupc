@@ -1788,6 +1788,14 @@ fn forward_irq_levels(
     }
 }
 
+impl Machine<cpu::X86JitCpu> {
+    /// Measurement/test control for compiled evidence before a guest event.
+    /// Select before execution; see [`cpu::X86JitCpu::set_tier_up_background`].
+    pub fn set_jit_tier_up_background(&mut self, enabled: bool) {
+        self.cpu.set_tier_up_background(enabled);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

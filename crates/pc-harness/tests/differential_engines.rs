@@ -89,6 +89,9 @@ fn smc(mode: u8) {
         provides: vec![],
     });
     let mut warm = differential::Prepared::assemble(&config, assembly::CpuEngine::Jit).unwrap();
+    // Compilation must precede the marker; the comparison below still uses
+    // background tier-up to cover its ordinary scheduling policy.
+    warm.assembled.machine.set_jit_tier_up_background(false);
     let mut marked = false;
     warm.assembled
         .machine
