@@ -1795,7 +1795,21 @@ read-only file behind the existing verified-base and overlay interface; they
 never become whole-image buffers, including catalogue entries in an empty tray.
 Verification streams every original byte through SHA-256, regardless of size or
 whether a pin was supplied, and checks an optional expected digest. Host file
-mounts reuse that full verification during assembly; contract readers are
+mounts reuse that full verification during assembly. File-backed catalogue
+entries are opened and checked for size and layout at assembly, then verified
+once at first insertion. The power-on disc is verified before assembly returns.
+An insert hash mismatch retains the original `ConfigError` as the source of
+`CdChangeError::Verification`, empties the tray and returns the error through
+the existing host media-change path. The PC adapter also queues a warning for
+session diagnostics, since a session ignores refused media operations while
+continuing execution. Successful verification is cached on the
+retained readers. Every later insertion probes all retained readers, including
+BIN, IMG and SUB companions, so their availability and identity guards run
+before the tray becomes occupied; only re-hashing is skipped. File readers
+compare length and mtime, plus ctime on Unix, before and after each read.
+A refused insertion into an already empty drive does not raise unit attention;
+removing an occupied disc on verification failure still reports its removal.
+Contract reader additions are
 verified in bounded chunks before being exposed. Runtime reader additions use
 64 KiB chunks and retain the reader; owned inline additions transfer their
 buffer without another whole-image copy.
@@ -1809,7 +1823,21 @@ omission opens an empty tray. Assembly resolves catalogue bases through its
 mount, retaining content-source ownership for the frontend. The frontend uses
 optical slots: primary units map to slots 2/3 and secondary units to 4/5,
 independently of DOS-assigned drive letters. The slot reports each medium's
-name, SHA-256, byte length, `iso` format and readonly policy. Adding content
+name, SHA-256, byte length, `iso` format and readonly policy. Before first
+insertion, `CdMedia::identity_verified()` is false and `sha256()` is zero.
+The published `unemu-core-api` 0.7 `MediumInfo` has a mandatory digest and
+no verification-state field. The PC adapter uses zero as a pending placeholder
+for every unverified entry, even with an expected pin; it never publishes an
+unchecked pin as a content identity. Names, sizes and catalogue indices remain
+available for selection. A nonzero digest is published only after successful
+insertion verification, and remains cached after eject. Zero must not be used
+as a media identity. This preserves the published contract types; explicit
+pending/verified state would require a change by the contract owner.
+Once inserted, SHA-256 is known before any guest access. Snapshots
+bind only the selected tray medium, which has already passed verification.
+The configuration retains the requested pin rather than inventing a digest
+for unopened content. Full `machine check` verifies every entry eagerly.
+Adding content
 checks the full hash before exposing it; insert/eject/next act only between
 transfers and respect the guest's tray lock. Guest execution uses no host path,
 wall clock, randomness or threads.
@@ -1873,7 +1901,7 @@ Multisession, scrambled data and indices above 1 are rejected explicitly.
 `CdMedia::sector_error` is an explicit error-map seam for future formats such
 as MDS. CloneCD computes Mode 1 and XA integrity on first access, caching 64 results
 in deterministic FIFO order. Full streamed identity verification is required
-at mount, but does not calculate sector integrity. ECMA-130 §14.3 defines EDC:
+before insertion, but does not calculate sector integrity. ECMA-130 §14.3 defines EDC:
 CRC of bytes 0–2063, reflected polynomial D8018001h, initial remainder zero,
 stored little-endian at 2064–2067. EDC catches changed payload/header bytes;
 it cannot detect parity-only corruption. P/Q verification therefore also checks

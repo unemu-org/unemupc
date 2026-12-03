@@ -221,8 +221,7 @@ pub struct CloneCdMedia {
     layout: Vec<Track>,
     tracks: Vec<CdTrack>,
     sectors: u32,
-    digest: [u8; 32],
-    parts: Vec<[u8; 32]>,
+    identity: crate::cdrom::OpticalIdentity,
     name: String,
     errors: Rc<RefCell<VecDeque<(u32, bool)>>>,
 }
@@ -237,6 +236,16 @@ impl CloneCdMedia {
     /// Resolve companion keys through the mount, never through host paths.
     /// Hash all bytes in 64 KiB chunks; sector validation remains lazy.
     pub fn from_mount(
+        mount: &dyn Mount,
+        path: &Path,
+        expected: Option<[u8; 32]>,
+        name: String,
+    ) -> Result<Self, ConfigError> {
+        let media = Self::open_unverified(mount, path, expected, name)?;
+        media.identity.verify()?;
+        Ok(media)
+    }
+    pub(crate) fn open_unverified(
         mount: &dyn Mount,
         path: &Path,
         expected: Option<[u8; 32]>,
@@ -266,47 +275,31 @@ impl CloneCdMedia {
         {
             return Err(error(path, "SUB length does not match IMG sector count"));
         }
-        let hash_reader = |reader: &dyn ContentReader| -> Result<[u8; 32], ConfigError> {
-            let mut hash = Sha256::new();
-            let mut buffer = [0; 65536];
-            let mut offset = 0;
-            while offset < reader.size() {
-                let size = (reader.size() - offset).min(buffer.len() as u64) as usize;
-                reader
-                    .read_at(offset, &mut buffer[..size])
-                    .map_err(|e| error(path, e))?;
-                hash.update(&buffer[..size]);
-                offset += size as u64;
-            }
-            Ok(hash.finalize().into())
-        };
-        let mut parts = vec![Sha256::digest(&sheet).into(), hash_reader(image.as_ref())?];
-        if let Some(sub) = &sub {
-            parts.push(hash_reader(sub.as_ref())?);
-        }
-        let mut hash = Sha256::new();
-        for part in &parts {
-            hash.update(part);
-        }
-        let digest = hash.finalize().into();
-        if expected.is_some_and(|e| e != digest) {
-            return Err(error(path, "CloneCD SHA-256 identity mismatch"));
-        }
+        let image: Rc<dyn ContentReader> = Rc::from(image);
+        let sub: Option<Rc<dyn ContentReader>> = sub.map(Rc::from);
+        let identity = crate::cdrom::OpticalIdentity::new(
+            std::iter::once(image.clone())
+                .chain(sub.iter().cloned())
+                .collect(),
+            Some(Sha256::digest(&sheet).into()),
+            expected,
+            path.display().to_string(),
+        )
+        .with_mismatch_message("CloneCD SHA-256 identity mismatch");
         Ok(Self {
-            image: Rc::from(image),
-            sub: sub.map(Rc::from),
+            image,
+            sub,
             tracks: layout.tracks.iter().map(|t| t.toc).collect(),
             layout: layout.tracks,
             sectors: layout.sectors,
-            digest,
-            parts,
+            identity,
             name,
             errors: Rc::default(),
         })
     }
     /// Component identities in CCD, IMG, optional SUB order for future layers.
     pub fn component_identities(&self) -> &[[u8; 32]] {
-        &self.parts
+        self.identity.parts()
     }
     /// ECMA-130 §20: INDEX 0 can contain the preceding and following encoding.
     /// Recorded Q distinguishes audio from data; the sector header distinguishes
@@ -357,11 +350,17 @@ fn error(path: &Path, e: impl std::fmt::Display) -> ConfigError {
     }
 }
 impl CdMedia for CloneCdMedia {
+    fn verify(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.identity.verify().map_err(|e| Box::new(e) as _)
+    }
+    fn identity_verified(&self) -> bool {
+        self.identity.verified()
+    }
     fn name(&self) -> &str {
         &self.name
     }
     fn sha256(&self) -> [u8; 32] {
-        self.digest
+        self.identity.digest()
     }
     fn tracks(&self) -> &[CdTrack] {
         &self.tracks
@@ -387,6 +386,9 @@ impl CdMedia for CloneCdMedia {
         Some((t.toc, if relative < 0 { 0 } else { 1 }, relative))
     }
     fn read_raw(&self, lba: u32) -> Result<[u8; 2352], CdReadError> {
+        if !self.identity.verified() {
+            return Err(CdReadError::Unreadable);
+        }
         self.track(lba)?;
         let mut raw = [0; 2352];
         self.image
@@ -473,12 +475,19 @@ mod tests {
     struct Reader {
         bytes: Rc<Vec<u8>>,
         reads: Rc<RefCell<Vec<(u64, usize)>>>,
+        unavailable: Rc<std::cell::Cell<bool>>,
     }
     impl ContentReader for Reader {
         fn size(&self) -> u64 {
             self.bytes.len() as u64
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+            if !buf.is_empty() && self.unavailable.get() {
+                return Err(unemu_core_api::Error::new(
+                    unemu_core_api::ErrorKind::Storage,
+                    "optical reader unavailable",
+                ));
+            }
             self.reads.borrow_mut().push((offset, buf.len()));
             buf.copy_from_slice(&self.bytes[offset as usize..offset as usize + buf.len()]);
             Ok(())
@@ -506,6 +515,7 @@ mod tests {
             let reader = |bytes| Reader {
                 bytes: Rc::new(bytes),
                 reads: Rc::default(),
+                unavailable: Rc::default(),
             };
             Self {
                 sheet: descriptor(),
@@ -588,6 +598,88 @@ mod tests {
         assert!(parse(&(descriptor() + "[TRACK 2]\nMODE=0\n")).is_err());
         assert!(parse(&descriptor().replace("MODE=0", "MODE=0\nMODE=0")).is_err());
     }
+    #[test]
+    fn clonecd_reinsertion_rejects_unavailable_img_or_sub_and_leaves_drive_empty() {
+        let memory = Memory::new();
+        let disc =
+            CloneCdMedia::open_unverified(&memory, Path::new("disc.ccd"), None, "disc".into())
+                .unwrap();
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(disc)], Some(0)).unwrap();
+        for reader in [&memory.image, memory.sub.as_ref().unwrap()] {
+            drive.change_medium(None).unwrap();
+            reader.unavailable.set(true);
+            assert!(matches!(
+                drive.change_medium(Some(0)),
+                Err(devices::atapi::CdChangeError::Verification(_))
+            ));
+            assert_eq!(drive.inserted(), None);
+            reader.unavailable.set(false);
+            drive.change_medium(Some(0)).unwrap();
+        }
+    }
+
+    #[test]
+    fn clonecd_catalogue_defers_img_and_sub_verification_until_insert() {
+        let memory = Memory::new();
+        let disc =
+            CloneCdMedia::open_unverified(&memory, Path::new("disc.ccd"), None, "test".into())
+                .unwrap();
+        assert!(!disc.identity_verified());
+        assert!(memory.image.reads.borrow().is_empty());
+        assert!(memory.sub.as_ref().unwrap().reads.borrow().is_empty());
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(disc)], None).unwrap();
+        drive.change_medium(Some(0)).unwrap();
+        assert!(drive.catalogue().next().unwrap().identity_verified());
+        assert_eq!(
+            memory
+                .image
+                .reads
+                .borrow()
+                .iter()
+                .map(|(_, n)| *n)
+                .sum::<usize>(),
+            memory.image.bytes.len()
+        );
+        assert_eq!(
+            memory
+                .sub
+                .as_ref()
+                .unwrap()
+                .reads
+                .borrow()
+                .iter()
+                .map(|(_, n)| *n)
+                .sum::<usize>(),
+            memory.sub.as_ref().unwrap().bytes.len()
+        );
+        let before = memory.image.reads.borrow().len();
+        drive.change_medium(None).unwrap();
+        drive.change_medium(Some(0)).unwrap();
+        assert_eq!(memory.image.reads.borrow().len(), before + 1);
+        assert!(drive.catalogue().next().unwrap().read_cooked(0).is_ok());
+        let bad = CloneCdMedia::open_unverified(
+            &memory,
+            Path::new("disc.ccd"),
+            Some([1; 32]),
+            "test".into(),
+        )
+        .unwrap();
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(bad)], None).unwrap();
+        let devices::atapi::CdChangeError::Verification(error) =
+            drive.change_medium(Some(0)).unwrap_err()
+        else {
+            panic!("expected verification error")
+        };
+        assert!(matches!(
+            *error.downcast::<ConfigError>().unwrap(),
+            ConfigError::ImageRead { .. }
+        ));
+        assert_eq!(drive.inserted(), None);
+    }
+
     #[test]
     fn clonecd_hashes_all_components_and_reads_errors_lazily_with_bounded_cache() {
         let memory = Memory::new();

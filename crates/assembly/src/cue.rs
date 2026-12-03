@@ -193,7 +193,6 @@ fn parse(text: &str) -> Result<Sheet, CueError> {
 #[derive(Clone)]
 struct Bin {
     source: Rc<dyn ContentReader>,
-    digest: [u8; 32],
 }
 #[derive(Clone, Debug)]
 struct Span {
@@ -214,7 +213,7 @@ pub struct CueMedia {
     bins: Vec<Bin>,
     tracks: Vec<CdTrack>,
     spans: Vec<Span>,
-    digest: [u8; 32],
+    identity: crate::cdrom::OpticalIdentity,
     name: String,
 }
 impl std::fmt::Debug for CueMedia {
@@ -231,6 +230,16 @@ impl CueMedia {
         Ok(parse(text)?.files)
     }
     pub fn from_mount(
+        mount: &dyn Mount,
+        path: &Path,
+        expected: Option<[u8; 32]>,
+        name: String,
+    ) -> Result<Self, ConfigError> {
+        let media = Self::open_unverified(mount, path, expected, name)?;
+        media.identity.verify()?;
+        Ok(media)
+    }
+    pub(crate) fn open_unverified(
         mount: &dyn Mount,
         path: &Path,
         expected: Option<[u8; 32]>,
@@ -262,31 +271,17 @@ impl CueMedia {
             let source = mount
                 .content_reader(&bin_path)
                 .map_err(|e| error(&bin_path, e))?;
-            let mut hash = Sha256::new();
-            let mut buffer = [0; 65536];
-            let mut offset = 0;
-            while offset < source.size() {
-                let count = (source.size() - offset).min(buffer.len() as u64) as usize;
-                source
-                    .read_at(offset, &mut buffer[..count])
-                    .map_err(|e| error(&bin_path, e))?;
-                hash.update(&buffer[..count]);
-                offset += count as u64;
-            }
             bins.push(Bin {
                 source: Rc::from(source),
-                digest: hash.finalize().into(),
             });
         }
-        let mut hash = Sha256::new();
-        hash.update(Sha256::digest(&sheet));
-        for bin in &bins {
-            hash.update(bin.digest);
-        }
-        let digest: [u8; 32] = hash.finalize().into();
-        if expected.is_some_and(|e| e != digest) {
-            return Err(error(path, "CUE/BIN SHA-256 identity mismatch"));
-        }
+        let identity = crate::cdrom::OpticalIdentity::new(
+            bins.iter().map(|b| b.source.clone()).collect(),
+            Some(Sha256::digest(&sheet).into()),
+            expected,
+            path.display().to_string(),
+        )
+        .with_mismatch_message("CUE/BIN SHA-256 identity mismatch");
         let mut spans = Vec::new();
         let mut tracks = Vec::new();
         let mut lba = 0u32;
@@ -382,7 +377,7 @@ impl CueMedia {
             bins,
             tracks,
             spans,
-            digest,
+            identity,
             name,
         })
     }
@@ -393,6 +388,9 @@ impl CueMedia {
             .ok_or(CdReadError::OutOfRange)
     }
     fn read(&self, span: &Span, lba: u32, within: u64, buf: &mut [u8]) -> Result<(), CdReadError> {
+        if !self.identity.verified() {
+            return Err(CdReadError::Unreadable);
+        }
         if let Some(offset) = span.offset {
             self.bins[span.file]
                 .source
@@ -408,7 +406,7 @@ impl CueMedia {
     }
     /// Per-file identities remain available for content stores and future layers.
     pub fn bin_identities(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
-        self.bins.iter().map(|b| b.digest)
+        self.identity.parts().iter().skip(1).copied()
     }
 }
 fn error(path: &Path, error: impl std::fmt::Display) -> ConfigError {
@@ -418,11 +416,17 @@ fn error(path: &Path, error: impl std::fmt::Display) -> ConfigError {
     }
 }
 impl CdMedia for CueMedia {
+    fn verify(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.identity.verify().map_err(|e| Box::new(e) as _)
+    }
+    fn identity_verified(&self) -> bool {
+        self.identity.verified()
+    }
     fn name(&self) -> &str {
         &self.name
     }
     fn sha256(&self) -> [u8; 32] {
-        self.digest
+        self.identity.digest()
     }
     fn tracks(&self) -> &[CdTrack] {
         &self.tracks
@@ -490,12 +494,19 @@ mod tests {
     struct Reader {
         bytes: Rc<Vec<u8>>,
         reads: Rc<RefCell<Vec<(u64, usize)>>>,
+        unavailable: Rc<std::cell::Cell<bool>>,
     }
     impl ContentReader for Reader {
         fn size(&self) -> u64 {
             self.bytes.len() as u64
         }
         fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+            if !buf.is_empty() && self.unavailable.get() {
+                return Err(unemu_core_api::Error::new(
+                    unemu_core_api::ErrorKind::Storage,
+                    "optical reader unavailable",
+                ));
+            }
             self.reads.borrow_mut().push((offset, buf.len()));
             buf.copy_from_slice(&self.bytes[offset as usize..offset as usize + buf.len()]);
             Ok(())
@@ -517,6 +528,7 @@ mod tests {
                             Reader {
                                 bytes: Rc::new(b.clone()),
                                 reads: Rc::default(),
+                                unavailable: Rc::default(),
                             },
                         )
                     })
@@ -634,6 +646,87 @@ mod tests {
             assert!(CueMedia::from_mount(&mount,Path::new("disc.cue"),None,"test".into()).unwrap_err().to_string().contains("CUE line 4, column 1"));
         }
     }
+    #[test]
+    fn cue_reinsertion_rejects_each_unavailable_bin_and_leaves_drive_empty() {
+        let mount = MemoryMount::new(
+            "FILE a.bin BINARY\nTRACK 01 AUDIO\nINDEX 01 00:00:00\nFILE b.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n",
+            &[("a.bin", vec![0; 2352]), ("b.bin", vec![0; 2352])],
+        );
+        let disc =
+            CueMedia::open_unverified(&mount, Path::new("disc.cue"), None, "disc".into()).unwrap();
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(disc)], Some(0)).unwrap();
+        for reader in mount.bins.values() {
+            drive.change_medium(None).unwrap();
+            reader.unavailable.set(true);
+            assert!(matches!(
+                drive.change_medium(Some(0)),
+                Err(devices::atapi::CdChangeError::Verification(_))
+            ));
+            assert_eq!(drive.inserted(), None);
+            reader.unavailable.set(false);
+            drive.change_medium(Some(0)).unwrap();
+        }
+    }
+
+    #[test]
+    fn cue_catalogue_opens_without_bin_reads_and_verifies_only_at_insert() {
+        let text = "FILE a.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nFILE b.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";
+        let mount = MemoryMount::new(
+            text,
+            &[("a.bin", vec![0; 2352]), ("b.bin", vec![0x5A; 2352])],
+        );
+        let disc =
+            CueMedia::open_unverified(&mount, Path::new("disc.cue"), None, "test".into()).unwrap();
+        assert!(!disc.identity_verified());
+        assert!(mount.bins.values().all(|b| b.reads.borrow().is_empty()));
+        assert_eq!(disc.read_cooked(0), Err(CdReadError::Unreadable));
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(disc)], None).unwrap();
+        drive.change_medium(Some(0)).unwrap();
+        let disc = drive.catalogue().next().unwrap();
+        assert!(disc.identity_verified());
+        assert_eq!(disc.tracks().len(), 2);
+        for reader in mount.bins.values() {
+            assert_eq!(
+                reader
+                    .reads
+                    .borrow()
+                    .iter()
+                    .map(|(_, length)| *length)
+                    .sum::<usize>(),
+                reader.bytes.len()
+            );
+        }
+        assert_eq!(disc.read_raw(1).unwrap(), [0x5A; 2352]);
+        drive.change_medium(None).unwrap();
+        let before: usize = mount.bins.values().map(|b| b.reads.borrow().len()).sum();
+        drive.change_medium(Some(0)).unwrap();
+        assert_eq!(
+            mount
+                .bins
+                .values()
+                .map(|b| b.reads.borrow().len())
+                .sum::<usize>(),
+            before + mount.bins.len()
+        );
+        let bad =
+            CueMedia::open_unverified(&mount, Path::new("disc.cue"), Some([1; 32]), "test".into())
+                .unwrap();
+        let mut drive =
+            devices::atapi::Atapi::new(0x170, 0x376, vec![Box::new(bad)], None).unwrap();
+        let devices::atapi::CdChangeError::Verification(error) =
+            drive.change_medium(Some(0)).unwrap_err()
+        else {
+            panic!("expected verification error")
+        };
+        assert!(matches!(
+            *error.downcast::<ConfigError>().unwrap(),
+            ConfigError::ImageRead { .. }
+        ));
+        assert_eq!(drive.inserted(), None);
+    }
+
     #[test]
     fn cue_hashes_all_bytes_with_bounded_reads_and_binds_sheet_and_every_bin() {
         let text="FILE a.bin BINARY\nTRACK 01 MODE1/2352\nINDEX 01 00:00:00\nFILE b.bin BINARY\nTRACK 02 AUDIO\nINDEX 01 00:00:00\n";

@@ -256,6 +256,10 @@ impl ContractMount {
     }
 }
 impl Mount for ContractMount {
+    fn content_reader(&self, path: &Path) -> Result<Box<dyn ContentReader>, MountError> {
+        Ok(Box::new(self.reader(path)?))
+    }
+
     fn image(&self, path: &Path) -> Result<ImageBytes, MountError> {
         let reader = self.reader(path)?;
         let length = usize::try_from(reader.size())
@@ -371,6 +375,53 @@ impl Replacement for TrackedReplacement {
 mod tests {
     use super::*;
     use unemu_core_api::test_support::{MemoryStorage, Operation};
+
+    #[test]
+    fn optical_content_reader_reuses_the_cached_reader_without_reading_it() {
+        struct Counting(std::cell::Cell<usize>);
+        impl ContentReader for Counting {
+            fn size(&self) -> u64 {
+                2048
+            }
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<(), Error> {
+                self.0.set(self.0.get() + 1);
+                buf.fill(0x5A);
+                Ok(())
+            }
+        }
+        let inner = Rc::new(Counting(std::cell::Cell::new(0)));
+        let identity = ([0x55; 32], 2048);
+        let key = PathBuf::from("disc");
+        let failure = Failure::default();
+        let mount = ContractMount {
+            content: ContentCache {
+                readers: BTreeMap::from([(
+                    identity,
+                    Reader {
+                        inner: inner.clone(),
+                        failure: failure.clone(),
+                    },
+                )]),
+                failure: failure.clone(),
+            },
+            bases: BTreeMap::from([(key.clone(), identity)]),
+            records: BTreeMap::new(),
+            initial: RefCell::default(),
+            storage: Rc::new(MemoryStorage::new()),
+            failure: Failures {
+                content: failure,
+                records: BTreeMap::new(),
+                owners: BTreeMap::new(),
+            },
+        };
+        let reader = mount.content_reader(&key).unwrap();
+        assert_eq!(reader.size(), 2048);
+        assert_eq!(inner.0.get(), 0);
+        let mut bytes = [0; 8];
+        reader.read_at(2040, &mut bytes).unwrap();
+        assert_eq!(bytes, [0x5A; 8]);
+        assert_eq!(inner.0.get(), 1);
+    }
 
     #[test]
     fn tracked_reads_preserve_partial_buffers_and_the_original_error() {

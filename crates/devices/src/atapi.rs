@@ -49,6 +49,17 @@ pub struct CdTrack {
 /// Every sector access passes through this seam. A later image implementation
 /// can resolve raw sectors and sector errors here without changing transport.
 pub trait CdMedia {
+    /// Finish host verification before exposing a selected disc to packet reads.
+    /// This runs only at a host boundary and consumes no virtual time.
+    fn verify(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Ok(())
+    }
+    /// Whether sha256 is a verified identity rather than a pending placeholder.
+    fn identity_verified(&self) -> bool {
+        true
+    }
+    /// Verified after insertion. Pending catalogue entries report zero;
+    /// consult identity_verified before using it.
     fn sha256(&self) -> [u8; 32];
     fn name(&self) -> &str;
     fn sector_count(&self) -> u32;
@@ -137,8 +148,10 @@ pub enum CdReadError {
 }
 
 /// A host operation refused at the current packet boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum CdChangeError {
+    #[error(transparent)]
+    Verification(#[from] Box<dyn std::error::Error + Send + Sync>),
     #[error("CD-ROM transfer is active")]
     Busy,
     #[error("CD-ROM tray is locked")]
@@ -197,6 +210,9 @@ impl Atapi {
         if inserted.is_some_and(|i| i >= media.len()) {
             return Err(CdChangeError::UnknownMedium);
         }
+        if let Some(index) = inserted {
+            media[index].verify().map_err(CdChangeError::Verification)?;
+        }
         let mut drive = Self {
             base,
             control_port,
@@ -249,6 +265,15 @@ impl Atapi {
         }
         if index.is_some_and(|i| i >= self.media.len()) {
             return Err(CdChangeError::UnknownMedium);
+        }
+        if let Some(i) = index {
+            if let Err(error) = self.media[i].verify() {
+                self.state.attention |= self.state.inserted.is_some() || self.state.tray.is_some();
+                self.state.inserted = None;
+                self.state.tray = None;
+                self.audio.borrow_mut().stop();
+                return Err(CdChangeError::Verification(error));
+            }
         }
         if self.state.inserted != index || self.state.tray != index {
             self.state.inserted = index;
@@ -1611,6 +1636,72 @@ fn packed_subchannel(m: &dyn CdMedia, lba: u32) -> Result<[u8; 96], CdReadError>
 mod tests {
     use super::*;
     use testkit::MockBus;
+    #[test]
+    fn first_insert_verification_failure_empties_the_tray_at_a_host_boundary() {
+        struct Pending {
+            calls: Rc<std::cell::Cell<usize>>,
+        }
+        impl CdMedia for Pending {
+            fn verify(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+                self.calls.set(self.calls.get() + 1);
+                Err(std::io::Error::other("disc hash mismatch").into())
+            }
+            fn sha256(&self) -> [u8; 32] {
+                [0; 32]
+            }
+            fn name(&self) -> &str {
+                "pending.iso"
+            }
+            fn sector_count(&self) -> u32 {
+                4
+            }
+            fn tracks(&self) -> &[CdTrack] {
+                Medium.tracks()
+            }
+            fn read_cooked(&self, _: u32) -> Result<[u8; SECTOR], CdReadError> {
+                panic!("unverified media must never reach guest reads")
+            }
+        }
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let drive = Atapi::new(
+            0x170,
+            0x376,
+            vec![
+                Box::new(Medium),
+                Box::new(Pending {
+                    calls: calls.clone(),
+                }),
+            ],
+            Some(0),
+        )
+        .unwrap();
+        let mut bus = MockBus::new(Box::new(drive));
+        assert_eq!(calls.get(), 0);
+        assert!(matches!(
+            cd(&mut bus).change_medium(Some(1)),
+            Err(CdChangeError::Verification(_))
+        ));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(cd(&mut bus).inserted(), None);
+        assert!(!cd(&mut bus).activity());
+        cd(&mut bus).change_medium(Some(0)).unwrap();
+        assert_eq!(cd(&mut bus).inserted(), Some(0));
+        assert_eq!(calls.get(), 1);
+        cd(&mut bus).change_medium(None).unwrap();
+        packet(&mut bus, &[0x5A, 0, 0x2A, 0, 0, 0, 0, 0, 255], 2048);
+        sense(&mut bus, [6, 0x28, 0]);
+        packet(&mut bus, &[0x5A, 0, 0x2A, 0, 0, 0, 0, 0, 255], 2048);
+        assert!(!response(&mut bus).is_empty());
+        assert!(matches!(
+            cd(&mut bus).change_medium(Some(1)),
+            Err(CdChangeError::Verification(_))
+        ));
+        packet(&mut bus, &[0x5A, 0, 0x2A, 0, 0, 0, 0, 0, 255], 2048);
+        assert!(!response(&mut bus).is_empty());
+        packet(&mut bus, &[0], 2048);
+        sense(&mut bus, [2, 0x3A, 0]);
+    }
+
     struct Medium;
     impl CdMedia for Medium {
         fn sha256(&self) -> [u8; 32] {
@@ -2141,7 +2232,10 @@ mod tests {
         packet(&mut b, &[3, 0, 0, 0, 18], 2048);
         assert_eq!(response(&mut b)[2], 0);
         packet(&mut b, &[0x1E, 0, 0, 0, 1], 2048);
-        assert_eq!(cd(&mut b).change_medium(None), Err(CdChangeError::Locked));
+        assert!(matches!(
+            cd(&mut b).change_medium(None),
+            Err(CdChangeError::Locked)
+        ));
         packet(&mut b, &[0x1B, 0, 0, 0, 2], 2048);
         sense(&mut b, [5, 0x53, 2]);
         packet(&mut b, &[0x1E, 0, 0, 0, 0], 2048);
@@ -2175,7 +2269,10 @@ mod tests {
         assert!(!b.device().irq_pending());
         b.port_write(0x376, 1, 0).unwrap();
         assert!(b.device().irq_pending());
-        assert_eq!(cd(&mut b).change_medium(None), Err(CdChangeError::Busy));
+        assert!(matches!(
+            cd(&mut b).change_medium(None),
+            Err(CdChangeError::Busy)
+        ));
         let before = b.device().save();
         for size in [1, 4] {
             assert!(b.port_read(0x170, size).is_err());

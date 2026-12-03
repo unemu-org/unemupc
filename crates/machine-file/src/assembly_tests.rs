@@ -4287,11 +4287,13 @@ mod optical_reader_tests {
         let mut machine = assemble(&config).unwrap();
         assert_eq!(
             journal_files::hash_passes() - before,
-            1,
-            "file ISO is hashed once, not again during mounting"
+            0,
+            "an empty tray must not hash catalogue bases"
         );
         let cd = machine.cdrom(DeviceId::IdeSecondary).unwrap();
         assert_eq!(cd.inserted(), None);
+        assert!(!cd.catalogue().next().unwrap().identity_verified());
+        cd.change_medium(Some(0)).unwrap();
         let disc = cd.catalogue().next().unwrap();
         assert_eq!(disc.sha256(), digest);
         assert_eq!(
@@ -4311,9 +4313,16 @@ mod optical_reader_tests {
         let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
         file.seek(SeekFrom::Start(size - 1)).unwrap();
         file.write_all(&[0xA5]).unwrap();
+        let mut machine = assemble(&config).unwrap();
         assert!(
-            assemble(&config).is_err(),
-            "the full hash must detect a changed final byte"
+            machine
+                .change_cdrom(DeviceId::IdeSecondary, assembly::FloppyAction::Insert(0))
+                .is_err(),
+            "the first-insert hash must detect a changed final byte"
+        );
+        assert_eq!(
+            machine.cdrom(DeviceId::IdeSecondary).unwrap().inserted(),
+            None
         );
     }
 }

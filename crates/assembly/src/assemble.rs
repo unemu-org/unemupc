@@ -1198,6 +1198,7 @@ pub fn load_nvram_bases(
 /// answered it.
 #[derive(Clone, Debug)]
 pub struct DriveBase {
+    pub(crate) iso: Option<Rc<crate::cdrom::IsoMedia>>,
     pub(crate) verified: Option<DiskBase>,
     pub(crate) cue: Option<Rc<crate::cue::CueMedia>>,
     pub(crate) ccd: Option<Rc<crate::clonecd::CloneCdMedia>>,
@@ -1303,6 +1304,7 @@ pub fn resolve_sources_preverified<'a>(
                 message: e.to_string(),
             })?;
             base_metadata[index] = Some(DriveBase {
+                iso: None,
                 verified: Some(base.into()),
                 cue: None,
                 ccd: None,
@@ -1321,6 +1323,7 @@ pub fn resolve_sources_preverified<'a>(
                         .into_owned(),
                 )?;
                 base_metadata[index] = Some(DriveBase {
+                    iso: None,
                     verified: None,
                     cue: None,
                     ccd: Some(Rc::new(ccd)),
@@ -1338,6 +1341,7 @@ pub fn resolve_sources_preverified<'a>(
                         .into_owned(),
                 )?;
                 base_metadata[index] = Some(DriveBase {
+                    iso: None,
                     verified: None,
                     cue: Some(Rc::new(cue)),
                     ccd: None,
@@ -1350,6 +1354,7 @@ pub fn resolve_sources_preverified<'a>(
                 let verified =
                     verify_mounted_base(mount, path, drive.expected_sha256, &drive.kind, index)?;
                 base_metadata[index] = Some(DriveBase {
+                    iso: None,
                     verified: Some(verified),
                     cue: None,
                     ccd: None,
@@ -1368,6 +1373,7 @@ pub fn resolve_sources_preverified<'a>(
                 }
             }
             base_metadata[index] = Some(DriveBase {
+                iso: None,
                 verified: None,
                 cue: None,
                 ccd: None,
@@ -1379,37 +1385,41 @@ pub fn resolve_sources_preverified<'a>(
         if let Some(list) = &mut drive.media {
             for medium in &mut list.entries {
                 let metadata = if let ImageSource::File(path) = &medium.image {
-                    if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_ccd(path) {
-                        let ccd = crate::clonecd::CloneCdMedia::from_mount(
-                            mount,
-                            path,
-                            medium.expected_sha256,
-                            medium.name.clone(),
-                        )?;
-                        base_metadata.push(Some(DriveBase {
+                    if drive.kind == DriveKind::AtapiCdrom {
+                        let mut metadata = DriveBase {
+                            iso: None,
                             verified: None,
                             cue: None,
-                            ccd: Some(Rc::new(ccd)),
-                        }));
-                        continue;
-                    }
-                    if drive.kind == DriveKind::AtapiCdrom && crate::cdrom::is_cue(path) {
-                        let cue = crate::cue::CueMedia::from_mount(
-                            mount,
-                            path,
-                            medium.expected_sha256,
-                            medium.name.clone(),
-                        )?;
-                        base_metadata.push(Some(DriveBase {
-                            verified: None,
-                            cue: Some(Rc::new(cue)),
                             ccd: None,
-                        }));
+                        };
+                        if crate::cdrom::is_ccd(path) {
+                            metadata.ccd =
+                                Some(Rc::new(crate::clonecd::CloneCdMedia::open_unverified(
+                                    mount,
+                                    path,
+                                    medium.expected_sha256,
+                                    medium.name.clone(),
+                                )?));
+                        } else if crate::cdrom::is_cue(path) {
+                            metadata.cue = Some(Rc::new(crate::cue::CueMedia::open_unverified(
+                                mount,
+                                path,
+                                medium.expected_sha256,
+                                medium.name.clone(),
+                            )?));
+                        } else {
+                            metadata.iso = Some(Rc::new(crate::cdrom::open_iso(
+                                mount,
+                                path,
+                                medium.expected_sha256,
+                                medium.name.clone(),
+                                drive_index,
+                            )?));
+                        }
+                        base_metadata.push(Some(metadata));
                         continue;
                     }
-                    if drive.kind == DriveKind::AtapiCdrom
-                        || matches!(medium.write, WriteMode::Journal { .. })
-                    {
+                    if matches!(medium.write, WriteMode::Journal { .. }) {
                         let verified = verify_mounted_base(
                             mount,
                             path,
@@ -1418,6 +1428,7 @@ pub fn resolve_sources_preverified<'a>(
                             drive_index,
                         )?;
                         base_metadata.push(Some(DriveBase {
+                            iso: None,
                             verified: Some(verified),
                             cue: None,
                             ccd: None,
@@ -1443,6 +1454,7 @@ pub fn resolve_sources_preverified<'a>(
                     }
                     medium.image = ImageSource::Inline(bytes);
                     Some(DriveBase {
+                        iso: None,
                         verified: None,
                         cue: None,
                         ccd: None,

@@ -1029,3 +1029,132 @@ fn review_optical_reader_addition_hashes_every_byte_in_bounded_reads() {
 
 #[path = "capture_tests.rs"]
 mod capture_tests;
+
+#[test]
+fn optical_insert_failure_reports_a_warning_and_keeps_the_machine_running() {
+    let mut config = assembly::at_keyboard(vec![0xEB, 0xFE]);
+    let ide = assembly::IdeCfg {
+        model: assembly::AtaControllerModel::Ata,
+        base: 0x170,
+        control: 0x376,
+    };
+    config.devices.push(
+        assembly::DeviceConfig::new(
+            DeviceId::IdeSecondary,
+            assembly::DeviceKind::Ide(ide),
+            ide.port_windows(),
+        )
+        .with_irq(15),
+    );
+    config.drives.push(assembly::DriveConfig {
+        kind: assembly::DriveKind::AtapiCdrom,
+        controller: DeviceId::IdeSecondary,
+        unit: 0,
+        image: assembly::ImageSource::Blank { size: 0 },
+        expected_sha256: None,
+        write: assembly::WriteMode::ReadOnly,
+        media: Some(assembly::FloppyMediaList {
+            empty: true,
+            inserted: 0,
+            entries: vec![assembly::FloppyMedium {
+                image: assembly::ImageSource::Inline(vec![0; 2048]),
+                expected_sha256: Some([0x55; 32]),
+                name: "later.iso".into(),
+                write: assembly::WriteMode::ReadOnly,
+            }],
+        }),
+    });
+    let mut machine =
+        PcMachine::from_assembled(&config, assembly::assemble(&config).unwrap()).unwrap();
+    let before = machine.steps();
+    let error = machine
+        .change_medium(SlotId(4), MediaAction::Insert(0))
+        .unwrap_err();
+    assert!(error.to_string().contains("sha256 mismatch"));
+    assert_eq!(machine.steps(), before);
+    let mut messages = Vec::new();
+    machine.drain_messages(&mut messages);
+    assert!(messages
+        .iter()
+        .any(|message| message.level == MessageLevel::Warning
+            && message.text.contains("sha256 mismatch")));
+    assert_eq!(
+        machine
+            .assembled
+            .cdrom(DeviceId::IdeSecondary)
+            .unwrap()
+            .inserted(),
+        None
+    );
+    machine.run(RunLimit::steps(before + 100)).unwrap();
+    assert!(machine.steps() >= before + 100);
+    machine.drain_messages(&mut Vec::new());
+}
+
+#[test]
+fn optical_catalogue_reports_no_digest_claim_until_first_verified_insert() {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest([0; 2048]).into();
+    for pin in [None, Some(digest), Some([0x55; 32])] {
+        let mut config = assembly::at_keyboard(vec![0xEB, 0xFE]);
+        let ide = assembly::IdeCfg {
+            model: assembly::AtaControllerModel::Ata,
+            base: 0x170,
+            control: 0x376,
+        };
+        config.devices.push(
+            assembly::DeviceConfig::new(
+                DeviceId::IdeSecondary,
+                assembly::DeviceKind::Ide(ide),
+                ide.port_windows(),
+            )
+            .with_irq(15),
+        );
+        config.drives.push(assembly::DriveConfig {
+            kind: assembly::DriveKind::AtapiCdrom,
+            controller: DeviceId::IdeSecondary,
+            unit: 0,
+            image: assembly::ImageSource::Blank { size: 0 },
+            expected_sha256: None,
+            write: assembly::WriteMode::ReadOnly,
+            media: Some(assembly::FloppyMediaList {
+                empty: true,
+                inserted: 0,
+                entries: vec![assembly::FloppyMedium {
+                    image: assembly::ImageSource::Inline(vec![0; 2048]),
+                    expected_sha256: pin,
+                    name: "later.iso".into(),
+                    write: assembly::WriteMode::ReadOnly,
+                }],
+            }),
+        });
+        let mut machine =
+            PcMachine::from_assembled(&config, assembly::assemble(&config).unwrap()).unwrap();
+        let catalogue = |machine: &mut PcMachine| {
+            machine
+                .slot_states()
+                .into_iter()
+                .find(|s| s.id == SlotId(4))
+                .unwrap()
+        };
+        let before = catalogue(&mut machine);
+        assert_eq!(before.inserted, None);
+        assert_eq!(before.catalogue.len(), 1);
+        assert_eq!(before.catalogue[0].sha256, [0; 32]);
+        let result = machine.change_medium(SlotId(4), MediaAction::Insert(0));
+        let after = catalogue(&mut machine);
+        if pin == Some([0x55; 32]) {
+            assert!(result.is_err());
+            assert_eq!(after.inserted, None);
+            assert_eq!(after.catalogue[0].sha256, [0; 32]);
+        } else {
+            result.unwrap();
+            assert_eq!(after.inserted, Some(0));
+            assert_eq!(after.catalogue[0].sha256, digest);
+            machine
+                .change_medium(SlotId(4), MediaAction::Eject)
+                .unwrap();
+            assert_eq!(catalogue(&mut machine).catalogue[0].sha256, digest);
+        }
+    }
+}

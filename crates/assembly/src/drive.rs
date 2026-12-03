@@ -254,6 +254,7 @@ pub struct FloppyMedium {
     /// Source of the immutable base bytes.
     pub image: ImageSource,
     /// Optional expected digest, verified on the bytes actually mounted.
+    /// Optical catalogue entries defer this check until their first insertion.
     pub expected_sha256: Option<[u8; 32]>,
     /// Guest write policy for this medium.
     pub write: WriteMode,
@@ -268,7 +269,9 @@ impl DriveConfig {
             image: medium.image.clone(),
             expected_sha256: medium.expected_sha256,
             write: medium.write.clone(),
-            ..self.clone()
+            kind: self.kind,
+            controller: self.controller,
+            unit: self.unit,
         }
     }
 }

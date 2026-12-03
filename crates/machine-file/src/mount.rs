@@ -133,6 +133,28 @@ struct OpticalReader {
     file: std::cell::RefCell<std::fs::File>,
     metadata: std::fs::Metadata,
 }
+impl OpticalReader {
+    fn check_unchanged(&self, file: &std::fs::File) -> std::io::Result<()> {
+        let now = file.metadata()?;
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            now.len() == self.metadata.len()
+                && now.mtime() == self.metadata.mtime()
+                && now.mtime_nsec() == self.metadata.mtime_nsec()
+                && now.ctime() == self.metadata.ctime()
+                && now.ctime_nsec() == self.metadata.ctime_nsec()
+        };
+        #[cfg(not(unix))]
+        let same =
+            now.len() == self.metadata.len() && now.modified()? == self.metadata.modified()?;
+        if same {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("mounted optical file changed"))
+        }
+    }
+}
 impl unemu_core_api::ContentReader for OpticalReader {
     fn size(&self) -> u64 {
         self.metadata.len()
@@ -141,14 +163,10 @@ impl unemu_core_api::ContentReader for OpticalReader {
         use std::io::{Seek, SeekFrom};
         let mut read = || -> std::io::Result<()> {
             let mut file = self.file.borrow_mut();
-            let metadata = file.metadata()?;
-            if metadata.len() != self.metadata.len()
-                || metadata.modified()? != self.metadata.modified()?
-            {
-                return Err(std::io::Error::other("mounted BIN changed"));
-            }
+            self.check_unchanged(&file)?;
             file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(buf)
+            file.read_exact(buf)?;
+            self.check_unchanged(&file)
         };
         read().map_err(|e| {
             unemu_core_api::Error::new(unemu_core_api::ErrorKind::Content, e.to_string())

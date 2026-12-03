@@ -202,7 +202,7 @@ impl LoadedMachine {
             // Hardware validation executes no guest code and must never open a writer.
             rtc.nvram = assembly::NvramSource::Blank;
         }
-        let assembled = assembly::assemble_mounted_with_jit(
+        let mut assembled = assembly::assemble_mounted_with_jit(
             &config,
             &assembly::ObservationPolicy::default(),
             self.options,
@@ -210,6 +210,17 @@ impl LoadedMachine {
             self.jit_backend,
         )
         .map_err(|error| self.diagnostics.map(error))?;
+        for (drive_index, drive) in config.drives.iter().enumerate() {
+            if drive.kind == assembly::DriveKind::AtapiCdrom {
+                if let Some(cd) = assembled.cdrom(drive.controller) {
+                    for medium in cd.catalogue() {
+                        medium.verify().map_err(|error| {
+                            self.diagnostics.drive_error(drive_index, error.to_string())
+                        })?;
+                    }
+                }
+            }
+        }
         notes.extend(assembled.unlisted_firmware.iter().map(ToString::to_string));
         Ok(notes)
     }
@@ -238,6 +249,10 @@ impl LoadedMachine {
 pub struct FileImageReader;
 
 impl ImageReader for FileImageReader {
+    fn optical_file_sources(&self) -> bool {
+        true
+    }
+
     fn validate_machine(
         &self,
         config: &assembly::MachineConfig,
@@ -363,6 +378,10 @@ struct LaunchImageReader<'a> {
 }
 
 impl ImageReader for LaunchImageReader<'_> {
+    fn optical_file_sources(&self) -> bool {
+        true
+    }
+
     fn validate_machine(
         &self,
         config: &assembly::MachineConfig,

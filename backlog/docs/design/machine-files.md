@@ -1708,9 +1708,25 @@ type = "atapi-cdrom"
 A CD-ROM uses readonly 2048-byte cooked sectors. A nonempty image must contain
 whole sectors; `geometry`, writable modes and journals are rejected. `image`
 is optional. `media = [{ image = "one.iso" }, { image = "two.iso" }]` and
-`empty = true` use the existing removable-media catalogue shape. Every base is
-hashed in full, even without an explicit pin. The frontend optical slot reports
-that SHA-256, byte length, ISO format and readonly policy; it supports adding a
+`empty = true` use the existing removable-media catalogue shape. File-backed
+catalogue entries retain `ImageSource::File` and the optional `expected_sha256`
+pin through lowering and validation. Assembly opens the immutable readers and
+checks sizes and track layouts without scanning the disc contents. Every base
+is hashed in full, even without an explicit pin, at its first insertion. The
+power-on disc is verified during assembly when `empty = false`. Later insertions
+verify at a completed run boundary, before any guest read, and cache successful
+verification for the lifetime of those readers. Every later insertion checks
+all retained readers again for availability and unchanged identity, without
+re-hashing. A mismatch reports the insertion
+error, leaves the drive empty and lets the machine keep running. Verification
+consumes wall time only; retired counts and device clocks do not advance.
+`unemupc machine check` deliberately verifies every catalogue entry eagerly.
+The frontend optical slot reports
+that SHA-256, byte length, ISO format and readonly policy. Until first successful
+verification it reports a zero digest placeholder, including for pinned entries:
+the published `unemu-core-api` 0.7 catalogue has no pending-state field. A zero
+digest is not a media identity. A failed insert into an empty drive leaves it
+empty without raising unit attention. The slot supports adding a
 verified ISO, inserting, ejecting and selecting the next catalogue entry at a
 completed run boundary. A guest tray lock or active transfer refuses changes.
 
@@ -1726,8 +1742,9 @@ MODE2 XA Form 1 strips its duplicated subheader too. Form 2 and audio are not
 addition to the machine-file image field. Unsupported FILE types or statements
 are rejected; no compressed audio decoder is involved.
 
-Every BIN is opened read-only, hashed completely in 64 KiB chunks, and retained
-as an immutable reader. The CUE identity/pin is
+Every BIN is opened read-only and retained as an immutable reader. The first
+insertion hashes it completely in 64 KiB chunks; direct verified mounts perform
+that scan immediately. The CUE identity/pin is
 `SHA256(SHA256(original CUE bytes) || SHA256(BIN 1) || ... || SHA256(BIN N))`,
 with BIN digests in FILE statement order. Whitespace changes in the CUE change
 this identity. No whole-BIN buffer or write journal is allocated. Catalogue
@@ -1745,7 +1762,8 @@ are lowercase; all names resolve through the mount's content namespace.
 The optional companion API distinguishes missing SUB from a read failure.
 
 Each base stays read-only and every original byte is SHA-256 verified in
-64 KiB chunks. The pin is
+64 KiB chunks at first insertion (or immediately for a direct verified mount).
+The pin is
 `SHA256(SHA256(CCD bytes) || SHA256(IMG bytes) [|| SHA256(SUB bytes)])`;
 component identities remain available for future immutable layers. There is
 no whole-IMG/SUB buffer, journal, or upfront integrity scan. SUB uses CloneCD's

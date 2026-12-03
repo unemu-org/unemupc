@@ -35,7 +35,8 @@ pub(crate) fn board_model(model: v1::BoardModel) -> BoardModel {
 ///
 /// Lowering verifies each referenced image through this seam, including
 /// synthetic bytes supplied by tests. Volatile/readonly bytes are retained inline;
-/// catalogues and journal bases retain paths and the verified digest for assembly's mount check.
+/// file-backed optical catalogues retain paths and optional pins for first-insert
+/// verification; journal bases retain paths and verified digests for mounting.
 /// Journal reads require a reader that can verify a base, so the journal remains bound to a
 /// reproducible immutable base. Paths resolve against the defining layer's directory.
 ///
@@ -59,6 +60,12 @@ pub trait ImageReader {
             io::ErrorKind::Unsupported,
             "journal mode requires a file-backed image reader",
         ))
+    }
+
+    /// Keep optical sources as mount keys. Hosts use this to defer full-disc
+    /// verification until insertion; byte-only synthetic readers keep eager checks.
+    fn optical_file_sources(&self) -> bool {
+        false
     }
 
     /// Verify a BIN/CUE disc and return its logical 2048-byte-sector length and
@@ -967,7 +974,15 @@ impl<R: ImageReader> Context<'_, R> {
                     } else {
                         format!("{drive_field}.media[{index}]")
                     };
-                    let (source, digest) = if self.metadata {
+                    let (source, digest) = if self.metadata
+                        || (drive.media.is_some() && self.reader.optical_file_sources())
+                    {
+                        let path = self.origins.image_path(&format!("{field}.image"), image);
+                        if self.reader.is_reserved_retention_name(&path) {
+                            return Err(self
+                                .error(&field, "image uses a reserved retention-temporary name"));
+                        }
+                        self.image_paths.push(path);
                         (
                             ImageSource::File(
                                 self.origins.image_path(&format!("{field}.image"), image),

@@ -7,13 +7,139 @@ use crate::{AssemblyError, ConfigError, DeviceId, DriveKind, IdeCfg, MachineConf
 use devices::atapi::{Atapi, CdChangeError, CdMedia, CdReadError, CdTrack};
 use sha2::{Digest, Sha256};
 
-/// One cooked data track over an immutable sector source. File mounts retain
-/// their verified reader; no ISO-sized buffer is allocated when a tray is empty.
+/// Host verification state, separate from sector interpretation. Open readers
+/// retain the same immutable bytes across the first-insert hash and guest reads.
+type OpticalReceipt = ([u8; 32], Vec<[u8; 32]>);
+
+#[derive(Clone)]
+pub(crate) struct OpticalIdentity {
+    pub(crate) sources: Vec<std::rc::Rc<dyn unemu_core_api::ContentReader>>,
+    descriptor: Option<[u8; 32]>,
+    expected: Option<[u8; 32]>,
+    receipt: std::rc::Rc<std::cell::OnceCell<OpticalReceipt>>,
+    context: String,
+    drive_index: usize,
+    mismatch_message: Option<&'static str>,
+}
+impl OpticalIdentity {
+    pub(crate) fn new(
+        sources: Vec<std::rc::Rc<dyn unemu_core_api::ContentReader>>,
+        descriptor: Option<[u8; 32]>,
+        expected: Option<[u8; 32]>,
+        context: String,
+    ) -> Self {
+        Self {
+            sources,
+            descriptor,
+            expected,
+            receipt: std::rc::Rc::default(),
+            context,
+            drive_index: 0,
+            mismatch_message: None,
+        }
+    }
+    pub(crate) fn with_mismatch_message(mut self, message: &'static str) -> Self {
+        self.mismatch_message = Some(message);
+        self
+    }
+    pub(crate) fn verify(&self) -> Result<(), ConfigError> {
+        if self.receipt.get().is_some() {
+            // A receipt skips hashing, but each retained source must still
+            // accept a read so its identity and availability guards run.
+            for reader in &self.sources {
+                let mut probe = [0; 1];
+                let count = reader.size().min(1) as usize;
+                reader
+                    .read_at(0, &mut probe[..count])
+                    .map_err(|e| ConfigError::ImageRead {
+                        path: self.context.clone().into(),
+                        message: e.to_string(),
+                    })?;
+            }
+            return Ok(());
+        }
+        let mut parts = self.descriptor.into_iter().collect::<Vec<_>>();
+        for reader in &self.sources {
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 65536];
+            let mut offset = 0;
+            while offset < reader.size() {
+                let count = (reader.size() - offset).min(buffer.len() as u64) as usize;
+                reader.read_at(offset, &mut buffer[..count]).map_err(|e| {
+                    ConfigError::ImageRead {
+                        path: self.context.clone().into(),
+                        message: e.to_string(),
+                    }
+                })?;
+                hash.update(&buffer[..count]);
+                offset += count as u64;
+            }
+            parts.push(hash.finalize().into());
+        }
+        let digest = if self.descriptor.is_some() {
+            let mut hash = Sha256::new();
+            for part in &parts {
+                hash.update(part);
+            }
+            hash.finalize().into()
+        } else {
+            parts[0]
+        };
+        if let Some(expected) = self.expected {
+            if expected != digest {
+                if let Some(message) = self.mismatch_message {
+                    return Err(ConfigError::ImageRead {
+                        path: self.context.clone().into(),
+                        message: message.into(),
+                    });
+                }
+                return Err(ConfigError::DriveImageSha256 {
+                    drive_index: self.drive_index,
+                    expected: format!("{:x}", sha2::digest::Output::<Sha256>::from(expected)),
+                    actual: format!("{:x}", sha2::digest::Output::<Sha256>::from(digest)),
+                });
+            }
+        }
+        let _ = self.receipt.set((digest, parts));
+        Ok(())
+    }
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        self.receipt.get().map_or([0; 32], |r| r.0)
+    }
+    pub(crate) fn verified(&self) -> bool {
+        self.receipt.get().is_some()
+    }
+    pub(crate) fn parts(&self) -> &[[u8; 32]] {
+        self.receipt.get().map_or(&[], |r| r.1.as_slice())
+    }
+}
+
+/// One cooked data track over an immutable sector source. Verification precedes
+/// insertion; empty catalogue trays retain only readers and bounded metadata.
+#[derive(Clone)]
 pub struct IsoMedia {
-    base: crate::DiskBase,
-    sectors: journal::SparseOverlay,
+    identity: OpticalIdentity,
+    sectors: std::rc::Rc<std::cell::OnceCell<journal::SparseOverlay>>,
     tracks: [CdTrack; 1],
     name: String,
+}
+
+impl std::fmt::Debug for IsoMedia {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IsoMedia")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+struct SharedReader(std::rc::Rc<dyn unemu_core_api::ContentReader>);
+impl unemu_core_api::ContentReader for SharedReader {
+    fn size(&self) -> u64 {
+        self.0.size()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+        self.0.read_at(offset, buf)
+    }
 }
 
 /// Owned inline content transfers into the reader without copying its bytes.
@@ -57,40 +183,69 @@ impl IsoMedia {
         expected: Option<[u8; 32]>,
         name: String,
     ) -> Result<Self, ConfigError> {
-        let size = reader.size();
-        DriveKind::AtapiCdrom.check_image_len(0, size)?;
-        let mut hash = Sha256::new();
-        let mut buffer = [0; 65536];
-        let mut offset = 0;
-        while offset < size {
-            let count = (size - offset).min(buffer.len() as u64) as usize;
-            reader
-                .read_at(offset, &mut buffer[..count])
-                .map_err(iso_read_error)?;
-            hash.update(&buffer[..count]);
-            offset += count as u64;
+        let media = Self::unverified(reader, expected, name)?;
+        media.verify_identity()?;
+        Ok(media)
+    }
+
+    pub(crate) fn unverified(
+        reader: Box<dyn unemu_core_api::ContentReader>,
+        expected: Option<[u8; 32]>,
+        name: String,
+    ) -> Result<Self, ConfigError> {
+        DriveKind::AtapiCdrom.check_image_len(0, reader.size())?;
+        Ok(Self {
+            identity: OpticalIdentity::new(
+                vec![std::rc::Rc::from(reader)],
+                None,
+                expected,
+                "ISO content".into(),
+            ),
+            sectors: std::rc::Rc::default(),
+            tracks: [CdTrack {
+                number: 1,
+                start_lba: 0,
+                control_adr: 0x14,
+            }],
+            name,
+        })
+    }
+    fn verify_identity(&self) -> Result<(), ConfigError> {
+        self.identity.verify()?;
+        if self.sectors.get().is_none() {
+            let reader = self.identity.sources[0].clone();
+            let size = reader.size();
+            let base = crate::DiskBase::from_reader(
+                Box::new(SharedReader(reader)),
+                self.identity.digest(),
+                size,
+            )
+            .map_err(iso_read_error)?;
+            let _ = self
+                .sectors
+                .set(journal::SparseOverlay::new(std::rc::Rc::new(
+                    base.verified().clone(),
+                )));
         }
-        let digest: [u8; 32] = hash.finalize().into();
-        if let Some(expected) = expected {
-            if expected != digest {
-                return Err(ConfigError::DriveImageSha256 {
-                    drive_index: 0,
-                    expected: format!("{:x}", sha2::digest::Output::<Sha256>::from(expected)),
-                    actual: format!("{:x}", sha2::digest::Output::<Sha256>::from(digest)),
-                });
-            }
-        }
-        let base = crate::DiskBase::from_reader(reader, digest, size).map_err(iso_read_error)?;
-        Self::from_base(base, name)
+        Ok(())
     }
 
     /// Reuse a mount's fully verified base, including its open file identity.
     pub(crate) fn from_base(base: crate::DiskBase, name: String) -> Result<Self, ConfigError> {
         DriveKind::AtapiCdrom.check_image_len(0, base.len())?;
-        let sectors = journal::SparseOverlay::new(std::rc::Rc::new(base.verified().clone()));
+        let digest = base.sha256();
+        let identity = OpticalIdentity::new(
+            vec![std::rc::Rc::new(BaseReader(base.clone()))],
+            None,
+            Some(digest),
+            "ISO content".into(),
+        );
+        let _ = identity.receipt.set((digest, vec![digest]));
         Ok(Self {
-            base,
-            sectors,
+            identity,
+            sectors: std::rc::Rc::new(std::cell::OnceCell::from(journal::SparseOverlay::new(
+                std::rc::Rc::new(base.verified().clone()),
+            ))),
             tracks: [CdTrack {
                 number: 1,
                 start_lba: 0,
@@ -100,6 +255,21 @@ impl IsoMedia {
         })
     }
 }
+struct BaseReader(crate::DiskBase);
+impl unemu_core_api::ContentReader for BaseReader {
+    fn size(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+        use journal::SectorSource;
+        self.0
+            .verified()
+            .read_range(offset / 512, buf)
+            .map_err(|e| {
+                unemu_core_api::Error::new(unemu_core_api::ErrorKind::Content, e.to_string())
+            })
+    }
+}
 fn iso_read_error(error: impl std::fmt::Display) -> ConfigError {
     ConfigError::ImageRead {
         path: "ISO content".into(),
@@ -107,11 +277,17 @@ fn iso_read_error(error: impl std::fmt::Display) -> ConfigError {
     }
 }
 impl CdMedia for IsoMedia {
+    fn verify(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.verify_identity().map_err(|e| Box::new(e) as _)
+    }
+    fn identity_verified(&self) -> bool {
+        self.identity.verified()
+    }
     fn sha256(&self) -> [u8; 32] {
-        self.base.sha256()
+        self.identity.digest()
     }
     fn sector_count(&self) -> u32 {
-        (self.base.len() / 2048) as u32
+        (self.identity.sources[0].size() / 2048) as u32
     }
     fn tracks(&self) -> &[CdTrack] {
         &self.tracks
@@ -126,6 +302,8 @@ impl CdMedia for IsoMedia {
         }
         let mut sector = [0; 2048];
         self.sectors
+            .get()
+            .ok_or(CdReadError::Unreadable)?
             .read_range(u64::from(lba) * 4, &mut sector)
             .map_err(|_| CdReadError::Unreadable)?;
         Ok(sector)
@@ -158,6 +336,7 @@ pub(crate) fn mount(
                 entry.expected_sha256,
                 entry.name.clone(),
                 bases.get(start + i).and_then(Option::as_ref),
+                index,
             )?);
         }
         if list.empty {
@@ -171,11 +350,41 @@ pub(crate) fn mount(
             drive.expected_sha256,
             "ISO image".into(),
             bases.get(index).and_then(Option::as_ref),
+            index,
         )?);
         Some(0)
     };
+    if let Some(index) = inserted {
+        media[index].verify().map_err(verification_error)?;
+    }
     Atapi::new(cfg.base, cfg.control, media, inserted)
         .map_err(|_| ConfigError::InvalidAtaGeometry { drive_index: index }.into())
+}
+
+pub(crate) fn verification_error(error: Box<dyn std::error::Error + Send + Sync>) -> ConfigError {
+    match error.downcast::<ConfigError>() {
+        Ok(error) => *error,
+        Err(error) => iso_read_error(error),
+    }
+}
+
+pub(crate) fn open_iso(
+    mount: &dyn crate::Mount,
+    path: &std::path::Path,
+    expected: Option<[u8; 32]>,
+    name: String,
+    drive_index: usize,
+) -> Result<IsoMedia, ConfigError> {
+    let reader = mount
+        .content_reader(path)
+        .map_err(|e| ConfigError::ImageRead {
+            path: path.into(),
+            message: e.to_string(),
+        })?;
+    DriveKind::AtapiCdrom.check_image_len(drive_index, reader.size())?;
+    let mut media = IsoMedia::unverified(reader, expected, name)?;
+    media.identity.drive_index = drive_index;
+    Ok(media)
 }
 
 fn mount_iso(
@@ -183,7 +392,11 @@ fn mount_iso(
     expected: Option<[u8; 32]>,
     name: String,
     metadata: Option<&crate::assemble::DriveBase>,
+    drive_index: usize,
 ) -> Result<Box<dyn CdMedia>, ConfigError> {
+    if let Some(iso) = metadata.and_then(|m| m.iso.as_ref()) {
+        return Ok(Box::new((**iso).clone()));
+    }
     if let Some(ccd) = metadata.and_then(|m| m.ccd.as_ref()) {
         return Ok(Box::new((**ccd).clone()));
     }
@@ -193,11 +406,13 @@ fn mount_iso(
     if let Some(base) = metadata.and_then(|m| m.verified.as_ref()) {
         return Ok(Box::new(IsoMedia::from_base(base.clone(), name)?));
     }
-    Ok(Box::new(IsoMedia::new(
-        crate::assemble::load_image_bytes(source)?,
+    let mut media = IsoMedia::unverified(
+        Box::new(Bytes(crate::assemble::load_image_bytes(source)?)),
         expected,
         name,
-    )?))
+    )?;
+    media.identity.drive_index = drive_index;
+    Ok(Box::new(media))
 }
 
 impl crate::AssembledMachine {
@@ -242,6 +457,56 @@ mod tests {
     use super::*;
     use crate::{DiskBase, ImageBytes, JournalStore, Mount, MountError};
     use std::path::Path;
+
+    #[test]
+    fn cached_optical_identity_checks_every_retained_reader() {
+        struct Reader(std::rc::Rc<std::cell::Cell<bool>>);
+        impl unemu_core_api::ContentReader for Reader {
+            fn size(&self) -> u64 {
+                2048
+            }
+            fn read_at(&self, _: u64, buf: &mut [u8]) -> Result<(), unemu_core_api::Error> {
+                if self.0.get() {
+                    return Err(unemu_core_api::Error::new(
+                        unemu_core_api::ErrorKind::Storage,
+                        "reader unavailable",
+                    ));
+                }
+                buf.fill(0);
+                Ok(())
+            }
+        }
+        let errors: Vec<_> = (0..3)
+            .map(|_| std::rc::Rc::new(std::cell::Cell::new(false)))
+            .collect();
+        let identity = OpticalIdentity::new(
+            errors
+                .iter()
+                .map(|e| std::rc::Rc::new(Reader(e.clone())) as _)
+                .collect(),
+            Some([0; 32]),
+            None,
+            "disc".into(),
+        );
+        identity.verify().unwrap();
+        for error in &errors {
+            error.set(true);
+            assert!(identity.verify().is_err());
+            error.set(false);
+            identity.verify().unwrap();
+        }
+        let media =
+            IsoMedia::unverified(Box::new(Reader(errors[0].clone())), None, "disc.iso".into())
+                .unwrap();
+        let mut drive = Atapi::new(0x170, 0x376, vec![Box::new(media)], Some(0)).unwrap();
+        drive.change_medium(None).unwrap();
+        errors[0].set(true);
+        assert!(matches!(
+            drive.change_medium(Some(0)),
+            Err(CdChangeError::Verification(_))
+        ));
+        assert_eq!(drive.inserted(), None);
+    }
 
     struct ReaderMount(DiskBase);
     impl Mount for ReaderMount {

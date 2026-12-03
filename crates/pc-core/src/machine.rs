@@ -1033,7 +1033,11 @@ impl Machine for PcMachine {
                                     .map(|m| {
                                         MediumInfo::new(
                                             m.name(),
-                                            m.sha256(),
+                                            if m.identity_verified() {
+                                                m.sha256()
+                                            } else {
+                                                [0; 32]
+                                            },
                                             u64::from(m.sector_count()) * 2048,
                                             "iso",
                                             WriteKind::ReadOnly,
@@ -1165,10 +1169,14 @@ impl Machine for PcMachine {
             } else {
                 DeviceId::Ide
             };
-            return self
-                .assembled
-                .change_cdrom(controller, action)
-                .map_err(|e| error(ErrorKind::Usage, e));
+            let result = self.assembled.change_cdrom(controller, action);
+            if let Err(devices::atapi::CdChangeError::Verification(source)) = &result {
+                // Sessions ignore refused media operations, so preserve verification
+                // failures in their normal diagnostics without stopping the guest.
+                self.messages
+                    .push(Message::new(MessageLevel::Warning, source.to_string()));
+            }
+            return result.map_err(|e| error(ErrorKind::Usage, e));
         }
         let old = self.inserted_floppy(usize::from(unit));
         let same = match action {
