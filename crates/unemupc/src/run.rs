@@ -18,35 +18,6 @@ pub enum FirmwareStore {
     Root(PathBuf),
 }
 
-pub(super) fn check_machine(
-    path: &std::path::Path,
-    options: assembly::AssemblyOptions,
-    rom_dirs: &[PathBuf],
-    errors: &mut impl Write,
-) -> anyhow::Result<u8> {
-    let roots = rom_dirs
-        .iter()
-        .map(|path| {
-            machine_file::firmware_discovery::FirmwareRoot::new(
-                path,
-                machine_file::firmware_discovery::RootOrigin::CommandLine,
-            )
-        })
-        .collect::<Vec<_>>();
-    let mut warnings = Vec::new();
-    let result =
-        machine_file::load_for_assembly_with_firmware_roots(path, options, &roots, &mut warnings);
-    for warning in warnings {
-        writeln!(errors, "warning: {warning}")?;
-    }
-    let mut loaded = result?;
-    loaded.jit_backend = Some(jit_backend());
-    for note in loaded.check()? {
-        writeln!(errors, "{note}")?;
-    }
-    Ok(0)
-}
-
 /// The JIT backend this program hands the core for `cpu.engine = "jit"`:
 /// x86jit-cranelift's, whose compile thread does background tier-up. The
 /// core links no code generator itself (core-contract.md §12.7). After
@@ -54,8 +25,8 @@ pub(super) fn check_machine(
 /// to the jitdump file.
 pub fn jit_backend() -> assembly::JitBackendFactory {
     assembly::JitBackendFactory(|| {
-        let backend = pc_harness::jit_backend();
-        crate::jitdump::attach(&backend);
+        let backend = pc_harness::jit_backend_unprofiled();
+        crate::jitdump::attach_enabled(&backend);
         Box::new(backend)
     })
 }
@@ -70,6 +41,9 @@ pub fn enable_jitdump(
     errors: &mut (impl Write + ?Sized),
 ) -> anyhow::Result<()> {
     let Some(dir) = dir else {
+        if loaded.config.cpu.engine == assembly::CpuEngine::Jit {
+            crate::jitdump::enable_from_env(errors)?;
+        }
         return Ok(());
     };
     if loaded.config.cpu.engine != assembly::CpuEngine::Jit {

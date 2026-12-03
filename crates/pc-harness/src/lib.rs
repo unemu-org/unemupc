@@ -48,10 +48,16 @@ use video::{render_text_mode, Frame, TextGrid, TextModeState};
 /// throughput without changing guest results; boot and DOOM stayed within noise.
 /// See `backlog/docs/design/machine-files.md` §CPU engine.
 pub fn jit_backend() -> x86jit_cranelift::JitBackend {
-    let backend = x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None)
-        .with_compile_workers(1);
+    let backend = jit_backend_unprofiled();
     jitdump::attach(&backend);
     backend
+}
+
+/// Build the shared host JIT with profiling left to the caller, so an embedding
+/// command can initialize its profiler through its own diagnostic stream.
+pub fn jit_backend_unprofiled() -> x86jit_cranelift::JitBackend {
+    x86jit_cranelift::JitBackend::with_opt_level(x86jit_cranelift::OptLevel::None)
+        .with_compile_workers(1)
 }
 
 /// Consecutive halted PIT clocks with no interrupt before the boot machine
@@ -1344,6 +1350,12 @@ pub fn run_floppy_boot() -> Result<Vec<u8>> {
 /// timer vector. The PIC detects edges (Intel 8259A datasheet, Edge and Level
 /// Triggered Modes).
 pub fn run_boot(blob: &[u8]) -> Result<Vec<u8>> {
+    run_boot_with_warnings(blob, &mut std::io::stderr())
+}
+
+/// Run the PC/AT boot demonstration with persistence warnings owned by the
+/// caller. See [`run_boot`] for the board and interrupt wiring.
+pub fn run_boot_with_warnings(blob: &[u8], warnings: &mut impl std::io::Write) -> Result<Vec<u8>> {
     let config = assembly::at_boot(blob.to_vec());
     let mut assembled =
         assemble_with_observation(&config, &serial_policy()).context("assembling boot machine")?;
@@ -1354,7 +1366,7 @@ pub fn run_boot(blob: &[u8]) -> Result<Vec<u8>> {
         .run_session(&RunPolicy::natural(None, Some(BOOT_IDLE_LIMIT)))
         .context("running machine")?;
 
-    finish_persistence(&mut assembled, &mut std::io::stderr())?;
+    finish_persistence(&mut assembled, warnings)?;
     capture_serial(&assembled.observation)
 }
 

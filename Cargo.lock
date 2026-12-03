@@ -744,7 +744,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1177,7 +1177,7 @@ dependencies = [
 [[package]]
 name = "machine-view"
 version = "0.0.4"
-source = "git+https://github.com/unemu-org/unemu-host?rev=1900570885ffcb3ce5eea8ffff22dbe56c15f17c#1900570885ffcb3ce5eea8ffff22dbe56c15f17c"
+source = "git+https://github.com/unemu-org/unemu-host?rev=a4f7193789d1d9651f885649596bb532e94cf0cf#a4f7193789d1d9651f885649596bb532e94cf0cf"
 dependencies = [
  "cpal",
  "objc2 0.6.5",
@@ -1892,7 +1892,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2330,13 +2330,13 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "unemu-core-api"
-version = "0.6.0"
-source = "git+https://github.com/unemu-org/unemu-core-api?rev=a4ec90098e7ca0bc7ce60b2d20af43f140eb3960#a4ec90098e7ca0bc7ce60b2d20af43f140eb3960"
+version = "0.7.0"
+source = "git+https://github.com/unemu-org/unemu-core-api?rev=12a8b61cebf5374173de842cf6673629621204d1#12a8b61cebf5374173de842cf6673629621204d1"
 
 [[package]]
 name = "unemu-core-files"
-version = "0.6.0"
-source = "git+https://github.com/unemu-org/unemu-core-api?rev=a4ec90098e7ca0bc7ce60b2d20af43f140eb3960#a4ec90098e7ca0bc7ce60b2d20af43f140eb3960"
+version = "0.7.0"
+source = "git+https://github.com/unemu-org/unemu-core-api?rev=12a8b61cebf5374173de842cf6673629621204d1#12a8b61cebf5374173de842cf6673629621204d1"
 dependencies = [
  "unemu-core-api",
 ]
@@ -2361,7 +2361,7 @@ dependencies = [
 [[package]]
 name = "unemu-test-core"
 version = "0.0.4"
-source = "git+https://github.com/unemu-org/unemu-host?rev=1900570885ffcb3ce5eea8ffff22dbe56c15f17c#1900570885ffcb3ce5eea8ffff22dbe56c15f17c"
+source = "git+https://github.com/unemu-org/unemu-host?rev=a4f7193789d1d9651f885649596bb532e94cf0cf#a4f7193789d1d9651f885649596bb532e94cf0cf"
 dependencies = [
  "unemu-core-api",
 ]
@@ -2382,6 +2382,7 @@ dependencies = [
  "pc-harness",
  "toml",
  "unemu-core-api",
+ "unemu-core-files",
  "unemu-pc-core",
  "video",
  "x86jit-cranelift",
@@ -2665,7 +2666,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

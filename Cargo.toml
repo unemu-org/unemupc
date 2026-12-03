@@ -38,8 +38,8 @@ publish = false
 gdbstub = { version = "=0.7.10", default-features = false, features = ["std"] }
 iced-x86 = { version = "=1.21.0", default-features = false, features = ["std", "decoder", "intel"] }
 unemupc = { path = "crates/unemupc", version = "0.0.5" }
-machine-view = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "1900570885ffcb3ce5eea8ffff22dbe56c15f17c" }
-unemu-test-core = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "1900570885ffcb3ce5eea8ffff22dbe56c15f17c" }
+machine-view = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "a4f7193789d1d9651f885649596bb532e94cf0cf" }
+unemu-test-core = { version = "0.0.4", git = "https://github.com/unemu-org/unemu-host", rev = "a4f7193789d1d9651f885649596bb532e94cf0cf" }
 winit = "0.30"
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
 # The viewer's macOS window colour space, at the version machine-view already uses.
@@ -70,10 +70,10 @@ x86jit-cranelift = { version = "0.4", git = "https://github.com/unemu-org/x86jit
 # pin is an exact revision, moved together with every pinned core. A bare path
 # dependency breaks nix build and CI. To develop against a local checkout of the
 # contract, add a gitignored [patch] override instead of editing this line.
-unemu-core-api = { version = "0.6", git = "https://github.com/unemu-org/unemu-core-api", rev = "a4ec90098e7ca0bc7ce60b2d20af43f140eb3960" }
+unemu-core-api = { version = "0.7", git = "https://github.com/unemu-org/unemu-core-api", rev = "12a8b61cebf5374173de842cf6673629621204d1" }
 # The contract's storage and content over host files, from the contract's
 # repository at the same revision: it depends on that copy of the contract.
-unemu-core-files = { version = "0.6", git = "https://github.com/unemu-org/unemu-core-api", rev = "a4ec90098e7ca0bc7ce60b2d20af43f140eb3960" }
+unemu-core-files = { version = "0.7", git = "https://github.com/unemu-org/unemu-core-api", rev = "12a8b61cebf5374173de842cf6673629621204d1" }
 # Internal crates share the workspace version.
 assembly = { path = "crates/assembly", version = "0.0.5" }
 device = { path = "crates/device", version = "0.0.5" }

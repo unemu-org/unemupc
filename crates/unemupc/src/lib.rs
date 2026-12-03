@@ -5,6 +5,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod command_line;
+pub use command_line::{MachineLoader, PcCommandLine, StandaloneLoader};
+
 pub mod jitdump;
 pub mod journal;
 pub mod run;
@@ -60,7 +63,7 @@ pub fn parse(args: &[OsString]) -> Option<Result<Command, &'static str>> {
     parse_words(args, false)
 }
 
-/// Parse the frontend's file run, including its firmware-store selection.
+/// Parse core commands, accepting firmware-store selection for frontend runs.
 /// The library only carries that selection; the frontend prepares the file.
 pub fn parse_with_store(args: &[OsString]) -> Option<Result<Command, &'static str>> {
     parse_words(args, true)
@@ -103,16 +106,16 @@ fn machine_words(args: &[OsString], with_store: bool) -> Result<Option<Command>,
     {
         return Err("--rom-dir requires run or machine check");
     }
-    if !with_store && frontend.len() == 1 && frontend[0] == "--boot" {
+    if frontend.len() == 1 && frontend[0] == "--boot" {
         return Ok(Some(Command::Boot));
     }
-    if !with_store && frontend.len() == 2 && frontend[0] == "--bios" {
+    if frontend.len() == 2 && frontend[0] == "--bios" {
         return Ok(Some(Command::Bios {
             path: frontend[1].into(),
             options,
         }));
     }
-    if !with_store && frontend.first().is_some_and(|arg| *arg == "machine") {
+    if frontend.first().is_some_and(|arg| *arg == "machine") {
         return if frontend.len() == 3
             && frontend[1] == "check"
             && !frontend[2].is_empty()
@@ -256,11 +259,29 @@ pub fn execute_with_loader(
         &mut dyn Write,
     ) -> anyhow::Result<machine_file::LoadedMachine>,
 ) -> anyhow::Result<u8> {
+    execute_with_host_loader(command, output, errors, |path, options, dirs, _, errors| {
+        load(path, options, dirs, errors)
+    })
+}
+
+fn execute_with_host_loader(
+    command: Command,
+    output: &mut impl Write,
+    errors: &mut impl Write,
+    load: impl FnOnce(
+        &std::path::Path,
+        assembly::AssemblyOptions,
+        &[PathBuf],
+        &FirmwareStore,
+        &mut dyn Write,
+    ) -> anyhow::Result<machine_file::LoadedMachine>,
+) -> anyhow::Result<u8> {
     let line = |error: &dyn std::fmt::Display| anyhow::Error::msg(error.to_string());
     match command {
         Command::Journal(command) => Ok(journal::run(command, output, errors)),
         Command::Boot => {
-            let serial = pc_harness::run_boot(pc_harness::BOOT_PROGRAM).map_err(|e| line(&e))?;
+            let serial = pc_harness::run_boot_with_warnings(pc_harness::BOOT_PROGRAM, errors)
+                .map_err(|e| line(&e))?;
             output.write_all(&serial).map_err(|e| line(&e))?;
             Ok(0)
         }
@@ -270,9 +291,18 @@ pub fn execute_with_loader(
             path,
             options,
             rom_dirs,
-        } => run::check_machine(&path, options, &rom_dirs, errors).map_err(|e| line(&e)),
+        } => {
+            let mut loaded = load(&path, options, &rom_dirs, &FirmwareStore::Default, errors)
+                .map_err(|error| line(&error))?;
+            loaded.jit_backend.get_or_insert_with(run::jit_backend);
+            run::enable_jitdump(&loaded, None, errors)?;
+            for note in loaded.check().map_err(|error| line(&error))? {
+                writeln!(errors, "{note}")?;
+            }
+            Ok(0)
+        }
         Command::Run {
-            store: _,
+            store,
             path,
             rom_dirs,
             max_steps,
@@ -287,7 +317,8 @@ pub fn execute_with_loader(
             gdb,
             options,
         } => {
-            let mut loaded = load(&path, options, &rom_dirs, errors).map_err(|e| line(&e))?;
+            let mut loaded =
+                load(&path, options, &rom_dirs, &store, errors).map_err(|e| line(&e))?;
             // A frontend's own loader gets the same JIT as the standalone one.
             loaded.jit_backend.get_or_insert_with(run::jit_backend);
             #[cfg(feature = "gdb")]
@@ -328,36 +359,12 @@ pub fn execute_with_loader(
 }
 /// Run the standalone command line, returning its process exit code.
 pub fn run(args: &[OsString], output: &mut impl Write, errors: &mut impl Write) -> u8 {
-    let result = if args.is_empty() {
-        output
-            .write_all(usage().as_bytes())
-            .map(|()| 0)
-            .map_err(anyhow::Error::from)
-    } else if matches!(args, [arg] if arg == "--version" || arg == "--about") {
-        output
-            .write_all(notice().as_bytes())
-            .map(|()| 0)
-            .map_err(anyhow::Error::from)
-    } else {
-        let command = match parse(args).unwrap_or(Err("unknown or extra arguments")) {
-            Ok(command) => command,
-            Err(error) => {
-                let _ = writeln!(errors, "{}{error}", usage());
-                return 2;
-            }
-        };
-        execute_with_loader(command, output, errors, |path, options, dirs, errors| {
-            run::load_machine(path, options, dirs, errors)
-        })
-    };
-    let _ = jitdump::report_lost(errors);
-    match result {
-        Ok(code) => code,
-        Err(error) => {
-            let _ = writeln!(errors, "{error:#}");
-            1
-        }
-    }
+    use unemu_core_files::command::{CommandIo, CommandLine};
+    PcCommandLine::standalone(&mut StandaloneLoader).run(
+        args,
+        "unemupc",
+        &mut CommandIo::new(output, errors),
+    )
 }
 
 /// The core's identity and the notices of the components compiled into it.
@@ -394,48 +401,58 @@ fn commit_line(commit: Option<&str>) -> String {
     }
 }
 
-/// The frontend's remaining machine usage lines, before image import.
+/// Machine run usage rendered with the caller's command prefix.
 #[macro_export]
 macro_rules! machine_usage {
-    ($($tail:literal),* $(,)?) => {
-        concat!(
-            "       unemu run --machine FILE [--store DIR | --no-store] [--rom-dir DIR]... [--max-steps N] [--idle-limit N] [--diag-at N] [--trace-exceptions] [--turbo] [--print CARD] [--cpu-engine interpreter|jit] [--jitdump [DIR]] [--allow-unlisted-firmware]\n",
+    ($invocation:expr $(, $tail:literal)* $(,)?) => {
+        format!(concat!(
+            "       {} run --machine FILE [--store DIR | --no-store] [--rom-dir DIR]... [--max-steps N] [--idle-limit N] [--diag-at N] [--trace-exceptions] [--turbo] [--print CARD] [--cpu-engine interpreter|jit] [--jitdump [DIR]] [--allow-unlisted-firmware]\n",
             "         --diag-at N writes the machine's diagnostic report to stderr when the run reaches step N (the unit of --max-steps), then runs on\n",
             "         --cpu-engine interpreter|jit runs the CPU on that engine instead of the machine file's cpu.engine (default interpreter); both give the same guest results, the jit is faster on 32-bit code and refuses an 80286\n",
             "         --jitdump [DIR] writes jit-<pid>.dump in DIR (default the current directory) so a host profiler such as samply names the jit's compiled guest code; code bytes are written as zeros; no effect on the interpreter engine\n",
-            "         --trace-exceptions writes the exceptions and interrupts the guest takes to stderr when the run ends: the last 10000 entries, each with the registers of the interrupted code (the bytes at CS:IP as at the end of each run slice), consecutive identical deliveries folded into one with a count and the last one's registers, and a summary per vector\n", $($tail),*)
+            "         --trace-exceptions writes the exceptions and interrupts the guest takes to stderr when the run ends: the last 10000 entries, each with the registers of the interrupted code (the bytes at CS:IP as at the end of each run slice), consecutive identical deliveries folded into one with a count and the last one's registers, and a summary per vector\n", $($tail),*), $invocation)
     };
 }
 
-pub const FRONTEND_MACHINE_USAGE: &str = machine_usage!();
+/// Journal usage rendered with the caller's command prefix.
+pub fn journal_usage(invocation: &str) -> String {
+    format!(concat!(
+        "       {invocation} media generations --base IMG --journal J\n",
+        "       {invocation} media verify --base IMG --journal J [--repair-tail --backup PATH]\n",
+        "       {invocation} media rollback --base IMG --journal J --to N --backup PATH\n",
+        "       {invocation} media commit (alias compact) --base IMG --journal J --to N --output OUT\n",
+    ), invocation = invocation)
+}
 
-/// Journal usage shared with the frontend; keep command words and ordering equal.
-pub const JOURNAL_USAGE: &str = concat!(
-    "       unemu media generations --base IMG --journal J\n",
-    "       unemu media verify --base IMG --journal J [--repair-tail --backup PATH]\n",
-    "       unemu media rollback --base IMG --journal J --to N --backup PATH\n",
-    "       unemu media commit (alias compact) --base IMG --journal J --to N --output OUT\n",
-);
-
-/// Standalone usage names the core and offers no frontend store options.
+/// Standalone usage with the executable's default prefix and option policy.
 pub fn usage() -> String {
+    usage_for("unemupc", false)
+}
+
+fn usage_for(invocation: &str, with_store: bool) -> String {
+    let machine = machine_usage!(invocation);
+    let machine = if with_store {
+        machine
+    } else {
+        machine.replace(" [--store DIR | --no-store]", "")
+    };
     let text = format!(
         concat!(
-            "       unemu --boot (Real16 timer demo)\n",
-            "       unemu --version | --about\n",
-            "       unemu --bios PATH [--allow-unlisted-firmware]\n",
-            "       unemu machine check FILE [--allow-unlisted-firmware] [--rom-dir DIR]...\n",
-            "{}{}",
-            "DOS boot and interactive sessions: see crates/pc-harness/tests/*dos*golden.rs\n",
-        ),
-        FRONTEND_MACHINE_USAGE, JOURNAL_USAGE
+        "usage: {invocation} --boot (Real16 timer demo)\n",
+        "       {invocation} --version | --about\n",
+        "       {invocation} --bios PATH [--allow-unlisted-firmware]\n",
+        "       {invocation} machine check FILE [--allow-unlisted-firmware] [--rom-dir DIR]...\n",
+        "{machine}{journal}",
+        "DOS boot and interactive sessions: see crates/pc-harness/tests/*dos*golden.rs\n",
+    ),
+        invocation = invocation,
+        machine = machine,
+        journal = journal_usage(invocation)
     );
     #[cfg(feature = "gdb")]
     let text = text.replace("[--jitdump [DIR]]", "[--jitdump [DIR]] [--gdb ADDR [--gdb-at N]]")
         + "         --gdb ADDR binds loopback only and waits at step N (default 0); interactive debugging enables guest content and selects the interpreter\n";
-    text.replacen("       ", "usage: ", 1)
-        .replace("unemu", "unemupc")
-        .replace(" [--store DIR | --no-store]", "")
+    text
 }
 
 #[cfg(test)]

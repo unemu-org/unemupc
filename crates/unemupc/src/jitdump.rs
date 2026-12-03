@@ -24,5 +24,5 @@
 //! This wiring lives in the host program: the core links no code generator and
 //! reads no host clock (`backlog/docs/design/core-contract.md` § 12.2 and § 12.7).
 
-pub(crate) use pc_harness::jitdump::attach;
+pub(crate) use pc_harness::jitdump::{attach_enabled, enable_from_env};
 pub use pc_harness::jitdump::{enable, report_lost, SAMPLY_PATH_LIMIT};

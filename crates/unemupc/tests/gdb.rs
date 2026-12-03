@@ -67,7 +67,7 @@ fn flags_usage_missing_values_and_step_parsing() {
     let usage = unemupc::usage();
     assert!(usage.contains("--gdb ADDR [--gdb-at N]"));
     assert!(usage.contains("guest content"));
-    assert!(!unemupc::FRONTEND_MACHINE_USAGE.contains("--gdb"));
+    assert!(!unemupc::machine_usage!("unemu").contains("--gdb"));
 }
 
 #[cfg(feature = "gdb")]

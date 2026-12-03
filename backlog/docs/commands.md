@@ -26,6 +26,33 @@ cargo run --offline -p unemupc -- --version
 cargo run --offline -p unemupc -- --about
 ```
 
+Both entry points use the host-side `PcCommandLine` parser and executor under
+contract 0.7. A front end that registers the PC provider exposes the same family:
+
+```sh
+unemupc machine check machines/at-freedos.toml
+unemu core unemupc machine check machines/at-freedos.toml
+unemupc run --machine machines/at-freedos.toml --max-steps 100
+unemu core unemupc run --machine machines/at-freedos.toml --max-steps 100
+unemu core unemupc run --machine machine.toml --store images --rom-dir roms
+```
+
+The embedded provider binds the front end's typed `MachineLoader`; it retains
+store selection (`Default`, `Disabled`, or an explicit root), ordered ROM
+search directories, assembly options and preparation warnings. `machine check`
+also uses that loader, with default store selection, before inspecting the
+unassembled machine. A loader refusal is final. `PcCommandLine::new` accepts
+run store flags; `PcCommandLine::standalone` preserves standalone refusals and
+uses `StandaloneLoader` over `run::load_machine`. These commands add no store
+service dependency to the PC crate. Direct `--bios PATH` and offline journal
+commands keep their explicit file paths rather than resolving a machine file.
+
+Empty arguments, `--help` and `-h` print usage to stdout and return 0. Parse
+errors print usage and a diagnostic to stderr and return 2; execution or host
+I/O failures return 1. Both borrowed streams are flushed on every return.
+Usage renders the supplied invocation prefix directly, and notices identify
+the PC core under either entry point.
+
 `unemupc` runs without the frontend's store, registry or recipes.
 The journal commands use exit codes: 0 success, 1 host/storage failure,
 2 usage/configuration refusal, 3 recovery needed. `compact` aliases `commit`;

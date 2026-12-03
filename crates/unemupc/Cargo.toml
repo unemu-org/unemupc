@@ -24,6 +24,7 @@ pc-harness = { path = "../pc-harness", version = "0.0.5" }
 machine-file.workspace = true
 unemu-pc-core.workspace = true
 unemu-core-api.workspace = true
+unemu-core-files.workspace = true
 assembly.workspace = true
 machine.workspace = true
 device.workspace = true

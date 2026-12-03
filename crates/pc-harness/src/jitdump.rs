@@ -116,11 +116,24 @@ pub fn enable(dir: &Path) -> io::Result<PathBuf> {
 /// same zero-filled writer for standalone harness tests and examples; the
 /// directory must already exist. An unset variable leaves profiling off.
 pub fn attach(backend: &x86jit_cranelift::JitBackend) {
+    let _ = enable_from_env(&mut io::stderr());
+    attach_enabled(backend);
+}
+
+/// Initialize profiling selected by `UNEMUPC_JITDUMP_DIR`, reporting optional
+/// setup failures through the caller's stream. Diagnostic write failures propagate.
+pub fn enable_from_env(errors: &mut (impl Write + ?Sized)) -> io::Result<()> {
     if let Some(dir) = std::env::var_os("UNEMUPC_JITDUMP_DIR") {
         if enable(Path::new(&dir)).is_err() {
-            eprintln!("warning: harness jitdump unavailable");
+            writeln!(errors, "warning: harness jitdump unavailable")?;
         }
     }
+    Ok(())
+}
+
+/// Attach only the already enabled profiler. Backend factories use this after
+/// setup so resets cannot emit diagnostics outside the command's streams.
+pub fn attach_enabled(backend: &x86jit_cranelift::JitBackend) {
     let Some(dump) = ACTIVE.get().cloned() else {
         return;
     };

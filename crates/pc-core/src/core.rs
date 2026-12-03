@@ -53,7 +53,7 @@ static NOTICES: [Notice; 2] = [
 ];
 
 static DESCRIPTION: CoreDescription = CoreDescription::new(
-    ContractVersion::new(0, 6),
+    ContractVersion::new(0, 7),
     "unemupc",
     "unemupc",
     env!("CARGO_PKG_VERSION"),
