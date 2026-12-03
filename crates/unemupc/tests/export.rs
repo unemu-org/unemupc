@@ -66,12 +66,16 @@ fn launch_from_file(
     let mut index = 0;
     image::drive_tables(&mut hardware, |controller, kind, _| -> image::Result<()> {
         let drive = &machine.drives[index];
-        let assembly::ImageSource::Inline(bytes) = &drive.image else {
-            panic!("fixture disk must be inline")
+        let bytes = match &drive.image {
+            assembly::ImageSource::Inline(bytes) => std::borrow::Cow::Borrowed(bytes.as_slice()),
+            assembly::ImageSource::File(path) => {
+                std::borrow::Cow::Owned(std::fs::read(path).unwrap())
+            }
+            _ => panic!("fixture disk must have image bytes"),
         };
         let id = format!("disk-{index}");
         index += 1;
-        let digest = image::Digest::of(bytes);
+        let digest = image::Digest::of(&bytes);
         let slot = SlotId(drive.unit + if kind == "ide" { 2 } else { 0 });
         readers.insert(slot, bytes.to_vec());
         media.push(image::Medium {

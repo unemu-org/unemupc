@@ -34,9 +34,10 @@ pub(crate) fn board_model(model: v1::BoardModel) -> BoardModel {
 /// Image I/O seam: everything the lowering asks of the host goes through it.
 ///
 /// Lowering verifies each referenced image through this seam, including
-/// synthetic bytes supplied by tests. Volatile/readonly bytes are retained inline;
-/// file-backed optical catalogues retain paths and optional pins for first-insert
-/// verification; journal bases retain paths and verified digests for mounting.
+/// synthetic bytes supplied by tests. Volatile bytes and readonly floppies stay
+/// inline; hosts can retain verified readonly HDD and single ISO file sources.
+/// Optical catalogues retain paths and optional pins for first-insert verification;
+/// journal bases retain paths and verified digests for mounting.
 /// Journal reads require a reader that can verify a base, so the journal remains bound to a
 /// reproducible immutable base. Paths resolve against the defining layer's directory.
 ///
@@ -63,8 +64,15 @@ pub trait ImageReader {
     }
 
     /// Keep optical sources as mount keys. Hosts use this to defer full-disc
-    /// verification until insertion; byte-only synthetic readers keep eager checks.
+    /// verification until insertion for lists; single images use
+    /// `verify_journal_base`. Byte-only synthetic readers keep eager checks.
     fn optical_file_sources(&self) -> bool {
+        false
+    }
+
+    /// Keep readonly fixed disks file-backed so hosts can reuse verified bases.
+    /// Byte-only readers keep the default inline representation.
+    fn readonly_file_sources(&self) -> bool {
         false
     }
 
@@ -1014,6 +1022,22 @@ impl<R: ImageReader> Context<'_, R> {
                         }
                         self.image_paths.push(path.clone());
                         (ImageSource::File(path), Some(verified.sha256))
+                    } else if self.reader.optical_file_sources() {
+                        let (length, digest) = self.journal_image(
+                            &format!("{field}.image"),
+                            Some(image),
+                            pin,
+                            &format!("{field}.sha256"),
+                        )?;
+                        drive_kind
+                            .check_image_len(drives.len(), length)
+                            .map_err(|e| self.validation_error(e))?;
+                        (
+                            ImageSource::File(
+                                self.origins.image_path(&format!("{field}.image"), image),
+                            ),
+                            Some(digest),
+                        )
                     } else {
                         let (bytes, digest) = self.image(
                             &format!("{field}.image"),
@@ -1041,6 +1065,29 @@ impl<R: ImageReader> Context<'_, R> {
                 let empty = drive.empty.unwrap_or(entries.is_empty());
                 if entries.is_empty() && !empty {
                     return Err(self.error(&drive_field, "empty=false requires an image"));
+                }
+                if drive.media.is_none()
+                    && !empty
+                    && entries.len() == 1
+                    && self.reader.optical_file_sources()
+                    && drive.image.as_deref().is_some_and(|image| {
+                        !Path::new(image).extension().is_some_and(|extension| {
+                            extension.eq_ignore_ascii_case("cue")
+                                || extension.eq_ignore_ascii_case("ccd")
+                        })
+                    })
+                {
+                    let entry = entries.remove(0);
+                    drives.push(DriveConfig {
+                        media: None,
+                        controller: device.id,
+                        unit,
+                        kind: drive_kind,
+                        image: entry.image,
+                        expected_sha256: entry.expected_sha256,
+                        write: assembly::WriteMode::ReadOnly,
+                    });
+                    continue;
                 }
                 drives.push(DriveConfig {
                     media: Some(assembly::FloppyMediaList {
@@ -1215,8 +1262,11 @@ impl<R: ImageReader> Context<'_, R> {
                 });
                 continue;
             }
-            let journal = matches!(write, assembly::WriteMode::Journal { .. });
-            let (length, digest, bytes) = if journal {
+            let file_base = matches!(write, assembly::WriteMode::Journal { .. })
+                || (write == assembly::WriteMode::ReadOnly
+                    && matches!(drive_kind, DriveKind::HardDisk { .. })
+                    && self.reader.readonly_file_sources());
+            let (length, digest, bytes) = if file_base {
                 let (length, digest) = self.journal_image(
                     &format!("{drive_field}.image"),
                     drive.image.as_deref(),
@@ -1234,8 +1284,7 @@ impl<R: ImageReader> Context<'_, R> {
                 )?;
                 (bytes.len() as u64, digest, bytes)
             };
-            let image = if journal {
-                // Assembly needs the base path to reject aliases and mount the journal.
+            let image = if file_base {
                 if let Err(error) = drive_kind.check_image_len(drives.len(), length) {
                     return Err(self.validation_error(error));
                 }
@@ -1253,7 +1302,7 @@ impl<R: ImageReader> Context<'_, R> {
                 unit,
                 kind: drive_kind,
                 image,
-                expected_sha256: journal.then_some(digest),
+                expected_sha256: file_base.then_some(digest),
                 write,
             });
         }

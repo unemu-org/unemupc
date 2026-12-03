@@ -345,10 +345,18 @@ pub(crate) fn mount(
             Some(list.inserted)
         }
     } else {
+        let name = match &drive.image {
+            crate::ImageSource::File(path) => path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            _ => "ISO image".into(),
+        };
         media.push(mount_iso(
             &drive.image,
             drive.expected_sha256,
-            "ISO image".into(),
+            name,
             bases.get(index).and_then(Option::as_ref),
             index,
         )?);

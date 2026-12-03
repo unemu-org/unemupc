@@ -8,8 +8,9 @@
 //! cycle-exact timing requests receive positioned diagnostics.
 //!
 //! Complete documents lower to `assembly::MachineConfig` with board/card
-//! defaults and images checked with SHA-256 during lowering. Single volatile/readonly
-//! images remain inline. Frontend loads retain verified disk descriptors through assembly.
+//! defaults and images checked with SHA-256 during lowering. Volatile images and
+//! readonly floppies remain inline. Frontend loads retain verified disk descriptors
+//! through assembly; host hash indexes can reuse unchanged base identities.
 //! Assembly owns hardware validation. Inheritance resolves before lowering.
 //! This crate does not model hardware registers.
 //!
@@ -253,6 +254,10 @@ impl ImageReader for FileImageReader {
         true
     }
 
+    fn readonly_file_sources(&self) -> bool {
+        true
+    }
+
     fn validate_machine(
         &self,
         config: &assembly::MachineConfig,
@@ -264,7 +269,7 @@ impl ImageReader for FileImageReader {
     }
 
     fn verify_journal_base(&mut self, path: &Path) -> std::io::Result<JournalBase> {
-        journal_files::VerifiedBase::open(path).map(|base| journal_base(&base))
+        mount::open_base(path).map(|base| journal_base(&base))
     }
 
     fn verify_cue(&mut self, path: &Path) -> std::io::Result<JournalBase> {
@@ -382,6 +387,10 @@ impl ImageReader for LaunchImageReader<'_> {
         true
     }
 
+    fn readonly_file_sources(&self) -> bool {
+        true
+    }
+
     fn validate_machine(
         &self,
         config: &assembly::MachineConfig,
@@ -410,7 +419,7 @@ impl ImageReader for LaunchImageReader<'_> {
             base.check_unchanged()?;
             return Ok(journal_base(base));
         }
-        let base = journal_files::VerifiedBase::open(path)?;
+        let base = mount::open_base(path)?;
         let answer = journal_base(&base);
         self.bases.insert(path.into(), base);
         Ok(answer)

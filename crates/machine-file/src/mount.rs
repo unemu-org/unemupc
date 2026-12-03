@@ -12,10 +12,38 @@ use std::{
 /// a medium appended by path uses.
 ///
 /// Bases the caller verified already are taken from its table by path and
-/// never hashed again; every other base is hashed in full when it is mounted.
-#[derive(Clone, Debug, Default)]
+/// never hashed again; other bases reuse the persistent index when eligible.
+#[derive(Clone, Debug)]
 pub struct FileMount {
     verified: BTreeMap<PathBuf, journal_files::VerifiedBase>,
+    base_hash_cache: Option<PathBuf>,
+}
+
+impl Default for FileMount {
+    fn default() -> Self {
+        Self {
+            verified: BTreeMap::new(),
+            base_hash_cache: base_hash_cache_path(),
+        }
+    }
+}
+
+pub(crate) fn base_hash_cache_path() -> Option<PathBuf> {
+    if cfg!(any(test, feature = "test-support"))
+        || std::env::var_os("CI").is_some()
+        || std::env::var_os("UNEMUPC_BASE_HASH_CACHE").is_some_and(|value| value == "0")
+    {
+        return None;
+    }
+    crate::firmware_discovery::firmware_cache_path()
+        .map(|path| path.with_file_name("base-index.v1"))
+}
+
+pub(crate) fn open_base(path: &Path) -> std::io::Result<journal_files::VerifiedBase> {
+    journal_files::base_cache::verify(
+        std::fs::File::open(path)?,
+        base_hash_cache_path().as_deref(),
+    )
 }
 
 impl FileMount {
@@ -24,10 +52,20 @@ impl FileMount {
         Self::default()
     }
 
+    /// Override the persistent hash index for this mount. `None` forces full
+    /// hashing; tests opt in only with an isolated temporary index.
+    pub fn with_base_hash_cache(mut self, path: Option<PathBuf>) -> Self {
+        self.base_hash_cache = path;
+        self
+    }
+
     /// Take the bases in `verified` by their exact path instead of opening
     /// and hashing those files; their metadata is checked again.
     pub fn with_verified_bases(verified: BTreeMap<PathBuf, journal_files::VerifiedBase>) -> Self {
-        Self { verified }
+        Self {
+            verified,
+            ..Self::default()
+        }
     }
 }
 
@@ -82,7 +120,7 @@ impl Mount for FileMount {
         }
         let file = std::fs::File::open(path)?;
         check_length(file.metadata()?.len())?;
-        let base = journal_files::VerifiedBase::from_file(file)?;
+        let base = journal_files::base_cache::verify(file, self.base_hash_cache.as_deref())?;
         let origin = base
             .metadata()
             .cloned()
@@ -471,5 +509,113 @@ mod clonecd_tests {
         .unwrap();
         assert_eq!(no_sub.subchannel(0), Ok(None));
         assert_ne!(no_sub.sha256(), disc.sha256());
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use assembly::{DriveKind, HardDiskGeometry};
+
+    #[test]
+    fn readonly_hdd_and_single_iso_lower_to_verified_files_but_lists_stay_lazy() {
+        let temp = crate::test_support::TempDir::new("file-base-lowering");
+        std::fs::write(temp.path().join("bios.bin"), [0xf4; 32768]).unwrap();
+        std::fs::write(temp.path().join("disk.img"), [7; 2048]).unwrap();
+        let header = "schema=1\n[board]\nmodel='ibm-5170'\n[firmware.bios]\nimage='bios.bin'\nprovides=['fixed-disk']\n[[card]]\nkind='ide'\nport=368\nirq=15\n[[card.drives]]\nchannel='master'\n";
+        let path = temp.path().join("machine.toml");
+        let options = assembly::AssemblyOptions {
+            allow_unlisted_firmware: true,
+        };
+        for fields in [
+            "image='disk.img'\nwrite='readonly'\ngeometry={cylinders=1,heads=1,sectors=4}\n",
+            "type='atapi-cdrom'\nimage='disk.img'\n",
+        ] {
+            std::fs::write(&path, format!("{header}{fields}")).unwrap();
+            let before = journal_files::hash_passes();
+            let loaded = crate::load_for_assembly(&path, options).unwrap();
+            assert!(matches!(
+                loaded.config.drives[0].image,
+                assembly::ImageSource::File(_)
+            ));
+            assert!(loaded.config.drives[0].media.is_none());
+            assert!(loaded.config.drives[0].expected_sha256.is_some());
+            let mut machine = loaded
+                .assemble(&assembly::ObservationPolicy::default())
+                .unwrap();
+            if loaded.config.drives[0].kind == DriveKind::AtapiCdrom {
+                assert_eq!(
+                    machine
+                        .cdrom(assembly::DeviceId::IdeSecondary)
+                        .unwrap()
+                        .catalogue()
+                        .next()
+                        .unwrap()
+                        .name(),
+                    "disk.img"
+                );
+            }
+            assert_eq!(journal_files::hash_passes(), before + 1);
+            drop(machine);
+        }
+        std::fs::write(
+            &path,
+            format!("{header}type='atapi-cdrom'\nempty=true\nmedia=[{{image='disk.img'}}]\n"),
+        )
+        .unwrap();
+        let before = journal_files::hash_passes();
+        let loaded = crate::load_for_assembly(&path, options).unwrap();
+        assert!(loaded.config.drives[0].media.is_some());
+        let machine = loaded
+            .assemble(&assembly::ObservationPolicy::default())
+            .unwrap();
+        assert_eq!(journal_files::hash_passes(), before);
+        drop(machine);
+    }
+
+    #[test]
+    fn cached_mount_still_checks_pins_and_single_iso_and_readonly_disk_use_the_seam() {
+        let temp = crate::test_support::TempDir::new("cached-base-pins");
+        let path = temp.path().join("base");
+        std::fs::write(&path, [7; 2048]).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        // Only host timestamp aging is outside the simulated machine. Cache tests
+        // use their own index and never depend on the user's existing entries.
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        let index = temp.path().join("index");
+        let mount = FileMount::new().with_base_hash_cache(Some(index.clone()));
+        let kind = DriveKind::HardDisk {
+            geometry: HardDiskGeometry {
+                cylinders: 1,
+                heads: 1,
+                sectors_per_track: 4,
+                bytes_per_sector: 512,
+            },
+        };
+        let base =
+            assembly::test_support::verify_mounted_base(&mount, &path, None, &kind, 0).unwrap();
+        if !index.exists() {
+            eprintln!("cache bypassed: this filesystem or metadata identity is not eligible");
+            return;
+        }
+        let before = journal_files::hash_passes();
+        let mount = FileMount::new().with_base_hash_cache(Some(index));
+        assembly::test_support::verify_mounted_base(
+            &mount,
+            &path,
+            Some(base.sha256()),
+            &DriveKind::AtapiCdrom,
+            0,
+        )
+        .unwrap();
+        let error =
+            assembly::test_support::verify_mounted_base(&mount, &path, Some([0; 32]), &kind, 0)
+                .err()
+                .unwrap();
+        assert!(matches!(error, ConfigError::DriveImageSha256 { .. }));
+        assert_eq!(journal_files::hash_passes(), before);
+        assert!(FileMount::default().base_hash_cache.is_none());
     }
 }

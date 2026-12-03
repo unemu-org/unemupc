@@ -100,7 +100,7 @@ numbered **M1–M8** and listed after the table.
 | `FdcCfg.drive_slots` | none | type: 2 units | — |
 | `drives[].kind` (`Floppy { geometry }`) | `[[card.drives]] type = "1.44M"` | user | — |
 | `drives[].kind` (`HardDisk { geometry }`) | `[[card.drives]] geometry = { … }` on an `ide` card | user | **M5** |
-| `drives[].image` (`ImageSource`) | `image` + optional `sha256` | user; volatile/readonly retain verified `Inline` bytes; journals retain `File` plus `DriveConfig.expected_sha256` | — |
+| `drives[].image` (`ImageSource`) | `image` + optional `sha256` | user; volatile/readonly floppies retain verified `Inline` bytes; host journal/readonly HDD and single inserted ISO bases retain `File` plus a verified digest | — |
 | `drives[].controller_slot` | nesting under the card + `unit` / `channel` | derived | **M4** |
 | `drives[].write_protect` | `write = "volatile" \| "readonly" \| "journal"` | user, default `"volatile"` | **M3** |
 | `images[]` with `ImageKind::Rom` | `[firmware] bios`, `option_roms` | user | **M6** (`provides`) |
@@ -1792,14 +1792,18 @@ So a `sha256` pin stays valid in every mode.
 Journal bases retain `ImageSource::File` because assembly requires a file path
 for alias checks and mounting. Lowering reads and checks the image's hash and
 size, and stores the verified digest in `DriveConfig.expected_sha256`, even
-without an explicit pin. Assembly checks its single mount-time read against that
-digest before opening any journal or creating a lock. A changed base produces
+without an explicit pin. The frontend retains the verified descriptor through
+assembly; other entry points verify at mount time, reusing an eligible host hash
+index entry. Assembly checks the resulting digest before opening any journal or
+creating a lock. A changed base produces
 `drive N image sha256 mismatch: expected HASH, actual HASH`, including when an
-existing journal would also reject its base binding. The checked buffer supplies
-both the journal binding and the mounted bytes; no later base read intervenes.
-Volatile/readonly images still carry their verified bytes inline, with no digest
-field set. Repository fixture machines keep their existing write modes; persistence
-goldens use temporary bases and journals and create no fixture sidecars.
+existing journal would also reject its base binding. The verified source supplies
+both the journal binding and mounted sectors, guarded against later host writes.
+Volatile images and readonly floppies carry their verified bytes inline, with no
+digest field set. Host-backed readonly HDDs retain a file source and verified
+digest, using the same immutable sector seam. Repository fixture machines keep
+their existing write modes; persistence goldens use temporary bases and journals
+and create no fixture sidecars.
 
 `ImageReader::read_journal_base` refuses journal mode by default. Synthetic
 readers can still supply volatile/readonly bytes, with mandatory pin checks;
@@ -1819,6 +1823,79 @@ The loader uses the shared media predicates for reserved temporary names.
 Image filenames containing `.retain-` are refused in every write mode, including
 through symlinks. Journal inputs and layers also cannot occupy the journal's
 creation-temporary namespace or use reserved retention names.
+
+### Verified base hash cache
+
+Host preparation can reuse a previously verified SHA-256 for an unchanged
+journaled HDD or floppy base, readonly HDD, or single inserted ISO. These
+bases use the same verified-file mount seam. Volatile disks and readonly
+floppies retain inline bytes. Explicit optical media lists keep their separate
+lazy, per-open-reader verification; BIN/CUE and CloneCD composite identities
+are not stored in this index. A single ISO retained in an initially empty tray
+also follows the lazy optical path.
+
+The host stores `base-index.v1` beside `firmware-index.v2` in the user's
+`unemupc` cache directory (`Library/Caches` on macOS, absolute
+`XDG_CACHE_HOME` or `~/.cache` on Linux). This is a separate index because
+firmware discovery keys include paths and scan-retention state, while disk
+bases require device identity and a local-filesystem policy. It reuses the
+firmware index's two-second timestamp safety window, bounded loading and
+atomic replacement design. The index contains no base bytes or paths.
+
+An entry keys the open file's device, inode, length, nanosecond mtime and
+nanosecond ctime. Zero device/inode, negative timestamps, missing or coarse
+subsecond timestamps and unsupported platforms bypass caching. Both timestamps
+must precede the **start** of hashing by more than two seconds; newly written
+bases are fully hashed again on later starts until that condition holds.
+The file must also have no owner, group or other write permission bits
+(`mode & 0o222 == 0`) at lookup and at hashing. Writable bases always receive
+a full hash and never populate the index. Journaled bases are read-only by
+design: guest writes go to the journal, and state images use mode `0444`.
+Making a base writable forces a rehash; changing it back to read-only changes
+ctime, so the former cache key cannot be reused.
+The cache never replaces SHA-256 identity with metadata: a hit reuses the
+previous full digest, and lowering and assembly still compare every configured
+pin with it. A mismatch retains the existing SHA-256 diagnostic. The same open
+read-only descriptor supplies mounted sectors, with length/mtime/ctime checks
+before and after reads. An explicitly selected index that aliases the base
+bypasses persistence, so cache replacement cannot overwrite that base. Journal
+writes stay separate; offline inspection and commit tools continue to hash
+their bases in full.
+
+Filesystem eligibility uses `fstatfs` on the open descriptor, avoiding path
+replacement races. The conservative allowlist is APFS/HFS/UFS on macOS and
+ext-family/XFS/Btrfs/ZFS/F2FS on Linux. Only these persistent local filesystem
+types qualify. All other types are bypassed, including tmpfs, ramfs and other
+memory-backed or unknown types, SMB/CIFS/SMB2, NFS, AFP, WebDAV, FUSE
+(including macFUSE/osxfuse), 9P, AFS and Ceph. A failed filesystem probe also
+bypasses the cache. Network metadata may be locally stale even when another
+host has changed the bytes.
+
+Read-only permissions exclude normal new writers, but cannot revoke a writable
+shared mapping opened before the file was made read-only. Further writes to
+an already-dirty mapped page can change bytes without advancing mtime or ctime,
+so such a pre-existing writer can still invalidate a cached digest without
+changing its key. The cache assumes no such writer remains active; permissions
+and metadata checks do not provide a portable exclusion guarantee. Disable the
+cache when that assumption cannot be made.
+
+The versioned binary index has fixed-size entries and a SHA-256 checksum over
+its header and payload. Invalid, truncated, oversized or unknown-version files
+are ignored and rebuilt after a full base hash. It holds at most 4,096 entries
+(409,653 bytes); insertion evicts the oldest verification timestamps first.
+Writes use a private, exclusively created sibling temporary, sync it, then
+rename it atomically. Cache failures are nonfatal; concurrent writers may
+lose entries and cause extra hashing, but cannot publish partial indexes.
+The index is a user-owned performance hint, under the same trust boundary as
+the firmware index, not protection against a user deliberately forging it.
+
+Set `UNEMUPC_BASE_HASH_CACHE=0` to disable persistence. It is also disabled
+when `CI` is set and in builds with `test-support` (including normal tests),
+so goldens never depend on a user's index. `FileMount::with_base_hash_cache`
+can explicitly select an isolated index or disable it for a mount. Only cache
+regression tests opt in with temporary indexes; their clock/filesystem policy
+probes are injected, apart from one real host timestamp-aging integration test.
+No cache operation advances the guest clock or runs guest instructions.
 
 ### Outside the file: run options, presentation, host streams
 

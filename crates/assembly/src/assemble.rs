@@ -1349,6 +1349,8 @@ pub fn resolve_sources_preverified<'a>(
                 continue;
             }
             if drive.kind == DriveKind::AtapiCdrom
+                || (matches!(drive.kind, DriveKind::HardDisk { .. })
+                    && drive.write == WriteMode::ReadOnly)
                 || matches!(drive.write, WriteMode::Journal { .. })
             {
                 let verified =

@@ -9,6 +9,7 @@
 #[cfg(test)]
 use journal::codec;
 use journal::history;
+pub mod base_cache;
 mod journal_file;
 pub mod offline;
 #[doc(hidden)]
