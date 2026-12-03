@@ -1316,9 +1316,10 @@ It reports only derived configuration flags; the inspection image is deleted.
 ### Stage plan and evidence
 
 1. Boot A: from the DOS floppy and reach its shell. On the MS-DOS 7.1 floppy,
-   select the no-CD option. On an MS-DOS 6 setup disk, press F5 at the
-   startup message (MS-DOS 6 clean boot), which skips the disk's startup files
-   and with them DOS Setup. Then type C:\SYS31.BAT. It runs SYS C: (from the
+   select the no-CD option. On an MS-DOS 6 setup disk, the startup files run
+   DOS Setup: press F3 on its welcome screen and F3 again to confirm, which
+   leaves Setup at the A: prompt without installing anything. Then type
+   C:\SYS31.BAT. It runs SYS C: (from the
    current directory, or through the RAM-drive PATH on DOS 7.1), copies
    COMMAND.COM itself if SYS did not, and requires IO.SYS and COMMAND.COM on C:.
    It expands Windows 3.1's own HIMEM.SYS to C:\ with Windows' EXPAND, so every
@@ -1373,7 +1374,9 @@ Express keystroke script was needed (**MEASURED**).
 Boot allows 200 million retired instructions. SYS and WIN startup allow another
 300 million after command injection; installation allows one billion. Virtual
 time also has a fixed ceiling (600 million, or two billion for installation),
-so HLT cannot make a probe unbounded. Installation also stops after 150 million
+so HLT cannot make a probe unbounded. A halt with interrupts enabled waits for
+the next interrupt (DOS Setup waits for its keys that way); only a halt with
+interrupts off ends the run. Installation also stops after 150 million
 retired instructions without a new ATA write command. Host elapsed time is
 diagnostic only. The shared Findings report adds PIC OCW2/OCW3, special-mask
 and poll requests, PIT channel/mode counts and VGA indexed-register sets to the
@@ -1395,7 +1398,7 @@ after stage 1 found no DOS 7 marker):
 
 | Stage | Command typed (retired) | File/Run sent / DOS prompt and EXIT (retired) | Boundary (retired) | Host elapsed | Result |
 | --- | ---: | ---: | ---: | ---: | --- |
-| 1, SYS C: (F5 clean boot at 11,870,969) | 12,785,258 | — | 35,378,166 | 9–12 s | passes |
+| 1, SYS C: (F5 clean boot at 11,870,969; since removed) | 12,785,258 | — | 35,378,166 | 9–12 s | passes |
 | 2, SETUP /H (one ENTER at 233,545,430) | 49,682,682 | — | 675,049,255 | 178–200 s | passes |
 | 3, WIN /S (standard mode) | 52,582,590 | 146,034,692 / 162,839,154 | 172,525,865 | 62.7 s | passes |
 | 4, WIN /3 (386 Enhanced mode) | 52,582,590 | 141,761,180 / 156,475,486 | 163,644,543 | 73.1 s | passes |
@@ -1453,15 +1456,44 @@ searching the files; the text is not reproduced). It is the MS-DOS 7.x kernel
 refusing the Windows 3.1 Enhanced-mode launcher, not an emulator stop.
 
 **MS-DOS 6.22 setup disk boot.** Its startup files load keyboard support and
-start DOS Setup. Without F5, the boot never reaches a prompt: a program
-spins with interrupts disabled in a loop that waits for port 61h bit 4
+start DOS Setup. In these runs, without F5, the boot never reached a prompt: a
+program spun with interrupts disabled in a loop that waits for port 61h bit 4
 (refresh detect) to change before testing the 8042 input-buffer flag. Bit 4
-never changes because SeaBIOS programs only PIT counter 0 and leaves counter 1,
-which drives refresh detect, unprogrammed. Retired instructions kept growing
-while CS:EIP and every device counter other than port 61h stayed unchanged
-(**MEASURED**). The harness uses MS-DOS
-6's clean boot (F5), which skips the startup files; the board gap is recorded
-for a follow-up (windows95-on-486.md, gap row 26).
+never changed because SeaBIOS programs only PIT counter 0 and leaves counter 1,
+which drove refresh detect on these boards, unprogrammed. Retired instructions
+kept growing while CS:EIP and every device counter other than port 61h stayed
+unchanged (**MEASURED**). The harness therefore used MS-DOS 6's clean boot
+(F5), which skips the startup files. The generic boards now toggle bit 4 from
+their own refresh timer (windows95-on-486.md, gap row 26), and the clean boot
+is gone; see the rerun below.
+
+### Windows 3.1 rerun without the clean boot (2026-12-03)
+
+**MEASURED**, x86jit `a986550d`, the same machine, MS-DOS 6.22 setup disk 1 and
+retail Windows 3.1 floppy set, release test profile, all five tests run in one
+`--test-threads=1` invocation (each later test repeats its earlier stages, and
+every repetition retired the same counts). With no F5 the startup files run to
+completion: the refresh-detect wait ends and DOS Setup paints its welcome
+screen, then waits for a key in the firmware's keyboard routine, halted with
+interrupts enabled. The runner used to treat any halt as the end of the run;
+it now keeps waiting for the next interrupt, as the Windows 95 boot stages
+already did. Two F3 presses (exit, then confirm) leave Setup at the A: prompt.
+All five tests pass; `enhanced_refused_by_dos7` skips after stage 1 found no
+DOS 7 marker.
+
+| Stage | Command typed (retired) | File/Run sent / DOS prompt and EXIT (retired) | Boundary (retired) | Host elapsed | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1, SYS C: (Setup F3 at 50,061,476, confirm F3 at 50,707,293) | 51,703,759 | — | 70,295,296 | 4.6–7.3 s | passes |
+| 2, SETUP /H (one ENTER at 175,507,514) | 45,682,518 | — | 524,051,153 | 34–47 s | passes |
+| 3, WIN /S (standard mode) | 47,582,346 | 82,034,448 / 93,838,878 | 100,525,589 | 8.8 s | passes |
+| 4, WIN /3 (386 Enhanced mode) | 47,582,346 | 97,341,706 / 110,079,743 | 117,238,010 | 15.2 s | passes |
+
+Stage 1 now runs the setup disk's own startup files before SYS, so its counts
+are higher than with the clean boot; the later stages boot C: and differ from
+the earlier table through the CPU and device changes since `f0785d5a`. The
+Enhanced stage again ends in the VMM at CPL 0 in paged protected mode
+(CR0=80000013h); the standard stage at CPL 3 without paging (CR0=00000011h).
+The MS-DOS 7.1 floppy was not rerun; its path has no DOS Setup screen.
 
 Per-device port summary, MS-DOS 6.22 runs (the MS-DOS 7.1 runs match the
 setup and standard-mode columns apart from counts):

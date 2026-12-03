@@ -40,11 +40,10 @@ Mock-bus regressions cover the virtual-time boundaries, sparse/repeated
 reads, PIT reprogramming, reset and snapshot restore. A project-owned reset
 program spins on bit 4 with CLI, reaches its success marker on both generic
 boards without PIT setup, and on the 5170 waits until counter 1 is programmed.
-Private MS-DOS 6.22 / Windows 3.1 media were not run here. The harness keeps
-its F5 clean-boot workaround pending a supervisor rerun; remove the
-`clean_boot` local and the `Stage::SystemTransfer` / `Starting MS-DOS` F5
-injection block in `crates/machine-file/tests/support/windows.rs` when that
-run confirms the startup path works. No firmware or CPU pin changes.
+No firmware or CPU pin changes. A later rerun on the private MS-DOS 6.22 /
+Windows 3.1 media (2026-12-03) confirmed the startup path: the harness's F5
+clean boot is removed, DOS Setup is exited with F3 twice, and all five
+Windows 3.1 tests pass (user-media.md, rerun without the clean boot).
 
 ## Generic ISA boards accept up to 256 MiB RAM (2026-12-02)
 
@@ -241,7 +240,7 @@ mouse, no network or printers. Inputs remain read-only; IDE changes remain in
 journal generations over a fully hashed immutable base.
 
 **MEASURED**, x86jit `f0785d5a`, generic-486-isa, **MS-DOS 6.22** boot disk
-(clean boot), all five tests pass: DOS's SYS makes C: bootable (35,378,166
+(clean boot at the time), all five tests pass: DOS's SYS makes C: bootable (35,378,166
 retired); booted from C:, SETUP /H installs Windows 3.1 with one ENTER and
 returns to DOS (675,049,255 retired); WIN /S and **WIN /3** each run Program
 Manager, proved by its File/Run command opening a DOS prompt and EXIT returning
@@ -263,9 +262,12 @@ file is never touched.
 Findings: VPICD sets the 8259A special mask mode, which the PIC model did not
 implement at the time (no visible fault); it is modelled now, and the
 Enhanced stage passes with it. SeaBIOS leaves PIT counter 1
-unprogrammed, so port 61h bit 4 never toggles and an MS-DOS 6 setup-disk
-startup program hangs;
-the harness uses MS-DOS 6's clean boot. Polling the 640x480 screen after every
+unprogrammed, so port 61h bit 4 never toggled and an MS-DOS 6 setup-disk
+startup program hung until the generic boards got their own refresh toggle.
+Rerun 2026-12-03 at x86jit `a986550d` without the clean boot: the setup disk's
+startup files run, DOS Setup is exited with F3 twice, and all five tests pass
+(stage boundaries 70,295,296 / 524,051,153 / 100,525,589 standard /
+117,238,010 Enhanced retired). Polling the 640x480 screen after every
 run slice had held graphical phases to 0.3 M instructions/s; the shared runner
 now polls once per million instructions (about 6 M/s). See the
 [stage plan, port summaries and evidence](user-media.md#windows-31).

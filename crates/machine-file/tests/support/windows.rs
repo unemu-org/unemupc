@@ -1332,6 +1332,11 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
     if stage.win95_boot() {
         return boot_win95(stage, assembled, image, &directory);
     }
+    // A program waiting for a key through the firmware halts with interrupts
+    // enabled until the next one (MS-DOS 6 Setup does). The machine keeps
+    // waiting for it; only a halt with interrupts off ends the run. The
+    // virtual-time ceiling below still bounds the wait.
+    assembled.machine.set_idle_limit(Some(u64::MAX));
     let directory = directory.as_path();
     let keyboard = assembled.device_index[&DeviceId::Keyboard];
     let mut ports = Ports::default();
@@ -1339,7 +1344,7 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
     let mut launched = None;
     let mut boot_menu_selected = false;
     let mut date_accepted = false;
-    let mut clean_boot = false;
+    let mut setup_exits = 0;
     let mut next_progress = 25_000_000;
     let mut success = false;
     let mut protected_seen = false;
@@ -1464,19 +1469,23 @@ pub fn run(stage: Stage, previous: Option<Staged>) -> Option<Staged> {
                 started.elapsed()
             );
         }
-        if stage == Stage::SystemTransfer && !clean_boot && text.contains("Starting MS-DOS") {
-            // An MS-DOS 6 setup disk's startup files load keyboard support and
-            // start DOS Setup; one of those programs times an 8042 wait with
-            // the port 61h refresh bit, which never toggles here because the
-            // firmware leaves PIT counter 1 unprogrammed. F5 at this message is
-            // MS-DOS 6's clean boot: both files are skipped and the shell
-            // prompt appears directly.
-            inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x3f, 0xbf]);
-            clean_boot = true;
-            say!(
-                "{stage:?} MS-DOS clean boot (F5): retired={retired}; wall={:?}",
-                started.elapsed()
-            );
+        if stage == Stage::SystemTransfer && launched.is_none() {
+            // An MS-DOS 6 setup disk's startup files start DOS Setup. F3 on
+            // its welcome screen asks for confirmation, and F3 again exits to
+            // the A: prompt without installing anything.
+            let step = match setup_exits {
+                0 if text.contains("F3=Exit") => Some("exit"),
+                1 if text.contains("Exiting Setup") => Some("confirm exit"),
+                _ => None,
+            };
+            if let Some(step) = step {
+                inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x3d, 0xbd]);
+                setup_exits += 1;
+                say!(
+                    "{stage:?} MS-DOS Setup F3 ({step}): retired={retired}; wall={:?}",
+                    started.elapsed()
+                );
+            }
         }
         if !date_accepted && text.contains("Enter new date") {
             inject_diff_scancodes(&mut assembled.machine, keyboard, &[0x1c, 0x9c, 0x1c, 0x9c]);
