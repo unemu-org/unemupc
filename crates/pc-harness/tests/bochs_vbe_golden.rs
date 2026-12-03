@@ -249,6 +249,13 @@ fn store_loop_rate(rom: &[u8], engine: CpuEngine, steps: u64) -> f64 {
 #[test]
 #[ignore = "wall-clock measurement; run by name"]
 fn framebuffer_stores_retire_as_fast_as_ram_stores() {
+    // The goldens lane runs ignored tests too, on a shared runner and with
+    // the JIT counters compiled in; a wall-clock ratio is not meaningful
+    // there. Run it on purpose with UNEMUPC_WALLCLOCK_TESTS=1.
+    if std::env::var_os("UNEMUPC_WALLCLOCK_TESTS").is_none() {
+        eprintln!("skipped: set UNEMUPC_WALLCLOCK_TESTS=1 to measure host speed");
+        return;
+    }
     for engine in [CpuEngine::Interpreter, CpuEngine::Jit] {
         let steps = 20_000_000;
         let ram = store_loop_rate(SPEED_RAM, engine, steps);
