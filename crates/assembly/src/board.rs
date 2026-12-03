@@ -222,6 +222,7 @@ impl BoardModel {
                 DeviceConfig::new(
                     FwCfg,
                     DeviceKind::FwCfg(crate::FwCfgCfg {
+                        // Existing machine files rely on COM1 for boot observation.
                         sercon_from_com1: true,
                         ..Default::default()
                     }),

@@ -1,5 +1,7 @@
 # Status
 
+SeaBIOS machine files accept `[firmware] serial_console = false` to omit the COM1 console and INT 10h hook for Windows compatibility; the default remains `true` (see [machine files](design/machine-files.md#firmware-serial-console)).
+
 ATA and ATAPI data ports support bounded REP INSW/OUTSW chunks through the pinned CPU seam; sector/packet boundaries and virtual timing retain the single-word path’s behavior (see scheduler §Bulk string port transfers).
 
 ## Differential CPU engine campaign (2026-12-02)

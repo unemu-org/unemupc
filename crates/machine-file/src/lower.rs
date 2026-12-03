@@ -40,6 +40,47 @@ mod tests {
     }
 
     #[test]
+    fn serial_console_boolean_and_error_origins_match_in_toml_and_yaml() {
+        use crate::YamlOrigins;
+        for value in [true, false] {
+            let toml = format!(
+                "schema=1\n[board]\nmodel='ibm-5170'\n[firmware]\nserial_console={value}\n"
+            );
+            let yaml = format!(
+                "schema: 1\nboard:\n  model: ibm-5170\nfirmware:\n  serial_console: {value}\n"
+            );
+            let documents = [
+                (
+                    crate::parse_toml("machine.toml", &toml).unwrap(),
+                    Origins::from_toml("machine.toml", &toml).unwrap(),
+                ),
+                (
+                    crate::parse_yaml("machine.yaml", &yaml).unwrap(),
+                    Origins::from_yaml("machine.yaml", &yaml).unwrap(),
+                ),
+            ];
+            assert_eq!(documents[0].0.firmware, documents[1].0.firmware);
+            for (document, origins) in documents {
+                let error = lower(
+                    &document,
+                    &origins,
+                    &mut crate::FileImageReader,
+                    assembly::AssemblyOptions::default(),
+                )
+                .unwrap_err();
+                assert_eq!(error.field, "firmware.serial_console");
+                assert_eq!(error.origin.line, Some(5));
+                assert!(error.message.contains("requires a SeaBIOS/fw_cfg board"));
+            }
+        }
+        assert!(crate::parse_yaml(
+            "machine.yaml",
+            "schema: 1\nfirmware:\n  serial_console: 'false'\n"
+        )
+        .is_err());
+    }
+
+    #[test]
     fn invalid_assembly_drive_index_is_an_internal_error() {
         let diagnostics = AssemblyDiagnostics::without_sources(Origins::new("machine.toml"));
         let error = diagnostics.map(assembly::AssemblyError::Journal {

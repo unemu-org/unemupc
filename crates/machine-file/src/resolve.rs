@@ -505,7 +505,7 @@ impl Merge for Cpu {
     }
 }
 table!(Memory, [conventional_kib, extended_kib], []);
-table!(Firmware, [option_roms], [bios]);
+table!(Firmware, [serial_console, option_roms], [bios]);
 impl Merge for Rom {
     fn merge(&mut self, child: Self, m: &mut Merger<'_>) {
         if child.image.is_some()
@@ -1294,6 +1294,35 @@ mod tests {
         let drive = &cards(&r.document)[0].drives.as_ref().unwrap()[0];
         assert_eq!(drive.remove, None);
         assert_eq!(drive.write, Some(WriteMode::ReadOnly));
+    }
+
+    #[test]
+    fn serial_console_inherits_and_explicit_booleans_replace_parent_values() {
+        for parent in [true, false] {
+            for child in [None, Some(true), Some(false)] {
+                let field =
+                    child.map_or(String::new(), |value| format!("serial_console={value}\n"));
+                let resolved = merged(
+                    &format!(
+                        "[firmware]\nserial_console={parent}\n[firmware.bios]\nimage='bios.bin'\n"
+                    ),
+                    &format!("[firmware]\n{field}"),
+                )
+                .unwrap();
+                assert_eq!(
+                    resolved.document.firmware.unwrap().serial_console,
+                    Some(child.unwrap_or(parent))
+                );
+                assert_eq!(
+                    resolved.origins.get("firmware.serial_console").file,
+                    Path::new(if child.is_some() {
+                        "child.toml"
+                    } else {
+                        "parent.toml"
+                    })
+                );
+            }
+        }
     }
 
     #[test]

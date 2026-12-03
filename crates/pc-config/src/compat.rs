@@ -110,6 +110,7 @@ pub const MACHINE_KEYS: &[Row] = &[
     ("machine.memory.conventional_kib", BASELINE),
     ("machine.memory.extended_kib", BASELINE),
     ("machine.firmware", BASELINE),
+    ("machine.firmware.serial_console", Release(0, 0, 6)),
     ("machine.firmware.bios", BASELINE),
     ("machine.firmware.bios.offset", BASELINE),
     ("machine.firmware.bios.parts", BASELINE),

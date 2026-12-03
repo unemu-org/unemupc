@@ -190,6 +190,14 @@ are errors. READ: SeaBIOS `sercon.c:519` calls `romfile_loadint`, which copies a
 1/2/4/8-byte file into a zeroed integer (`romfile.c:84–100`); thus 03F8h is
 encoded as F8h,03h. An explicit file also works with the convenience disabled.
 The device does not infer files from UART presence or add option ROMs itself.
+The generic 386/486 ISA motherboard defaults explicitly enable
+`sercon_from_com1`. Machine files override it with `[firmware] serial_console`
+(default `true`); `false` omits `etc/sercon-port` and removes the COM1
+requirement. SeaBIOS then retains the video ROM's INT 10h vector and does not
+poll COM1 from its timer handler. This avoids reentrant BIOS IRQ-stack damage
+when Windows 95 traps that serial-port read into its VMM. The setting is
+rejected on boards without SeaBIOS/fw_cfg. See machine-files.md §Firmware
+serial console.
 
 All remaining legacy items are empty: any requested bytes read as zero. This
 includes boot-menu key 000Eh = 0, rather than an enabled interactive menu.

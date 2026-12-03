@@ -1698,6 +1698,19 @@ fn lower_tracked_mode<R: ImageReader>(
     )?;
     let board = board_model(board);
     let mut devices = board.motherboard_devices();
+    if let Some(serial_console) = document.firmware.as_ref().and_then(|f| f.serial_console) {
+        if !board.is_generic_isa() {
+            return Err(context.error(
+                "firmware.serial_console",
+                "requires a SeaBIOS/fw_cfg board (generic-386-isa or generic-486-isa)",
+            ));
+        }
+        for device in &mut devices {
+            if let DeviceKind::FwCfg(cfg) = &mut device.kind {
+                cfg.sercon_from_com1 = serial_console;
+            }
+        }
+    }
     if let Some(settings) = &document.board {
         if let Some(mouse) = settings.mouse {
             for device in &mut devices {
@@ -2207,6 +2220,89 @@ mod tests {
                 allow_unlisted_firmware: true,
             },
         )
+    }
+
+    #[test]
+    fn serial_console_defaults_true_and_accepts_explicit_values() {
+        for (board, chip) in [
+            ("generic-386-isa", "80386dx"),
+            ("generic-486-isa", "80486dx"),
+        ] {
+            for setting in [None, Some(true), Some(false)] {
+                let field =
+                    setting.map_or(String::new(), |value| format!("serial_console={value}\n"));
+                let input = format!(
+                    "schema=1\n[board]\nmodel='{board}'\n[cpu]\nmodel='{chip}'\n\
+                     [firmware]\n{field}[firmware.bios]\nimage='synthetic.bin'\n\
+                     [[card]]\nkind='uart-16550'\n"
+                );
+                let config = lower_input(&input).unwrap();
+                let fw_cfg = config
+                    .devices
+                    .iter()
+                    .find_map(|device| {
+                        if let DeviceKind::FwCfg(cfg) = &device.kind {
+                            Some(cfg)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap();
+                assert_eq!(fw_cfg.sercon_from_com1, setting.unwrap_or(true));
+                let document = crate::parse_toml("machine.toml", &input).unwrap();
+                let encoded = crate::image::encode::machine(&document);
+                assert_eq!(
+                    encoded["firmware"]
+                        .get("serial_console")
+                        .and_then(toml::Value::as_bool),
+                    setting
+                );
+                let roundtrip =
+                    crate::parse_toml("machine.toml", &toml::to_string(&encoded).unwrap()).unwrap();
+                assert_eq!(roundtrip.firmware, document.firmware);
+            }
+        }
+    }
+
+    #[test]
+    fn serial_console_off_does_not_require_a_com1_card() {
+        let input = "schema=1\n[board]\nmodel='generic-486-isa'\n[cpu]\nmodel='80486dx'\n\
+                     [firmware]\nserial_console=false\n[firmware.bios]\nimage='synthetic.bin'\n";
+        let config = lower_input(input).unwrap();
+        assert!(!config
+            .devices
+            .iter()
+            .any(|device| device.id == DeviceId::Uart));
+        assert!(
+            lower_input(&input.replace("serial_console=false", "serial_console=true")).is_err()
+        );
+        assert!(lower_input(&input.replace("serial_console=false\n", "")).is_err());
+    }
+
+    #[test]
+    fn serial_console_is_rejected_on_boards_without_seabios_fw_cfg() {
+        for value in [true, false] {
+            let error = lower_input(&format!(
+                "schema=1\n[board]\nmodel='ibm-5170'\n[firmware]\nserial_console={value}\n\
+                 [firmware.bios]\nimage='synthetic.bin'\n"
+            ))
+            .unwrap_err();
+            assert_eq!(error.field, "firmware.serial_console");
+            assert_eq!(error.origin.line, Some(5));
+            assert!(
+                error.message.contains("requires a SeaBIOS/fw_cfg board"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn serial_console_rejects_non_boolean() {
+        assert!(crate::parse_toml(
+            "machine.toml",
+            "schema=1\n[firmware]\nserial_console='false'\n"
+        )
+        .is_err());
     }
 
     #[test]

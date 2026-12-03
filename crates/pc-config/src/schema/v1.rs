@@ -122,6 +122,8 @@ pub struct Memory {
 pub struct Firmware {
     pub bios: Option<Rom>,
     pub option_roms: Option<Vec<Rom>>,
+    /// Enable the SeaBIOS COM1 console on boards with fw_cfg; omitted means true.
+    pub serial_console: Option<bool>,
     #[serde(default, deserialize_with = "values::reject_basic")]
     basic: Option<Reserved>,
 }

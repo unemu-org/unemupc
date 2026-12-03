@@ -161,6 +161,44 @@ mod tests {
     }
 
     #[test]
+    fn generic_isa_serial_console_file_is_present_by_default_and_absent_when_off() {
+        for board in [BoardModel::Generic386Isa, BoardModel::Generic486Isa] {
+            let device = board
+                .motherboard_devices()
+                .into_iter()
+                .find(|device| device.id == DeviceId::FwCfg)
+                .unwrap();
+            let DeviceKind::FwCfg(default) = device.kind else {
+                panic!("expected fw_cfg")
+            };
+            for enabled in [true, false] {
+                let mut cfg = default.clone();
+                if !enabled {
+                    cfg.sercon_from_com1 = false;
+                }
+                let machine = crate::at_boot(vec![0xF4]);
+                let files = files(&machine, DeviceId::FwCfg, &cfg).unwrap();
+                let mut bus =
+                    testkit::MockBus::new(Box::new(devices::FwCfg::with_files(files).unwrap()));
+                bus.port_write(0x510, 2, 0x19).unwrap();
+                let count: Vec<_> = (0..4)
+                    .map(|_| bus.port_read(0x511, 1).unwrap() as u8)
+                    .collect();
+                assert_eq!(count, [0, 0, 0, u8::from(enabled)]);
+                if enabled {
+                    let entry: Vec<_> = (0..64)
+                        .map(|_| bus.port_read(0x511, 1).unwrap() as u8)
+                        .collect();
+                    assert_eq!(&entry[8..23], b"etc/sercon-port");
+                    bus.port_write(0x510, 2, 0x20).unwrap();
+                    assert_eq!(bus.port_read(0x511, 1).unwrap(), 0xF8);
+                    assert_eq!(bus.port_read(0x511, 1).unwrap(), 0x03);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fw_cfg_invalid_files_and_missing_or_wrong_com1_are_rejected() {
         let mut config = crate::at_boot(vec![0xF4]);
         let cfg = FwCfgCfg {

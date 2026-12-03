@@ -310,7 +310,8 @@ The 386 board has the same AT IRQ/DMA wiring and device order, with a
 the byte debug console at 402h and emulator-only fw_cfg at 510h/511h.
 These motherboard devices are required, with fixed resources. fw_cfg serves
 `etc/sercon-port` as a little-endian COM1 port number from the installed
-`uart-16550` card. A COM1 card is required by that default. VGA uses the
+`uart-16550` card. A COM1 card is required by that default;
+`firmware.serial_console = false` disables the file and that requirement. VGA uses the
 register-level `vga` card with the Listed SeaVGABIOS standard-VGA ROM. The shared 8042/92h A20 line retains OR arbitration; either
 source can enable A20. No selectable chipset or shadow-register model is added.
 
@@ -1281,6 +1282,7 @@ has RAM [0, B0000h), MDA/VGA at B0000h–BFFFFh, and BIOS at F8000h–FFFFFh.
 
 | Field | Type | Default | v1 | Lowers to |
 |---|---|---|---|---|
+| `serial_console` | boolean | `true` on SeaBIOS boards | generic 386/486 ISA only | `FwCfgCfg.sercon_from_com1` |
 | `bios.image` OR `bios.parts` | path OR array of chip tables | required: exactly one | yes | `LoadImage { kind: Rom, source: Inline(assembled_bytes) }` |
 | `bios.parts[].image` | path relative to defining layer | required | yes | chip bytes |
 | `bios.parts[].lane` | `"even"` or `"odd"` | required | yes | byte lane |
@@ -1311,6 +1313,32 @@ Option ROMs need 55AAh, a nonzero length byte × 512 exactly equal to image
 size, and a zero modulo-256 byte sum. The whole image must fit the BIOS scan
 window; it cannot overlap another image. Assembly records effective scan order
 by ascending address, independent of file order.
+
+#### Firmware serial console
+
+On `generic-386-isa` and `generic-486-isa`, `[firmware] serial_console = true`
+(the default) offers `etc/sercon-port` through fw_cfg using the installed COM1
+UART's base address. Set it to `false` to omit that file. SeaBIOS then leaves
+its serial console and INT 10h serial-console hook off; the VGA BIOS continues
+to provide video services. The setting is rejected on boards without
+SeaBIOS/fw_cfg, including `ibm-5170`, even when explicitly set to `true`.
+It does not disable the UART or the separate port-402h debug console.
+SeaVGABIOS build-time serial debug output during POST is independent and
+can still appear on COM1.
+
+Windows machines should use:
+
+```toml
+[firmware]
+serial_console = false
+```
+
+SeaBIOS's serial console reads COM1 status from its timer interrupt handler.
+Under Windows 95 this read can trap into the VMM while the handler is active;
+a nested BIOS call in the same DOS VM can overwrite its frame on SeaBIOS's
+single IRQ stack. Full-screen DOS programs can then fault. Disabling the
+console avoids that path and the INT 10h hook. Existing files omit the setting
+and retain the serial console and their existing goldens.
 
 ### Explicit content selectors
 

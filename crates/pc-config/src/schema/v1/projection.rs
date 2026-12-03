@@ -56,6 +56,7 @@ view!(Rtc {
 } ignore {  });
 
 view!(Firmware {
+    serial_console: Option<bool>,
     bios: Option<super::Rom>,
     option_roms: Option<Vec<super::Rom>>,
 } ignore { basic });

@@ -202,6 +202,7 @@ impl Origins {
             if field.ends_with(".sha256")
                 || (field.starts_with("firmware.") && field.ends_with(".offset"))
                 || field.starts_with("firmware.bios.parts")
+                || field == "firmware.serial_console"
                 || field.ends_with(".mouse")
                 || field == "board.display_switch"
                 || field == "cpu.fpu"

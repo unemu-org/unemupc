@@ -134,7 +134,11 @@ table!(Memory {
     extended_kib
 });
 table!(Rtc { start, nvram });
-table!(Firmware { bios, option_roms });
+table!(Firmware {
+    serial_console,
+    bios,
+    option_roms
+});
 table!(Rom {
     offset,
     parts,
