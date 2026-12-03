@@ -133,6 +133,9 @@ impl VerifiedBase {
 }
 
 impl SectorSource for VerifiedBase {
+    fn read_batch(&self) -> Option<Rc<dyn SectorSource>> {
+        SectorSource::read_batch(&self.source)
+    }
     fn byte_len(&self) -> u64 {
         self.identity().base_length
     }

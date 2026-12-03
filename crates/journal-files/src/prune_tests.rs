@@ -429,3 +429,270 @@ fn retention_preserves_patterned_base_states_across_windows() {
     assert_eq!(anchor_lbas, [0, 2047, 4096, 6144]);
     assert_eq!(std::fs::read(&base_path).unwrap(), original_base);
 }
+
+fn many_anchor_fixture(path: &Path, base: &VerifiedBase, sectors: usize, restored: usize) {
+    let mut output = BufWriter::new(File::create(path).unwrap());
+    let header = Header {
+        anchor_generation: 1,
+        ..base.identity().clone()
+    };
+    output.write_all(&header.encode().unwrap()).unwrap();
+    let mut sequence = 0;
+    let mut emit = |generation, record| {
+        sequence += 1;
+        output
+            .write_all(
+                &Frame {
+                    sequence,
+                    generation,
+                    record,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+    };
+    for lba in 0..sectors {
+        emit(
+            1,
+            Record::Sector {
+                lba: lba as u64,
+                bytes: Box::new([0x55; SECTOR_LEN]),
+            },
+        );
+    }
+    emit(
+        1,
+        Record::CommandEnd {
+            sectors: sectors as u64,
+        },
+    );
+    emit(
+        1,
+        Record::GenerationEnd {
+            reason: ClosingReason::RetentionAnchor,
+        },
+    );
+    for lba in 0..restored {
+        emit(
+            2,
+            Record::Sector {
+                lba: lba as u64,
+                bytes: Box::new([0; SECTOR_LEN]),
+            },
+        );
+    }
+    emit(
+        2,
+        Record::CommandEnd {
+            sectors: restored as u64,
+        },
+    );
+    emit(
+        2,
+        Record::GenerationEnd {
+            reason: ClosingReason::Checkpoint,
+        },
+    );
+    output.flush().unwrap();
+}
+
+#[test]
+fn many_anchors_mount_and_prune_use_bounded_reads_and_metadata() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base_path = path.with_extension("img");
+    let sectors = 8193;
+    File::create(&base_path)
+        .unwrap()
+        .set_len((sectors * SECTOR_LEN) as u64)
+        .unwrap();
+    let base = VerifiedBase::open(&base_path).unwrap();
+    let base =
+        VerifiedBase::from_verified_source(Rc::new(base.core().clone()), base.identity().clone())
+            .unwrap();
+    let base =
+        VerifiedBase::from_verified_source(Rc::new(base.clone()), base.identity().clone()).unwrap();
+    many_anchor_fixture(&path, &base, sectors, sectors);
+    crate::journal_file::IO_WORK.with(|work| work.set((0, 0)));
+    let mut media =
+        JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
+            .unwrap()
+            .with_retention(1);
+    let mount = crate::journal_file::IO_WORK.with(Cell::get);
+    eprintln!(
+        "many_anchors mount_reads={} mount_metadata={}",
+        mount.0, mount.1
+    );
+    assert!(mount.0 < 2 * sectors + 64, "mount reads={}", mount.0);
+    assert!(mount.1 < 32, "mount metadata={}", mount.1);
+    crate::journal_file::IO_WORK.with(|work| work.set((0, 0)));
+    media
+        .prune_with(Rc::new(RefCell::new(crate::offline::HostIo)))
+        .unwrap();
+    let prune = crate::journal_file::IO_WORK.with(Cell::get);
+    eprintln!(
+        "many_anchors prune_reads={} prune_metadata={}",
+        prune.0, prune.1
+    );
+    assert!(prune.0 < 96, "prune reads={}", prune.0);
+    assert!(prune.1 < 32, "prune metadata={}", prune.1);
+    assert_eq!(media.read_sector(8192), [0; SECTOR_LEN]);
+    drop(media);
+    let scan =
+        journal::scan_overlay_reader(&mut File::open(path).unwrap(), base.core(), base.byte_len())
+            .unwrap();
+    assert_eq!(scan.report.status, Status::Valid);
+    assert_eq!(scan.overlay.unwrap().written_sectors(), 0);
+}
+
+#[test]
+fn mount_batch_detects_base_change_after_anchor_reads() {
+    struct ChangeAfterRead {
+        journal: std::io::Cursor<Vec<u8>>,
+        base: File,
+    }
+    impl Read for ChangeAfterRead {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let count = self.journal.read(bytes)?;
+            if self.journal.position() == self.journal.get_ref().len() as u64 {
+                self.base.seek(SeekFrom::Start(0))?;
+                self.base.write_all(&[0x91; SECTOR_LEN])?;
+                self.base
+                    .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))?;
+            }
+            Ok(count)
+        }
+    }
+    impl Seek for ChangeAfterRead {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.journal.seek(position)
+        }
+    }
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base_path = path.with_extension("img");
+    std::fs::write(&base_path, [0; 4096]).unwrap();
+    let base = VerifiedBase::open(&base_path).unwrap();
+    many_anchor_fixture(&path, &base, 8, 8);
+    let mut reader = ChangeAfterRead {
+        journal: std::io::Cursor::new(std::fs::read(path).unwrap()),
+        base: OpenOptions::new().write(true).open(base_path).unwrap(),
+    };
+    let error = journal::scan_overlay_reader(&mut reader, base.core(), 4096).unwrap_err();
+    assert!(error.to_string().contains("base file changed"));
+}
+
+#[test]
+fn mount_batch_does_not_escape_into_readable_overlay() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base_path = path.with_extension("img");
+    std::fs::write(&base_path, [0; 4096]).unwrap();
+    let base = VerifiedBase::open(&base_path).unwrap();
+    many_anchor_fixture(&path, &base, 8, 8);
+    let scan =
+        journal::scan_overlay_reader(&mut File::open(path).unwrap(), base.core(), 4096).unwrap();
+    let overlay = scan.overlay.unwrap();
+    let mut file = OpenOptions::new().write(true).open(base_path).unwrap();
+    file.write_all(&[0x91; SECTOR_LEN]).unwrap();
+    file.set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .unwrap();
+    assert!(overlay.read_sector(0).is_err());
+    assert!(overlay.read_sector(7).is_err());
+}
+
+#[test]
+#[ignore = "synthetic retention I/O timing; requires UNEMUPC_JOURNAL_MEASURE=1"]
+fn journal_many_anchor_io_measurement() {
+    // Golden runners include ignored tests; fixture creation needs a separate opt-in.
+    if std::env::var("UNEMUPC_JOURNAL_MEASURE").as_deref() != Ok("1") {
+        return;
+    }
+    #[derive(Default)]
+    struct MeasuredIo {
+        writes: usize,
+        bytes: usize,
+        write_time: std::time::Duration,
+        syncs: Vec<(&'static str, std::time::Duration)>,
+    }
+    impl ToolIo for MeasuredIo {
+        fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+            let start = Instant::now();
+            file.write_all(bytes)?;
+            self.write_time += start.elapsed();
+            self.writes += 1;
+            self.bytes += bytes.len();
+            Ok(())
+        }
+        fn sync(&mut self, file: &File, role: &'static str) -> io::Result<()> {
+            let start = Instant::now();
+            crate::journal_file::platform_sync(file)?;
+            self.syncs.push((role, start.elapsed()));
+            Ok(())
+        }
+    }
+    let sectors =
+        std::env::var("UNEMUPC_JOURNAL_MEASURE_SECTORS").map_or(8193, |n| n.parse().unwrap());
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base_path = path.with_extension("img");
+    let size = if sectors >= 1_000_000 {
+        7_999_488_000
+    } else {
+        8 * 1024 * 1024
+    };
+    File::create(&base_path).unwrap().set_len(size).unwrap();
+    let base = VerifiedBase::open(&base_path).unwrap();
+    let base =
+        VerifiedBase::from_verified_source(Rc::new(base.core().clone()), base.identity().clone())
+            .unwrap();
+    many_anchor_fixture(&path, &base, sectors, sectors / 20);
+    let mut media = JournalMedia::open_verified(&path, &base, size, SinkStatus::default())
+        .unwrap()
+        .with_retention(2);
+    let io = Rc::new(RefCell::new(MeasuredIo::default()));
+    crate::journal_file::SYNC_CALLS.with(|count| count.set(0));
+    let start = Instant::now();
+    media
+        .close_with(ClosingReason::SessionEnd, io.clone())
+        .unwrap();
+    let elapsed = start.elapsed();
+    let record_syncs = crate::journal_file::SYNC_CALLS.with(Cell::get);
+    let io = io.borrow();
+    assert!(media.status().maintenance_failure().is_none());
+    eprintln!("retention_io sectors={sectors} elapsed_ms={:.3} writes={} bytes={} write_ms={:.3} record_syncs={record_syncs} replacement_syncs={:?}", elapsed.as_secs_f64()*1000.0, io.writes, io.bytes, io.write_time.as_secs_f64()*1000.0, io.syncs);
+}
+
+#[test]
+fn finish_within_retention_only_appends_a_generation_marker() {
+    struct NoReplacement;
+    impl ToolIo for NoReplacement {
+        fn write_temporary(&mut self, _: &mut File, _: &[u8]) -> io::Result<()> {
+            panic!("retention within its limit created a replacement")
+        }
+        fn sync(&mut self, _: &File, _: &'static str) -> io::Result<()> {
+            panic!("retention within its limit synchronized a replacement")
+        }
+    }
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base = VerifiedBase::from_bytes(&[0; 4096]).unwrap();
+    many_anchor_fixture(&path, &base, 8, 8);
+    let original = std::fs::read(&path).unwrap();
+    let mut media = JournalMedia::open_verified(&path, &base, 4096, SinkStatus::default())
+        .unwrap()
+        .with_retention(3);
+    crate::journal_file::SYNC_CALLS.with(|count| count.set(0));
+    media
+        .close_with(
+            ClosingReason::SessionEnd,
+            Rc::new(RefCell::new(NoReplacement)),
+        )
+        .unwrap();
+    assert_eq!(crate::journal_file::SYNC_CALLS.with(Cell::get), 1);
+    let closed = std::fs::read(path).unwrap();
+    assert_eq!(closed.len(), original.len() + FRAME_LEN);
+    assert_eq!(&closed[..original.len()], &original);
+    assert!(media.status().maintenance_failure().is_none());
+}

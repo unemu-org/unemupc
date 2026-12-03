@@ -830,9 +830,41 @@ fn equivalent(
     if a.same_replacements(b) {
         return Ok(true);
     }
-    for (&lba, _) in a.replacements().chain(b.replacements()) {
-        if a.read_sector(lba)? != b.read_sector(lba)? {
-            return Ok(false);
+    // A restore may be present in only one map. Read its missing value from
+    // the operation's batch base, never through an overlay's mounted parent.
+    let mut a = a.replacements().peekable();
+    let mut b = b.replacements().peekable();
+    while a.peek().is_some() || b.peek().is_some() {
+        match (a.peek(), b.peek()) {
+            (Some((a_lba, a_bytes)), Some((b_lba, b_bytes))) if a_lba == b_lba => {
+                if a_bytes != b_bytes {
+                    return Ok(false);
+                }
+                a.next();
+                b.next();
+            }
+            (Some((a_lba, _)), Some((b_lba, _))) if a_lba < b_lba => {
+                if let Some((&lba, bytes)) = a.next() {
+                    if **bytes != base.read_sector(lba)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            (_, Some(_)) => {
+                if let Some((&lba, bytes)) = b.next() {
+                    if **bytes != base.read_sector(lba)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            (Some(_), None) => {
+                if let Some((&lba, bytes)) = a.next() {
+                    if **bytes != base.read_sector(lba)? {
+                        return Ok(false);
+                    }
+                }
+            }
+            (None, None) => break,
         }
     }
     base.check_unchanged()?;
@@ -866,5 +898,72 @@ impl contract::Record for FailingAppends {
     }
     fn replace(&mut self) -> Result<Box<dyn contract::Replacement>, contract::Error> {
         self.0.replace()
+    }
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn equivalence_uses_ordered_replacements_and_the_supplied_batch_base() {
+        #[derive(Clone)]
+        struct CountingBase {
+            checks: Rc<Cell<usize>>,
+            reads: Rc<Cell<usize>>,
+            batch: bool,
+        }
+        impl SectorSource for CountingBase {
+            fn byte_len(&self) -> u64 {
+                4096 * SECTOR_LEN as u64
+            }
+            fn check_unchanged(&self) -> io::Result<()> {
+                if !self.batch {
+                    self.checks.set(self.checks.get() + 1);
+                }
+                Ok(())
+            }
+            fn read_sector(&self, _: u64) -> io::Result<[u8; SECTOR_LEN]> {
+                self.check_unchanged()?;
+                self.reads.set(self.reads.get() + 1);
+                Ok([0; SECTOR_LEN])
+            }
+            fn read_batch(&self) -> Option<Rc<dyn SectorSource>> {
+                Some(Rc::new(Self {
+                    batch: true,
+                    ..self.clone()
+                }))
+            }
+        }
+        let source = CountingBase {
+            checks: Rc::new(Cell::new(0)),
+            reads: Rc::new(Cell::new(0)),
+            batch: false,
+        };
+        let base = VerifiedBase::from_verified_source(
+            Rc::new(source.clone()),
+            Header::new(&vec![0; 4096 * SECTOR_LEN], 0).unwrap(),
+        )
+        .unwrap();
+        let mut a = SparseOverlay::new(Rc::new(base.clone()));
+        let mut b = SparseOverlay::new(Rc::new(base.clone()));
+        for lba in 0..4096 {
+            if lba != 4095 {
+                a.replace(lba, Box::new([0x55; SECTOR_LEN]));
+            }
+            if lba != 1 {
+                b.replace(lba, Box::new([0x55; SECTOR_LEN]));
+            }
+        }
+        // Both directions must accept explicit restores omitted by an anchor.
+        a.replace(1, Box::new([0; SECTOR_LEN]));
+        b.replace(4095, Box::new([0; SECTOR_LEN]));
+        let batch = base.read_batch().unwrap();
+        source.checks.set(0);
+        assert!(equivalent(Some(&a), Some(&b), &batch).unwrap());
+        assert_eq!(source.checks.get(), 0);
+        assert_eq!(source.reads.get(), 2);
+        b.replace(2048, Box::new([0x66; SECTOR_LEN]));
+        assert!(!equivalent(Some(&a), Some(&b), &batch).unwrap());
     }
 }

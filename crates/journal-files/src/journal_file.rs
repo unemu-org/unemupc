@@ -690,6 +690,7 @@ impl HostOps for SyncFilesystem {
 #[cfg(test)]
 thread_local! {
     pub(crate) static IO_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(crate) static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -726,6 +727,7 @@ impl FileIo for CountingFile {
         self.0.set_len(len)
     }
     fn sync_all(&mut self) -> io::Result<()> {
+        SYNC_CALLS.with(|count| count.set(count.get() + 1));
         self.0.sync_all()
     }
     fn set_permissions(&mut self, permissions: Permissions) -> io::Result<()> {

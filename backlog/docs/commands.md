@@ -365,6 +365,29 @@ focused device investigation, temporarily override just that crate:
 cargo --config 'profile.dev.package.devices.opt-level=0' test -p devices
 ```
 
+### Synthetic journal measurements
+
+The journal mount/finish and retention I/O measurements require
+`UNEMUPC_JOURNAL_MEASURE=1` before they parse the fixture size or create any
+files. They return immediately without that exact value, including when the
+golden tier selects ignored tests with `--run-ignored all` or
+`--include-ignored`. Setting `UNEMUPC_JOURNAL_MEASURE_SECTORS` alone does not
+enable them.
+
+```sh
+UNEMUPC_JOURNAL_MEASURE=1 cargo test --offline --release -p machine-file \
+  --test journal_batch_measurement -- --ignored --nocapture
+UNEMUPC_JOURNAL_MEASURE=1 cargo test --offline --release -p journal-files \
+  --lib journal_many_anchor_io_measurement -- --ignored --nocapture
+```
+
+The default fixture has 8,193 anchors. Add
+`UNEMUPC_JOURNAL_MEASURE_SECTORS=1600000` alongside the opt-in for approximately
+1 GB of journal data and an approximately 8 GB synthetic base. These runs retain
+full base-image SHA-256 verification and remove their temporary fixtures on
+completion. Use the shared-machine cargo wrapper when working under a
+supervisor brief.
+
 ## Profiling the host with samply
 
 The release profile carries line tables (`debug = "line-tables-only"`), so a

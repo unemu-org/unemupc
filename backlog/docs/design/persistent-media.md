@@ -562,9 +562,10 @@ whole image: this bounds address-space/resident application allocations and
 reports read/truncation failures through the host error latch instead of risking
 a mapping fault. The verified open descriptor pins the mounted file object;
 replacing a pathname never redirects reads to an unverified replacement.
-Outside retention, before and after each base read, including export ranges,
-compare descriptor metadata against its verification snapshot: length, mtime and, on Unix, ctime,
-including their nanosecond fields. Check it around verification/replay, before
+Outside replay and retention, before and after each base read, including export
+ranges, compare descriptor metadata against its verification snapshot: length,
+mtime and, on Unix, ctime, including their nanosecond fields. Check it around
+verification/replay, before
 writes and closes, and at frontend status/run boundaries too. Overlay hits also
 check the parent. Any detected mutation is a hard host error; appends stop and
 the frontend stops at its next cooperation boundary. Controller interfaces have
@@ -572,21 +573,36 @@ no I/O error result, so a failed read returns a placeholder zero sector only
 with the host failure latched; it never authorizes continued successful execution.
 Metadata is an integrity check only, never a clock or virtual-time input.
 
-Retention acquires an operation-local immutable base view after checking the
-original descriptor. That view omits per-sector metadata checks; the original
-is checked again after all readback verification and before any publication
-barrier. It never replaces the mounted base. Thus metadata calls per prune are
-constant rather than proportional to sectors. A changed base invalidates the
-read-ahead window and refuses publication. The existing immutability assumption
-applies for the whole operation, just as between the two checks of one read.
-The retention batch view reads base sectors through a shared, aligned 1 MiB
+Replay and retention acquire an operation-local immutable base view after
+checking the original descriptor. That view omits per-sector metadata checks;
+the original is checked again after replay or after all retention readback
+verification and before any publication barrier. Replay keeps the original
+checked source as the returned overlay's parent, so the view never escapes into
+mounted reads. Metadata calls per scan or prune are constant rather than
+proportional to sectors. Verified-base wrappers forward the optional batch view
+so host composition does not silently restore per-sector checks. A changed base
+invalidates the read-ahead window and refuses publication. The existing
+immutability assumption applies for the whole operation, just as between the
+two checks of one read.
+The batch view reads base sectors through a shared, aligned 1 MiB
 positional read-ahead window, bounded independently of image capacity. Ordinary
 mounted reads fetch only the requested sector bytes, so alternating distant
-LBAs cannot amplify each sector request into a window-sized read. Journal retention cursors likewise use 1 MiB
-windows over positional reads. The file adapter implements the shared engine's
-logical Seek/Read cursor with positioned file reads on Unix, so it issues no
+LBAs cannot amplify each sector request into a window-sized read. Journal
+retention cursors likewise use 1 MiB windows over positional reads. The file
+adapter implements the shared engine's logical Seek/Read cursor with positioned
+file reads on Unix, so it issues no
 kernel seek per frame or chunk. The engine already tracks record/replacement
 lengths and only queries metadata to recover a length after an uncertain write.
+
+Retention compares the two ordered replacement maps in one pass. Entries present
+in both maps compare their complete sector bytes directly; an entry present in
+only one compares against the batch base. Explicit restores omitted from the
+new anchor therefore remain equivalent, without repeated overlay lookups or
+checks through a mounted parent. Every retained recovery point is still checked.
+A close appends and synchronizes its generation marker; a full rewrite runs only
+when that close exceeds the configured retained-generation count. Empty closes
+remain recovery points and can therefore trigger retention too.
+
 SHA-256 uses the existing sha2 dependency's `asm` feature, enabling its runtime
 aarch64 SHA2 detection; hashing still consumes every byte of the base image.
 Unix ctime changes from chmod, extended attributes or hard-link operations also

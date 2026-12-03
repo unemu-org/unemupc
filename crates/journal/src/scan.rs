@@ -123,9 +123,11 @@ fn materialized(scan: SparseScan) -> Scan {
 /// Valid unsealed commands are replayed; pending commands and torn suffixes are
 /// excluded. No bytes are repaired or sealed by this function.
 pub fn scan(journal: &[u8], base: &[u8], geometry_length: u64) -> Scan {
+    let base = VerifiedBase::memory(base);
     let result = scan_source(
         journal.len(),
-        &VerifiedBase::memory(base),
+        &base,
+        &base,
         geometry_length,
         |offset, bytes| {
             bytes.copy_from_slice(&journal[offset..offset + bytes.len()]);
@@ -191,7 +193,8 @@ fn scan_sized(
 ) -> io::Result<SparseScan> {
     let length = usize::try_from(length)
         .map_err(|_| io::Error::other("journal offsets exceed address space"))?;
-    let scan = scan_source(length, base, geometry_length, read)?;
+    let read_base = base.read_batch()?;
+    let scan = scan_source(length, base, &read_base, geometry_length, read)?;
     base.check_unchanged()?;
     let reason = match &scan.report.status {
         Status::TornTail(tail) => Some(&tail.reason),
@@ -207,6 +210,7 @@ fn scan_sized(
 fn scan_source<E>(
     length: usize,
     base: &VerifiedBase,
+    read_base: &VerifiedBase,
     geometry_length: u64,
     mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
 ) -> Result<SparseScan, E> {
@@ -238,7 +242,7 @@ fn scan_source<E>(
             });
         }
     };
-    let mut state = State::new(&header, base);
+    let mut state = State::new(&header, base, read_base);
     if header.anchor_generation == 0 {
         report.safe_offset = HEADER_LEN;
         report.last_closed_generation = Some(0);
@@ -349,9 +353,11 @@ struct State {
 }
 
 impl State {
-    fn new(header: &Header, base: &VerifiedBase) -> Self {
+    fn new(header: &Header, base: &VerifiedBase, read_base: &VerifiedBase) -> Self {
         Self {
-            base: base.clone(),
+            base: read_base.clone(),
+            // Replay may omit per-sector checks, but the mounted overlay must
+            // keep checking its original parent after the scan ends.
             image: SparseOverlay::new(Rc::new(base.clone())),
             pending: BTreeMap::new(),
             sequence: 1,
@@ -536,7 +542,7 @@ impl ClosedScan {
             report.last_closed_generation = Some(0);
         }
         Ok(Self {
-            state: State::new(&header, base),
+            state: State::new(&header, base, base),
             report,
             length,
             offset: HEADER_LEN,
@@ -584,7 +590,8 @@ mod tests {
         let base = [0; SECTOR_LEN];
         let header = Header::new(&base, 0).unwrap();
         let mut report = scan(&header.encode().unwrap(), &base, SECTOR_LEN as u64).report;
-        let mut state = State::new(&header, &VerifiedBase::memory(&base));
+        let base = VerifiedBase::memory(&base);
+        let mut state = State::new(&header, &base, &base);
         state.sequence = u64::MAX;
         let mut frame = Frame {
             sequence: u64::MAX,
