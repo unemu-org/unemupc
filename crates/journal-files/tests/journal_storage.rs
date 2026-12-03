@@ -372,7 +372,7 @@ fn a_new_journal_record_is_published_whole_or_not_at_all() {
     assert!(!storage.is_open(NAME));
     let keep = Keep::Memory(storage.clone());
     keep.mount().finish().unwrap();
-    assert_eq!(storage.durable(NAME).unwrap().len(), HEADER_LEN + FRAME_LEN);
+    assert_eq!(storage.durable(NAME).unwrap().len(), HEADER_LEN);
 }
 
 /// The numbering the journal reports after a retention whose commit failed

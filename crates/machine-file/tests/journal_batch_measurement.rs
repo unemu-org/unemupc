@@ -140,6 +140,23 @@ fn journal_mount_and_finish_measurement() {
     let start = Instant::now();
     let mut machine = machine_file::assemble(&config).unwrap();
     let mount = start.elapsed();
+    let written = std::env::var("UNEMUPC_JOURNAL_MEASURE_WRITES").as_deref() == Ok("1");
+    if written {
+        let bus = machine.machine.bus_mut();
+        for (port, byte) in [
+            (0x1f6, 0xe0),
+            (0x1f2, 1),
+            (0x1f3, 0),
+            (0x1f4, 0),
+            (0x1f5, 0),
+            (0x1f7, 0x30),
+        ] {
+            bus.port_write(port, 1, byte).unwrap();
+        }
+        for _ in 0..256 {
+            bus.port_write(0x1f0, 2, 0x7373).unwrap();
+        }
+    }
     let start = Instant::now();
     machine.finish_persistence().unwrap();
     let finish = start.elapsed();
@@ -148,11 +165,15 @@ fn journal_mount_and_finish_measurement() {
         assert!(handle.maintenance_failure().is_none());
     }
     let output = std::fs::metadata(&path).unwrap().len();
-    assert_eq!(
-        output,
-        journal_files::HEADER_LEN as u64
-            + (sectors - restored + 3) * journal_files::FRAME_LEN as u64
-    );
-    eprintln!("journal_measure sectors={sectors} restored={restored} base_bytes={size} input_bytes={input} output_bytes={output} standalone_full_hash_ms={:.3} verified_journal_mount_ms={:.3} assemble_including_hash_ms={:.3} finish_persistence_ms={:.3}", hash.as_secs_f64()*1000.0, verified_mount.as_secs_f64()*1000.0, mount.as_secs_f64()*1000.0, finish.as_secs_f64()*1000.0);
+    if written {
+        assert_eq!(
+            output,
+            journal_files::HEADER_LEN as u64
+                + (sectors - restored + 5) * journal_files::FRAME_LEN as u64
+        );
+    } else {
+        assert_eq!(output, input);
+    }
+    eprintln!("journal_measure sectors={sectors} written={written} restored={restored} base_bytes={size} input_bytes={input} output_bytes={output} standalone_full_hash_ms={:.3} verified_journal_mount_ms={:.3} assemble_including_hash_ms={:.3} finish_persistence_ms={:.3}", hash.as_secs_f64()*1000.0, verified_mount.as_secs_f64()*1000.0, mount.as_secs_f64()*1000.0, finish.as_secs_f64()*1000.0);
     drop(machine);
 }

@@ -1607,6 +1607,24 @@ mod tests {
                 for handle in &mut assembled.persistence {
                     handle.checkpoint(&mut assembled.machine).unwrap();
                 }
+                // Retention at finish requires writes since these checkpoints.
+                let fdc = assembled.device_index[&DeviceId::Fdc];
+                let fdc = assembled.machine.bus_mut().device_mut(fdc).unwrap();
+                for unit in [0u32, 1] {
+                    fdc.port_write(0x3f2, 1, if unit == 0 { 0x1c } else { 0x2d })
+                        .unwrap();
+                    for byte in [5, unit, 0, 0, 1, 2, 1, 0x1b, 0xff] {
+                        fdc.port_write(0x3f5, 1, byte).unwrap();
+                    }
+                    assert!(fdc.take_dma_request().is_some());
+                    fdc.dma_complete(device::DmaOutcome::FromMemory {
+                        bytes: vec![0x77; 512],
+                        terminal_count: true,
+                    });
+                    for _ in 0..7 {
+                        fdc.port_read(0x3f5, 1).unwrap();
+                    }
+                }
                 assembled.persistence[0].fail_retention(operation);
                 if both_fail {
                     assembled.persistence[1].fail_retention("temporary write");

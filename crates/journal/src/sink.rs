@@ -126,6 +126,7 @@ pub struct JournalMedia {
     base: VerifiedBase,
     keep_generations: u32,
     closed_count: usize,
+    session_wrote: bool,
 }
 
 impl JournalMedia {
@@ -338,6 +339,7 @@ impl JournalMedia {
             mount_report: scan.report,
             base: base.clone(),
             keep_generations: 10,
+            session_wrote: false,
         })
     }
 
@@ -437,6 +439,7 @@ impl JournalMedia {
             self.status.latch(self.failure("base changed", error));
             return;
         }
+        self.session_wrote = true;
         for (lba, bytes) in sectors {
             self.image.replace(*lba, Box::new(*bytes));
         }
@@ -481,6 +484,7 @@ impl JournalMedia {
 
     /// Explicit successful session termination. On execution failure, drop the
     /// media instead so recovery can identify its commands as interrupted.
+    /// A session with no writes since mount synchronizes without adding history.
     pub fn finish(self) -> Result<(), SinkFailure> {
         self.finish_overlay().map(|_| ())
     }
@@ -517,6 +521,11 @@ impl JournalMedia {
         }
         if let Some(failure) = self.status.failure() {
             return Err(failure);
+        }
+        if reason == ClosingReason::SessionEnd && !self.session_wrote {
+            return self
+                .sync(false)
+                .map_err(|failure| self.status.latch(failure));
         }
         let result = (|| {
             self.reserve(1)?;
@@ -585,22 +594,29 @@ impl JournalMedia {
             let mut reader = Cursor::new(self.record.as_mut())?;
             let mut old = crate::scan::ClosedScan::new(&mut reader, &base)?;
             let mut sequence = 0;
+            // Bound temporary write overhead without publishing buffered bytes or
+            // weakening the complete readback before the commit barriers.
+            const CHUNK_LEN: usize = (1024 * 1024 / FRAME_LEN) * FRAME_LEN;
+            let mut chunk = Vec::with_capacity(CHUNK_LEN);
             let mut emit = |record,
                             generation,
                             replacement: &mut dyn contract::Replacement|
              -> io::Result<()> {
                 sequence += 1;
-                replacement
-                    .append(
-                        &Frame {
-                            sequence,
-                            generation,
-                            record,
-                        }
-                        .encode()
-                        .map_err(io::Error::other)?,
-                    )
-                    .map_err(storage_error)
+                if chunk.len() == CHUNK_LEN {
+                    replacement.append(&chunk).map_err(storage_error)?;
+                    chunk.clear();
+                }
+                chunk.extend_from_slice(
+                    &Frame {
+                        sequence,
+                        generation,
+                        record,
+                    }
+                    .encode()
+                    .map_err(io::Error::other)?,
+                );
+                Ok(())
             };
             let mut new_header = None;
             // The validated frame is still in memory here. Re-encoding it needs
@@ -656,6 +672,9 @@ impl JournalMedia {
                 new_header.ok_or_else(|| io::Error::other("retention anchor missing"))?;
             drop(old);
             drop(reader);
+            if !chunk.is_empty() {
+                replacement.append(&chunk).map_err(storage_error)?;
+            }
 
             // Read back only after ALL writes. Replay the source alongside the
             // replacement, retaining just two sparse states. Comparing each

@@ -695,8 +695,7 @@ fn real_file_round_trip_checkpoints_finish_and_empty_generations() {
     );
     media.finish().unwrap();
     let media = real_mount(&path).unwrap();
-    assert_eq!(media.mount_report().generations[3].id, 4);
-    assert_eq!(media.mount_report().generations[3].commands, 0);
+    assert_eq!(media.mount_report().generations.len(), 3);
 }
 
 #[test]
@@ -738,7 +737,7 @@ fn real_lock_excludes_second_open_and_drop_only_releases_handles() {
         media.mount_report().generations[0].reason,
         ClosingReason::Recovered
     );
-    assert_eq!(media.mount_report().generations[1].id, 2);
+    assert_eq!(media.mount_report().generations.len(), 1);
 }
 
 #[test]
@@ -840,8 +839,7 @@ fn pending_only_tail_reuses_generation_and_invalid_batches_do_not_append() {
         &[0; 2 * SECTOR_LEN],
         (2 * SECTOR_LEN) as u64,
     );
-    assert_eq!(scan.report.generations[0].id, 1);
-    assert_eq!(scan.report.generations[0].commands, 0);
+    assert!(scan.report.generations.is_empty());
 }
 
 #[test]
@@ -1978,7 +1976,8 @@ fn retention_encodes_empty_anchor_and_preserves_later_recovered_reason() {
     disk.checkpoint().unwrap();
     disk.write_batch(&[(1, [0xA7; 512])]);
     drop(disk);
-    let disk = real_mount(&path).unwrap().with_retention(3);
+    let mut disk = real_mount(&path).unwrap().with_retention(3);
+    disk.write_batch(&[(1, [0xA7; 512])]);
     disk.finish().unwrap();
     let bytes = std::fs::read(&path).unwrap();
     let scan = scan(&bytes, &[0; 1024], 1024);
@@ -2011,8 +2010,8 @@ fn retention_verifies_each_state_before_sync_even_when_final_image_matches() {
     impl crate::offline::ToolIo for AlterAnchor {
         fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
             let mut bytes = bytes.to_vec();
-            if bytes.len() == FRAME_LEN {
-                let mut frame = Frame::decode(&bytes).unwrap();
+            for encoded in bytes.as_chunks_mut::<FRAME_LEN>().0 {
+                let mut frame = Frame::decode(encoded).unwrap();
                 // This sector is overwritten in the next retained generation.
                 if frame.generation == 4 {
                     if let Record::Sector {
@@ -2021,7 +2020,7 @@ fn retention_verifies_each_state_before_sync_even_when_final_image_matches() {
                     } = &mut frame.record
                     {
                         sector.fill(0xEE);
-                        bytes = frame.encode().unwrap().to_vec();
+                        *encoded = frame.encode().unwrap();
                     }
                 }
             }
@@ -2068,8 +2067,8 @@ fn retention_fails_every_temporary_write_without_changing_durable_closed_journal
             panic!("failed rewrite synchronized")
         }
     }
-    // Header, two anchor sectors, two anchor markers, and three later frames.
-    for position in 0..8 {
+    // The header and the coalesced anchor/later frames are separate appends.
+    for position in 0..2 {
         let dir = TempDir::new();
         let path = dir.journal();
         five_generations(&path);
@@ -2156,16 +2155,17 @@ fn retention_checks_whole_history_metadata_before_sync() {
     struct ChangeReason;
     impl crate::offline::ToolIo for ChangeReason {
         fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
-            if bytes.len() == FRAME_LEN {
-                let mut frame = Frame::decode(bytes).unwrap();
+            let mut bytes = bytes.to_vec();
+            for encoded in bytes.as_chunks_mut::<FRAME_LEN>().0 {
+                let mut frame = Frame::decode(encoded).unwrap();
                 if frame.generation == 5 && matches!(frame.record, Record::GenerationEnd { .. }) {
                     frame.record = Record::GenerationEnd {
                         reason: ClosingReason::Checkpoint,
                     };
-                    return file.write_all(&frame.encode().unwrap());
+                    *encoded = frame.encode().unwrap();
                 }
             }
-            file.write_all(bytes)
+            file.write_all(&bytes)
         }
         fn sync(&mut self, _: &File, _: &'static str) -> io::Result<()> {
             panic!("changed history reached sync")

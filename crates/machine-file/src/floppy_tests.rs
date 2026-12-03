@@ -363,7 +363,7 @@ fn floppy_media_runtime_eject_releases_journal_and_reinsertion_replays_writes() 
         &base,
         base.len() as u64,
     );
-    assert_eq!(scan.report.generations.len(), 2);
+    assert_eq!(scan.report.generations.len(), 1);
     assert_eq!(std::fs::read(base_path).unwrap(), base);
 }
 
@@ -445,10 +445,10 @@ fn floppy_media_eject_keeps_in_flight_ide_sectors_buffered_until_finish() {
         &floppy_base,
         floppy_base.len() as u64,
     );
-    assert_eq!(floppy.report.generations.len(), 1);
+    assert!(floppy.report.generations.is_empty());
     assert_eq!(
-        floppy.report.generations[0].reason,
-        journal::ClosingReason::SessionEnd
+        std::fs::read(&floppy_journal).unwrap().len(),
+        journal::HEADER_LEN
     );
     assert_eq!(assembled.machine.virtual_time(), 0);
     assembled.finish_persistence().unwrap();

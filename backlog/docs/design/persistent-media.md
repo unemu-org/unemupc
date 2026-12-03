@@ -18,8 +18,8 @@ and session closes, replacing old history with a verified anchor and retained fr
 
 Guest writes need to survive a restart without destroying the last usable disk.
 Keep the original raw image immutable and append sector replacements to a
-separate journal. Close a generation at the end of each session or at an explicit
-checkpoint. A user can discard a bad session by returning to an earlier generation.
+separate journal. Close a generation at the end of each session that submitted writes, or at an
+explicit checkpoint. A user can discard a bad session by returning to an earlier generation.
 A generation means a recovery point, not a guarantee that the guest filesystem
 is healthy: the user decides which version works.
 
@@ -163,7 +163,9 @@ unchanged bytes still emits the touched sectors.
 
 A generation contains zero or more commands followed by GENERATION_END. The
 marker is legal only between commands. After it, the next generation id is
-exactly one greater. Empty sessions/checkpoints may close empty generations.
+exactly one greater. Explicit checkpoints may close empty generations. Empty
+session closes leave journal contents and generation ids unchanged; existing
+empty session-end markers remain valid version-1 history.
 No BEGIN frame is needed: the header and preceding generation end determine
 the current generation. A complete command batch without GENERATION_END is
 an interrupted generation, not an invalid journal.
@@ -175,6 +177,12 @@ a call to `run_bounded`, a cap, a CPU/device reset, or a prompt poll does not
 close one. CMOS records append only at CPU reset and finish, never at host-paced
 run stops (see § CMOS NVRAM journals). Multiple media have independent journals;
 there is no atomic multi-medium checkpoint promise.
+
+Unchanged sessions no longer add rows to `unemupc media generations`, advance the
+next id, or consume retention slots. The next session with writes reuses the
+still-unused id. Existing history is not renumbered or migrated; explicit empty
+checkpoints and recovered generations remain visible. Generation ids count recovery
+points, not mounts or successful quits.
 
 After rollback, discarded generation ids and sequence numbers may be reused.
 They are addresses within the current journal lineage, not permanent global
@@ -290,7 +298,10 @@ Append a replacement and COMMAND_END only before a CPU reset and at session
 finish, when the persisted bytes differ from the last appended state. Run
 stops, prompt polls, instruction caps and window frame slices perform no NVRAM
 I/O. Multiple reset records remain in one open generation; finish closes it
-once with the session-end reason, including an empty session, just like drives.
+once with the session-end reason if a replacement reached the overlay since mount,
+just like drives. With no submitted changes, finish synchronizes without adding a
+generation. Comparing persisted fields before submission is the existing trivial
+CMOS no-change detection; sector write batches are never filtered by byte equality.
 NVRAM checkpoints only check that the session is active; they do not append,
 close a generation or run retention. Retention runs once at session finish.
 After an execution error there is no finish: the next mount seals any complete
@@ -513,8 +524,10 @@ platform. Unsupported filesystems/platforms are refused for journal mode.
 An explicit `checkpoint()` is accepted only at an existing completed machine
 service boundary: drain any completed command, append GENERATION_END, flush
 and synchronize, then increment the generation id. The caller may continue.
-`finish()` does the same when the embedding frontend explicitly ends the media
-session, including a policy-limited but otherwise successful session. It is
+`finish()` does the same when the embedding frontend explicitly ends a media
+session that submitted writes, including a policy-limited but otherwise successful
+session. An unchanged session still drains durability and synchronizes the
+authoritative journal, without appending a marker or running retention. It is
 fallible and mandatory before reporting persistence success; `Drop` drains
 background durability and releases handles without sealing. On execution errors do not label the session clean: leave
 its completed commands for recovery. A clean label does not certify filesystem
@@ -599,9 +612,29 @@ in both maps compare their complete sector bytes directly; an entry present in
 only one compares against the batch base. Explicit restores omitted from the
 new anchor therefore remain equivalent, without repeated overlay lookups or
 checks through a mounted parent. Every retained recovery point is still checked.
-A close appends and synchronizes its generation marker; a full rewrite runs only
-when that close exceeds the configured retained-generation count. Empty closes
-remain recovery points and can therefore trigger retention too.
+
+A session is unchanged when no valid nonempty write batch reached its overlay
+since mount. Empty batches, out-of-range batches, invalid NVRAM batches and writes
+rejected by base-integrity checks do not count. Every batch applied to the overlay
+counts, including identical-byte writes, writes restoring the base or the mounted
+state, and batches whose duplicate LBAs leave the same final bytes. No byte-equality
+optimization is attempted. Replayed writes and recovery seals belong to earlier
+sessions and do not count. Explicit checkpoints do not reset this session flag.
+
+An unchanged session close appends no journal bytes, leaves frame sequences and
+generation ids unchanged, and does not retry pending retention even if the configured
+limit was lowered. It still checks the base and latched errors, drains command
+durability, synchronizes the authoritative journal once and releases handles/locks.
+That final sync writes no application bytes; filesystem/cache metadata effects are
+host dependent. Mount may already have published a new header, removed orphan
+files, truncated a crash tail or sealed recovered commands and synchronized those
+changes. Those recovery writes remain mandatory and are not undone at close.
+
+A session that applied writes appends and synchronizes its generation marker; a full
+rewrite runs only when that close exceeds the configured retained-generation count.
+Explicit checkpoints still create recovery points without writes and may trigger
+retention. A session that wrote and then checkpointed still closes its next generation
+on finish, even if no further writes followed that checkpoint.
 
 SHA-256 uses the existing sha2 dependency's `asm` feature, enabling its runtime
 aarch64 SHA2 detection; hashing still consumes every byte of the base image.
@@ -796,7 +829,8 @@ keep_generations = 10
   against the canonical directory of the layer that wrote it before building
   the `MachineConfig` (diagnostics retain the spelled file path).
 - `keep_generations` defaults to 10 and must be positive. It counts closed
-  positive generations, including recovered and empty ones; the active
+  positive generations, including recovered and explicit empty checkpoints (and
+  empty session ends written by older versions); the active
   generation does not consume a slot. No age-based pruning or wall clock.
 - Journal mode initially requires `ImageSource::File`, a floppy, and 512-byte
   sectors. Reject blank/inline sources and the unserved HardDisk seam for this
@@ -986,7 +1020,8 @@ Two drives/sessions cannot share a writable journal. The same lock protects
 rename-based pruning; locking only the journal inode would not. External tools
 that ignore this protocol are outside the contract.
 
-After a successful checkpoint/session close exceeds `keep_generations`, rewrite
+After a successful checkpoint or a session close with writes exceeds
+`keep_generations`, rewrite
 one journal atomically. Select the earliest of the newest N closed generations,
 reconstruct it, and encode it as the anchor described above. Copy/re-encode
 later retained generations, preserving ids/reasons while renumbering sequences.
@@ -1006,8 +1041,10 @@ requests the journal's mode bits at creation, then applies those bits exactly wi
 `fchmod` before writing, to restore permissions filtered by the umask. Ownership
 is not preserved: the replacement is owned by its creator; preserving another
 owner would require privileges that this tool does not request. It streams later
-frames from the old descriptor and re-encodes their sequence numbers. After all
-writes, a source replay and a shared verifying replacement read advance together
+frames from the old descriptor and re-encodes their sequence numbers. The header
+is appended separately; encoded frames are collected into bounded appends of at
+most 1 MiB (whole 640-byte frames, currently 1,048,320 bytes). Flush the last
+partial chunk to the same replacement before any readback. After all writes, a source replay and a shared verifying replacement read advance together
 by closed generation. That readback checks the complete replacement header,
 frame checksums, sequence/command/anchor grammar and closed EOF, and compares
 exact sector contents, generation count, ids and closing reasons at every
@@ -1039,9 +1076,10 @@ the mounted base.
 
 `SinkStatus::maintenance_failure()` and the corresponding assembly handle method
 report maintenance separately from `failure()`/`status()`'s command-error latch.
-Checkpoint/finish return success once the generation marker is durable, even when
-retention fails. Assembly attempts every drive's finish, then returns the first
-real command/close error. CLI and window frontends print one warning per drive
+Checkpoint/finish operations that append a marker return success once that
+marker is durable, even when retention fails. Unchanged session finish returns
+success after its final sync, without running retention. Assembly attempts every
+drive's finish, then returns the first real command/close error. CLI and window frontends print one warning per drive
 with a maintenance outcome; maintenance alone does not make the run fail.
 A pre-publication failure leaves the old journal intact and permits retry at a
 later close. A publication attempt or directory-barrier failure is uncertain:
@@ -1583,15 +1621,11 @@ that medium is inserted. The saved immutable base and metadata are reused for
 reopening; insertion does not reread a potentially changed base file.
 
 At a completed execution boundary, eject calls the same `finish` API as a
-successful run: synchronize and close a session-end generation, run retention,
-keep readable overlay bytes, release the lock. This also closes an empty
-session after an insert with no writes: the current journal API deliberately
-records empty recovery points and has no clean no-op close. Dropping a session
-is the error/recovery path, not successful completion. Each eject therefore
-consumes one retained generation; with the default ten, repeated swaps can
-prune older rollback points even without writes. Export important states or
-raise `keep_generations` before such a session. A future no-op close must
-preserve recovery and lock-release guarantees before this policy can change.
+successful run: drain durability, synchronize the authoritative journal, keep
+readable overlay bytes and release the lock. A session that applied writes also
+closes a session-end generation and runs retention when needed. An insert/eject
+without writes creates no recovery point and cannot prune older rollback points.
+Dropping a session remains the error/recovery path, not successful completion.
 Reinsert opens the journal anew
 and replaces the adapter's backing session with replayed state. Failed seals
 or opens stop the frontend before another guest instruction. No disk-change

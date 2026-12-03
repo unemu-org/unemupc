@@ -385,7 +385,13 @@ The default fixture has 8,193 anchors. Add
 `UNEMUPC_JOURNAL_MEASURE_SECTORS=1600000` alongside the opt-in for approximately
 1 GB of journal data and an approximately 8 GB synthetic base. These runs retain
 full base-image SHA-256 verification and remove their temporary fixtures on
-completion. Use the shared-machine cargo wrapper when working under a
+completion. The retention I/O test closes an unchanged session by default; add
+`UNEMUPC_JOURNAL_MEASURE_WRITES=1` to submit one sector write before timing close.
+It reports replacement append counts, actual `write` attempts inside those appends,
+source-record `write_at` attempts, bytes, barriers and elapsed time. The machine
+measurement also accepts `UNEMUPC_JOURNAL_MEASURE_WRITES=1` to submit an ATA PIO
+sector write before timing `finish_persistence`; by default it closes an unchanged
+session and checks that journal length stays unchanged. Use the shared-machine cargo wrapper when working under a
 supervisor brief.
 
 ## Profiling the host with samply

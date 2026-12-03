@@ -1204,6 +1204,25 @@ keep_generations = 3
         }
     }
 
+    /// NEC µPD765 datasheet, WRITE DATA (N=2); makes close-failure fixtures nonempty.
+    fn write_floppy(machine: &mut PcMachine) {
+        use device::Device;
+        let fdc = machine.fdc().unwrap();
+        fdc.port_write(0x3f2, 1, 0x1c).unwrap();
+        fdc.port_write(0x3f7, 1, 2).unwrap();
+        for byte in [5, 0, 0, 0, 1, 2, 1, 0x1b, 0xff] {
+            fdc.port_write(0x3f5, 1, byte).unwrap();
+        }
+        assert!(fdc.take_dma_request().is_some());
+        fdc.dma_complete(device::DmaOutcome::FromMemory {
+            bytes: vec![0x77; 512],
+            terminal_count: true,
+        });
+        for _ in 0..7 {
+            fdc.port_read(0x3f5, 1).unwrap();
+        }
+    }
+
     #[test]
     fn launch_retention_warning_does_not_mask_later_cmos_uncertain_write() {
         use unemu_core_api::test_support::Operation;
@@ -1211,13 +1230,15 @@ keep_generations = 3
         let storage = Rc::new(MemoryStorage::new());
         for _ in 0..3 {
             let mut machine = crate::PcCore
-                .create(&request(&bytes, &source, storage.clone()))
+                .create_machine(&request(&bytes, &source, storage.clone()))
                 .unwrap();
+            write_floppy(&mut machine);
             machine.finish().unwrap();
         }
         let mut machine = crate::PcCore
-            .create(&request(&bytes, &source, storage.clone()))
+            .create_machine(&request(&bytes, &source, storage.clone()))
             .unwrap();
+        write_floppy(&mut machine);
         storage.fail_next(
             "a.upfj",
             Operation::Replace,
@@ -1247,13 +1268,15 @@ keep_generations = 3
         let storage = Rc::new(MemoryStorage::new());
         for _ in 0..3 {
             let mut machine = crate::PcCore
-                .create(&request(&bytes, &source, storage.clone()))
+                .create_machine(&request(&bytes, &source, storage.clone()))
                 .unwrap();
+            write_floppy(&mut machine);
             machine.finish().unwrap();
         }
         let mut machine = crate::PcCore
             .create_machine(&request(&bytes, &source, storage.clone()))
             .unwrap();
+        write_floppy(&mut machine);
         storage.fail_next(
             "a.upfj",
             Operation::Replace,
@@ -1419,8 +1442,9 @@ keep_generations = 3
         let (bytes, source) = fixture();
         let storage = Rc::new(MemoryStorage::new());
         let mut machine = crate::PcCore
-            .create(&request(&bytes, &source, storage.clone()))
+            .create_machine(&request(&bytes, &source, storage.clone()))
             .unwrap();
+        write_floppy(&mut machine);
         let before = machine.slot_states()[0].clone();
         let error = Error::new(ErrorKind::Storage, "injected closing append failure");
         storage.fail_next("a.upfj", Operation::Append, error.clone());
@@ -1472,7 +1496,7 @@ keep_generations = 3
                 .find(|h| h.floppy == Some((DeviceId::Fdc, 0, 0)))
                 .unwrap()
                 .mount_report();
-            assert_eq!(report.generations.len(), 1);
+            assert!(report.generations.is_empty());
             assert!(storage.is_open("a.upfj"));
             machine.run(RunLimit::steps(100)).unwrap();
             machine.finish().unwrap();

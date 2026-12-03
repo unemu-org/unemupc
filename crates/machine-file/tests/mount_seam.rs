@@ -375,13 +375,13 @@ fn a_machine_mounted_from_memory_runs_and_its_records_hold_the_journal_files_byt
             );
         }
     }
-    // Two sessions: the second continued the first's journals.
+    // The second session read the first session's floppy state without adding history.
     let scan = journal_files::scan(
         &storage.contents("floppy.upfj").unwrap(),
         &floppy_base(),
         368_640,
     );
-    assert_eq!(scan.report.generations.len(), 2);
+    assert_eq!(scan.report.generations.len(), 1);
     assert_eq!(&scan.image.unwrap()[..512], pattern().as_slice());
     assert!(
         !memory_root().exists(),
@@ -723,7 +723,14 @@ fn file_and_record_mounts_keep_retained_journal_bytes_identical() {
     ] {
         let scan = journal_files::scan(&storage.contents(name).unwrap(), &base, base.len() as u64);
         assert_eq!(scan.report.generations.len(), 1, "{name}");
-        assert!(scan.report.header.unwrap().anchor_generation > 0, "{name}");
+        // CMOS suppresses identical persisted fields before submission, while
+        // repeated sector writes still reach the journal overlay.
+        let expected_anchor = if name == "cmos.upfj" { 0 } else { 4 };
+        assert_eq!(
+            scan.report.header.unwrap().anchor_generation,
+            expected_anchor,
+            "{name}"
+        );
     }
     assert_eq!(
         std::fs::read(temp.path("floppy.img")).unwrap(),

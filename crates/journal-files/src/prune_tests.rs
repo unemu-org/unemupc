@@ -114,7 +114,11 @@ fn measure(writes: usize, close: bool, recovered: bool, bounded: bool) {
     if close {
         media
             .close_with(
-                ClosingReason::SessionEnd,
+                if recovered {
+                    ClosingReason::Checkpoint
+                } else {
+                    ClosingReason::SessionEnd
+                },
                 Rc::new(RefCell::new(crate::offline::HostIo)),
             )
             .unwrap();
@@ -253,8 +257,8 @@ fn retention_reads_earlier_replacement_bytes_after_the_last_write() {
     impl ToolIo for DamageEarlier {
         fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
             file.write_all(bytes)?;
-            if bytes.len() == FRAME_LEN {
-                let frame = Frame::decode(bytes).unwrap();
+            for encoded in bytes.as_chunks::<FRAME_LEN>().0 {
+                let frame = Frame::decode(encoded).unwrap();
                 if frame.generation == 5 && matches!(frame.record, Record::GenerationEnd { .. }) {
                     let end = file.stream_position()?;
                     file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
@@ -612,6 +616,7 @@ fn journal_many_anchor_io_measurement() {
     #[derive(Default)]
     struct MeasuredIo {
         writes: usize,
+        syscalls: usize,
         bytes: usize,
         write_time: std::time::Duration,
         syncs: Vec<(&'static str, std::time::Duration)>,
@@ -619,7 +624,16 @@ fn journal_many_anchor_io_measurement() {
     impl ToolIo for MeasuredIo {
         fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
             let start = Instant::now();
-            file.write_all(bytes)?;
+            let mut remaining = bytes;
+            while !remaining.is_empty() {
+                self.syscalls += 1;
+                match file.write(remaining) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(n) => remaining = &remaining[n..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
             self.write_time += start.elapsed();
             self.writes += 1;
             self.bytes += bytes.len();
@@ -647,25 +661,46 @@ fn journal_many_anchor_io_measurement() {
     let base =
         VerifiedBase::from_verified_source(Rc::new(base.core().clone()), base.identity().clone())
             .unwrap();
+    let written = std::env::var("UNEMUPC_JOURNAL_MEASURE_WRITES").as_deref() == Ok("1");
     many_anchor_fixture(&path, &base, sectors, sectors / 20);
+    let input = std::fs::metadata(&path).unwrap().len();
     let mut media = JournalMedia::open_verified(&path, &base, size, SinkStatus::default())
         .unwrap()
         .with_retention(2);
+    if written {
+        media.write_batch(&[(sectors as u64 - 1, [0x73; SECTOR_LEN])]);
+    }
     let io = Rc::new(RefCell::new(MeasuredIo::default()));
     crate::journal_file::SYNC_CALLS.with(|count| count.set(0));
+    crate::journal_file::WRITE_CALLS.with(|count| count.set(0));
     let start = Instant::now();
     media
         .close_with(ClosingReason::SessionEnd, io.clone())
         .unwrap();
     let elapsed = start.elapsed();
     let record_syncs = crate::journal_file::SYNC_CALLS.with(Cell::get);
+    let record_writes = crate::journal_file::WRITE_CALLS.with(Cell::get);
     let io = io.borrow();
     assert!(media.status().maintenance_failure().is_none());
-    eprintln!("retention_io sectors={sectors} elapsed_ms={:.3} writes={} bytes={} write_ms={:.3} record_syncs={record_syncs} replacement_syncs={:?}", elapsed.as_secs_f64()*1000.0, io.writes, io.bytes, io.write_time.as_secs_f64()*1000.0, io.syncs);
+    let output = std::fs::metadata(&path).unwrap().len();
+    if written {
+        let frames = sectors - sectors / 20 + 5;
+        assert_eq!(output, (HEADER_LEN + frames * FRAME_LEN) as u64);
+        assert_eq!(io.writes, 1 + frames.div_ceil(1024 * 1024 / FRAME_LEN));
+        assert!(io.syscalls >= io.writes);
+        assert_eq!(record_writes, 1);
+        assert_eq!(record_syncs, 2);
+    } else {
+        assert_eq!(output, input);
+        assert_eq!(io.writes, 0);
+        assert_eq!(record_writes, 0);
+        assert_eq!(record_syncs, 1);
+    }
+    eprintln!("retention_io sectors={sectors} written={written} input_bytes={input} output_bytes={} elapsed_ms={:.3} writes={} write_syscalls={} bytes={} write_ms={:.3} record_syncs={record_syncs} record_write_syscalls={record_writes} replacement_syncs={:?}", std::fs::metadata(&path).unwrap().len(), elapsed.as_secs_f64()*1000.0, io.writes, io.syscalls, io.bytes, io.write_time.as_secs_f64()*1000.0, io.syncs);
 }
 
 #[test]
-fn finish_within_retention_only_appends_a_generation_marker() {
+fn finish_with_writes_within_retention_only_appends_a_generation_marker() {
     struct NoReplacement;
     impl ToolIo for NoReplacement {
         fn write_temporary(&mut self, _: &mut File, _: &[u8]) -> io::Result<()> {
@@ -679,10 +714,11 @@ fn finish_within_retention_only_appends_a_generation_marker() {
     let path = dir.journal();
     let base = VerifiedBase::from_bytes(&[0; 4096]).unwrap();
     many_anchor_fixture(&path, &base, 8, 8);
-    let original = std::fs::read(&path).unwrap();
     let mut media = JournalMedia::open_verified(&path, &base, 4096, SinkStatus::default())
         .unwrap()
         .with_retention(3);
+    media.write_batch(&[(0, [0; SECTOR_LEN])]);
+    let original = std::fs::read(&path).unwrap();
     crate::journal_file::SYNC_CALLS.with(|count| count.set(0));
     media
         .close_with(
@@ -695,4 +731,329 @@ fn finish_within_retention_only_appends_a_generation_marker() {
     assert_eq!(closed.len(), original.len() + FRAME_LEN);
     assert_eq!(&closed[..original.len()], &original);
     assert!(media.status().maintenance_failure().is_none());
+}
+
+#[test]
+fn unchanged_finish_preserves_history_and_reuses_next_generation() {
+    for keep in [1, 2, 3] {
+        let dir = TempDir::new();
+        let path = dir.journal();
+        let base = VerifiedBase::from_bytes(&[0; 4096]).unwrap();
+        many_anchor_fixture(&path, &base, 8, 8);
+        let original = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let media = JournalMedia::open_verified(&path, &base, 4096, SinkStatus::default())
+                .unwrap()
+                .with_retention(keep);
+            crate::journal_file::SYNC_CALLS.with(|count| count.set(0));
+            media.finish().unwrap();
+            assert_eq!(crate::journal_file::SYNC_CALLS.with(Cell::get), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let mut media =
+            JournalMedia::open_verified(&path, &base, 4096, SinkStatus::default()).unwrap();
+        media.write_batch(&[(0, [0; SECTOR_LEN])]);
+        media.finish().unwrap();
+        let media = JournalMedia::open_verified(&path, &base, 4096, SinkStatus::default()).unwrap();
+        let generations = &media.mount_report().generations;
+        assert_eq!(generations.len(), 3);
+        assert_eq!(generations[2].id, 3);
+        assert_eq!(generations[2].commands, 1);
+    }
+}
+
+#[test]
+fn new_unchanged_finish_keeps_header_and_explicit_empty_checkpoints() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let mut media = real_mount(&path).unwrap();
+    media.write_batch(&[]);
+    media.write_batch(&[(2, [1; SECTOR_LEN])]);
+    media.finish().unwrap();
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), HEADER_LEN as u64);
+    let mut media = real_mount(&path).unwrap();
+    media.checkpoint().unwrap();
+    media.finish().unwrap();
+    let media = real_mount(&path).unwrap();
+    assert_eq!(media.mount_report().generations.len(), 1);
+    assert_eq!(
+        media.mount_report().generations[0].reason,
+        ClosingReason::Checkpoint
+    );
+}
+
+#[derive(Default)]
+struct ChunkIo {
+    sizes: Vec<usize>,
+    fault: Option<(usize, usize, bool)>,
+}
+impl ToolIo for ChunkIo {
+    fn write_temporary(&mut self, file: &mut File, bytes: &[u8]) -> io::Result<()> {
+        let position = self.sizes.len();
+        self.sizes.push(bytes.len());
+        if let Some((at, cut, torn)) = self.fault {
+            if position == at {
+                assert!(
+                    bytes.len() > FRAME_LEN,
+                    "fault must hit a coalesced frame chunk"
+                );
+                file.write_all(&bytes[..cut.min(bytes.len())])?;
+                return if torn {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("partial chunk"))
+                };
+            }
+        }
+        file.write_all(bytes)
+    }
+}
+
+fn chunk_fixture(path: &Path) -> VerifiedBase {
+    let base = VerifiedBase::from_bytes(&vec![0; 5000 * SECTOR_LEN]).unwrap();
+    many_anchor_fixture(path, &base, 5000, 250);
+    base
+}
+
+#[test]
+fn retention_coalesces_frames_into_bounded_appends() {
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base = chunk_fixture(&path);
+    let mut media =
+        JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
+            .unwrap()
+            .with_retention(1);
+    let io = Rc::new(RefCell::new(ChunkIo::default()));
+    media.prune_with(io.clone()).unwrap();
+    let sizes = &io.borrow().sizes;
+    assert_eq!(sizes, &[HEADER_LEN, 1_048_320, 1_048_320, 944_640]);
+    let scan = journal::scan_overlay_reader(
+        &mut File::open(&path).unwrap(),
+        base.core(),
+        base.byte_len(),
+    )
+    .unwrap();
+    assert_eq!(scan.report.status, Status::Valid);
+    assert_eq!(scan.report.generations.len(), 1);
+    assert_eq!(scan.report.generations[0].id, 2);
+    let image = scan.overlay.unwrap();
+    for lba in 0..5000 {
+        assert_eq!(
+            image.read_sector(lba).unwrap(),
+            if lba < 250 {
+                [0; SECTOR_LEN]
+            } else {
+                [0x55; SECTOR_LEN]
+            }
+        );
+    }
+}
+
+#[test]
+fn retention_partial_and_torn_chunks_preserve_old_authority() {
+    for at in 1..=3 {
+        let length = if at == 3 { 944_640 } else { 1_048_320 };
+        for cut in [0, 1, FRAME_LEN - 1, FRAME_LEN, length / 2, length - 1] {
+            for torn in [false, true] {
+                let dir = TempDir::new();
+                let path = dir.journal();
+                let base = chunk_fixture(&path);
+                let original = std::fs::read(&path).unwrap();
+                let mut media = JournalMedia::open_verified(
+                    &path,
+                    &base,
+                    base.byte_len(),
+                    SinkStatus::default(),
+                )
+                .unwrap()
+                .with_retention(1);
+                let io = Rc::new(RefCell::new(ChunkIo {
+                    fault: Some((at, cut, torn)),
+                    ..Default::default()
+                }));
+                assert!(
+                    media.prune_with(io.clone()).is_err(),
+                    "at={at} cut={cut} torn={torn}"
+                );
+                assert_eq!(io.borrow().sizes[at], length);
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+                assert!(!media.status().maintenance_failure().unwrap().uncertain);
+                drop(media);
+                let media = JournalMedia::open_verified(
+                    &path,
+                    &base,
+                    base.byte_len(),
+                    SinkStatus::default(),
+                )
+                .unwrap();
+                assert_eq!(media.mount_report().generations.len(), 2);
+                assert_eq!(media.read_sector(4999), [0x55; SECTOR_LEN]);
+                media.finish().unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), original);
+            }
+        }
+    }
+}
+
+#[test]
+fn retention_coalesced_publication_failures_leave_old_or_complete_new_authority() {
+    for (stage, published) in [
+        ("temporary sync", false),
+        ("replace", false),
+        ("replace", true),
+        ("publication directory sync", false),
+    ] {
+        let dir = TempDir::new();
+        let path = dir.journal();
+        let base = chunk_fixture(&path);
+        let original = std::fs::read(&path).unwrap();
+        let mut media =
+            JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
+                .unwrap()
+                .with_retention(1);
+        let io = Rc::new(RefCell::new(RetentionIo {
+            fail: Some(stage),
+            publish_then_fail: published,
+            ..Default::default()
+        }));
+        assert!(media.prune_with(io.clone()).is_err());
+        let calls = &io.borrow().calls;
+        assert_eq!(&calls[..4], &["temporary write"; 4]);
+        let visible = std::fs::read(&path).unwrap();
+        let replaced = published || stage == "publication directory sync";
+        if !replaced {
+            assert_eq!(visible, original);
+        }
+        let scan = journal::scan_overlay_reader(
+            &mut std::io::Cursor::new(&visible),
+            base.core(),
+            base.byte_len(),
+        )
+        .unwrap();
+        assert_eq!(scan.report.status, Status::Valid);
+        assert!(!scan.report.needs_recovery());
+        assert_eq!(scan.report.generations.len(), if replaced { 1 } else { 2 });
+        assert_eq!(scan.report.generations.last().unwrap().id, 2);
+        let image = scan.overlay.unwrap();
+        for lba in 0..5000 {
+            assert_eq!(image.read_sector(lba).unwrap(), media.read_sector(lba));
+        }
+        drop(media);
+        let media =
+            JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
+                .unwrap();
+        assert_eq!(media.read_sector(4999), [0x55; SECTOR_LEN]);
+    }
+}
+
+#[test]
+fn retention_coalesced_appends_retry_short_and_interrupted_writes() {
+    use unemu_core_files::{FileIo, Filesystem};
+    struct ShortFile(Box<dyn FileIo>, Rc<Cell<usize>>);
+    impl Read for ShortFile {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            self.0.read(bytes)
+        }
+    }
+    impl Seek for ShortFile {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            self.0.seek(from)
+        }
+    }
+    impl Write for ShortFile {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let count = self.1.get();
+            self.1.set(count + 1);
+            if count.is_multiple_of(3) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.0.write(&bytes[..bytes.len().min(4093)])
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.flush()
+        }
+    }
+    impl FileIo for ShortFile {
+        fn metadata(&self) -> io::Result<std::fs::Metadata> {
+            self.0.metadata()
+        }
+        fn set_len(&mut self, size: u64) -> io::Result<()> {
+            self.0.set_len(size)
+        }
+        fn set_permissions(&mut self, mode: std::fs::Permissions) -> io::Result<()> {
+            self.0.set_permissions(mode)
+        }
+        fn sync_all(&mut self) -> io::Result<()> {
+            self.0.sync_all()
+        }
+    }
+    struct ShortFilesystem(Rc<Cell<usize>>);
+    impl Filesystem for ShortFilesystem {
+        fn create_new(
+            &self,
+            path: &Path,
+            mode: Option<&std::fs::Permissions>,
+        ) -> io::Result<Box<dyn FileIo>> {
+            Ok(Box::new(ShortFile(
+                unemu_core_files::HostFilesystem::new().create_new(path, mode)?,
+                self.0.clone(),
+            )))
+        }
+    }
+    let dir = TempDir::new();
+    let path = dir.journal();
+    let base = chunk_fixture(&path);
+    let mut media =
+        JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
+            .unwrap()
+            .with_retention(1);
+    let file = media.file.clone().unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let fs = ShortFilesystem(calls.clone());
+    media
+        .inner
+        .prune_with(&mut |_| journal_replacement(file.borrow_mut().replace_with(&fs)))
+        .unwrap();
+    assert!(calls.get() > 1000);
+    let scan = journal::scan_overlay_reader(
+        &mut File::open(&path).unwrap(),
+        base.core(),
+        base.byte_len(),
+    )
+    .unwrap();
+    assert_eq!(scan.report.status, Status::Valid);
+    assert_eq!(scan.report.generations.len(), 1);
+    let image = scan.overlay.unwrap();
+    for lba in 0..5000 {
+        assert_eq!(image.read_sector(lba).unwrap(), media.read_sector(lba));
+    }
+}
+
+#[test]
+fn restored_bytes_and_checkpointed_writes_still_close_the_session() {
+    for checkpoint in [false, true] {
+        let dir = TempDir::new();
+        let path = dir.journal();
+        let mut media = real_mount(&path).unwrap();
+        media.write_batch(&[(0, [0x73; SECTOR_LEN])]);
+        media.write_batch(&[(0, [0; SECTOR_LEN])]);
+        if checkpoint {
+            media.checkpoint().unwrap();
+        }
+        media.finish().unwrap();
+        let media = real_mount(&path).unwrap();
+        assert_eq!(media.read_sector(0), [0; SECTOR_LEN]);
+        let generations = &media.mount_report().generations;
+        assert_eq!(generations.len(), if checkpoint { 2 } else { 1 });
+        assert_eq!(generations[0].commands, 2);
+        assert_eq!(
+            generations.last().unwrap().reason,
+            ClosingReason::SessionEnd
+        );
+        assert_eq!(
+            generations.last().unwrap().commands,
+            if checkpoint { 0 } else { 2 }
+        );
+    }
 }

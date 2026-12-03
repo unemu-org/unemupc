@@ -124,7 +124,7 @@ mod tests {
         });
         handle.finish(&mut machine).unwrap();
         let scan = journal::scan(&std::fs::read(&path).unwrap(), &base, base.len() as u64);
-        assert_eq!(scan.report.generations.len(), 2);
+        assert_eq!(scan.report.generations.len(), 1);
         assert_eq!(base, vec![0x11; 1_474_560]);
     }
 
@@ -395,18 +395,18 @@ mod tests {
         assert_eq!(image[15], base[15]);
         assert_eq!(image[16], 0x67);
         assert_eq!(image[50], 0x21);
+        let before_unchanged = std::fs::read(&path).unwrap();
         let mut third = crate::assemble(&config).unwrap();
         assert_eq!(read_cmos(&mut third, 15), base[15]);
         assert_eq!(read_cmos(&mut third, 50), 0x21);
         assert_eq!(read_cmos(&mut third, 0), 0);
         third.finish_persistence().unwrap();
-        let scan = journal::scan(&std::fs::read(&path).unwrap(), &base, 64);
+        assert_eq!(std::fs::read(&path).unwrap(), before_unchanged);
+        let scan = journal::scan(&before_unchanged, &base, 64);
+        assert_eq!(scan.report.generations.len(), 2);
         let last = scan.report.generations.last().unwrap();
         assert_eq!(last.reason, journal::ClosingReason::SessionEnd);
-        assert_eq!(
-            last.commands, 0,
-            "unchanged session has only its end marker"
-        );
+        assert_eq!(last.commands, 1);
     }
 
     fn reset_config(config: &mut MachineConfig, reset_program: Vec<u8>) {
@@ -454,12 +454,20 @@ mod tests {
             }
             machine.finish_persistence().unwrap();
             let scan = journal::scan(&std::fs::read(&path).unwrap(), &base, 64);
-            assert_eq!(scan.report.generations.len(), 1);
-            assert_eq!(
-                scan.report.generations[0].reason,
-                journal::ClosingReason::SessionEnd
-            );
-            assert_eq!(scan.report.generations[0].commands, u64::from(index == 16));
+            if index == 15 {
+                assert!(scan.report.generations.is_empty());
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().len(),
+                    journal::HEADER_LEN as u64
+                );
+            } else {
+                assert_eq!(scan.report.generations.len(), 1);
+                assert_eq!(
+                    scan.report.generations[0].reason,
+                    journal::ClosingReason::SessionEnd
+                );
+                assert_eq!(scan.report.generations[0].commands, 1);
+            }
         }
     }
 
@@ -500,10 +508,10 @@ mod tests {
         );
         next.finish_persistence().unwrap();
         let scan = journal::scan(&std::fs::read(&path).unwrap(), &base, 64);
-        assert_eq!(scan.report.generations.len(), 2);
+        assert_eq!(scan.report.generations.len(), 1);
         assert_eq!(
-            scan.report.generations[1].reason,
-            journal::ClosingReason::SessionEnd
+            scan.report.generations[0].reason,
+            journal::ClosingReason::Recovered
         );
     }
 

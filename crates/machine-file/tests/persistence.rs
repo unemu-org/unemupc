@@ -920,7 +920,7 @@ fn assembly_passes_retention_and_reserves_retention_temporary_names() {
     drop(machine);
     let result = journal_files::scan(&std::fs::read(&path).unwrap(), &base, base.len() as u64);
     assert_eq!(result.report.status, journal_files::Status::Valid);
-    assert_eq!(result.report.header.unwrap().anchor_generation, 4);
+    assert_eq!(result.report.header.unwrap().anchor_generation, 3);
     assert_eq!(
         result
             .report
@@ -928,7 +928,7 @@ fn assembly_passes_retention_and_reserves_retention_temporary_names() {
             .iter()
             .map(|g| g.id)
             .collect::<Vec<_>>(),
-        [4, 5]
+        [3, 4]
     );
     assert_eq!(result.image.unwrap(), base);
     assert_eq!(std::fs::read(temp.path("base.img")).unwrap(), base);
@@ -951,12 +951,13 @@ fn finish_attempts_every_drive_and_returns_the_first_real_error() {
     for latched in [false, true] {
         for both_fail in [false, true] {
             let temp = Temp::new();
-            let mut config = config(&temp, false, 512);
+            let mut config = config(&temp, true, 512);
             let mut second = config.drives[0].clone();
             second.unit = 1;
             second.write = WriteMode::journal(temp.path("second.upfj"));
             config.drives.push(second);
             let mut machine = assemble(&config).unwrap();
+            run(&mut machine);
             machine.persistence[0].fail_output();
             if latched {
                 assert!(machine.persistence[0]
@@ -965,15 +966,32 @@ fn finish_attempts_every_drive_and_returns_the_first_real_error() {
             }
             if both_fail {
                 machine.persistence[1].fail_output();
+                assert!(machine.persistence[1]
+                    .checkpoint(&mut machine.machine)
+                    .is_err());
             }
             assert_eq!(machine.finish_persistence().unwrap_err().drive_index, 0);
             if both_fail {
                 assert!(machine.persistence[1].status().is_some());
             } else {
                 let report = report(&temp.path("second.upfj"), &temp.path("base.img"));
-                assert_eq!(report.generations.len(), 1);
-                assert_eq!(report.generations[0].reason, ClosingReason::SessionEnd);
+                assert!(report.generations.is_empty());
             }
+            if both_fail {
+                drop(machine);
+            }
+            let base = std::fs::read(temp.path("base.img")).unwrap();
+            // A healthy unchanged second drive must release its lock even after
+            // the first drive failed. Latched failures release on owner drop.
+            journal_files::JournalMedia::open(
+                &temp.path("second.upfj"),
+                &base,
+                base.len() as u64,
+                journal_files::SinkStatus::default(),
+            )
+            .unwrap()
+            .finish()
+            .unwrap();
         }
     }
 }
