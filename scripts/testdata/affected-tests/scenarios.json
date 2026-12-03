@@ -651,9 +651,16 @@
   },
   {
     "name": "shared content configs and the media utility select their readers",
-    "changed": ["crates/pc-config/tests/fixtures/open-at.pc.toml", "scripts/user-media-disk.sh"],
+    "changed": [
+      "crates/pc-config/tests/fixtures/open-at.pc.toml",
+      "scripts/user-media-disk.sh"
+    ],
     "expect": {
-      "seeds": ["machine-file", "pc-config", "unemu-pc-core"],
+      "seeds": [
+        "machine-file",
+        "pc-config",
+        "unemu-pc-core"
+      ],
       "tier": "goldens"
     }
   },
@@ -783,6 +790,156 @@
       "mode": "full",
       "boundaries": true,
       "boundaries_self_test": false
+    }
+  },
+  {
+    "name": "a core Rust source selects the host guard",
+    "changed": [
+      "crates/cpu/src/x86jit_backend.rs"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "a nested core Rust source selects the host guard",
+    "changed": [
+      "crates/devices/src/ata/controller.rs"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "a core layer outside the usual crate name selects the host guard",
+    "changed": [
+      "crates/pc-core/src/core.rs"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "documentation changes skip the host guard",
+    "changed": [
+      "backlog/docs/commands.md"
+    ],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "host tool Rust sources skip the host guard",
+    "changed": [
+      "crates/unemupc/src/main.rs"
+    ],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "core integration test sources skip the host guard",
+    "changed": [
+      "crates/cpu/tests/host.rs"
+    ],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "core standalone unit tests skip the host guard",
+    "changed": [
+      "crates/device/src/tests.rs",
+      "crates/device/src/host_tests.rs",
+      "crates/device/src/tests/host.rs",
+      "crates/device/src/nested/tests/host.rs"
+    ],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "core non-Rust sources skip the host guard",
+    "changed": [
+      "crates/cpu/src/notes.md"
+    ],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "host guard shell changes select its check and self-test",
+    "changed": [
+      "scripts/core-host-guard.sh"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": true
+    }
+  },
+  {
+    "name": "host guard companion source changes select its check and self-test",
+    "changed": [
+      "scripts/core-host-guard.py"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": true
+    }
+  },
+  {
+    "name": "host guard allow list changes select its check and self-test",
+    "changed": [
+      "scripts/core-host-guard.allow"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": true
+    }
+  },
+  {
+    "name": "manifest layer changes select the host guard",
+    "changed": [
+      "crates/unemupc/Cargo.toml"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "full mode selects the host guard",
+    "changed": [
+      "tools/new-tool.py"
+    ],
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "an explicit full run selects the host guard without changed files",
+    "changed": [],
+    "all": true,
+    "expect": {
+      "core_host_guard": true,
+      "core_host_guard_self_test": false
+    }
+  },
+  {
+    "name": "no changes skip the host guard",
+    "changed": [],
+    "expect": {
+      "core_host_guard": false,
+      "core_host_guard_self_test": false
     }
   }
 ]

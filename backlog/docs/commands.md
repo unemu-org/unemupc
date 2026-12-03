@@ -485,9 +485,15 @@ runner or its fixtures changed, its self-test. Any `Cargo.toml` (including
 package metadata), `Cargo.lock`, boundary script, allow/external list or boundary
 fixture change also runs `scripts/crate-boundaries.sh`; full mode always runs
 it. Boundary script, list and fixture changes also run its `--self-test`.
-The plan shows both selections. The check reads Cargo metadata through
-`AFFECTED_CARGO`, offline, without building. `--no-guard` skips only publication,
-so the bead gate retains the boundary check. Documentation, script,
+The core host guard runs when a Rust source it scans changes: `src/**/*.rs`
+in crates tagged `contract` or `emulation`, except separate test sources
+(`tests/`, `tests.rs` and `*_tests.rs`). Manifest changes also select it, since
+they can change a crate's layer. Changes to `scripts/core-host-guard.*`
+(including its allow list) run the check and its `--self-test`; full mode
+always runs the check. The plan shows both guards and their self-test
+selections. Both checks read Cargo metadata through `AFFECTED_CARGO`, offline,
+without building. `--no-guard` skips only publication, so the bead gate retains
+the boundary and core host checks. Documentation, script,
 repository and tracker configuration (`.github/`, `.beads/`) changes run only
 these. A Rust change anywhere under `crates/` also runs pc-config's
 `platform_ids`, which reads the core crates' sources, and an affected `devices`

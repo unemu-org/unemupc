@@ -113,6 +113,7 @@ def config_files: "^([.]github/.*|[.]forgejo/.*|[.]beads/.*|[.]pre-commit-config
 def runner_self: "^scripts/(affected-tests[.]sh|bead-gate[.]sh|testdata/affected-tests/.*)$";
 def boundary_scripts: "^scripts/crate-boundaries([.].*|-fixtures/.*)$";
 def boundary_inputs: "(^|/)Cargo[.]toml$|^Cargo[.]lock$";
+def core_host_scripts: "^scripts/core-host-guard[.].*$";
 
 def has($x): any(.[]; . == $x);
 def ident: gsub("-"; "_");
@@ -120,6 +121,16 @@ def owner($members):
   . as $f
   | [$members[] | select(.dir as $dir | $f | startswith($dir + "/"))]
   | sort_by(.dir | length) | last;
+
+# Match the host guard by layer metadata, so new core crates inherit the check.
+def core_host_source($members):
+  . as $path
+  | owner($members) as $crate
+  | ($crate.layer == "contract" or $crate.layer == "emulation")
+    and ($path | startswith($crate.dir + "/src/"))
+    and ($path | test("[.]rs$"))
+    and ($path | test("/tests/|/tests[.]rs$|_tests[.]rs$") | not);
+
 def closure($rdeps):
   def grow: (. + [.[] | $rdeps[.][]?]) | unique;
   def fix: grow as $next | if $next == . then . else ($next | fix) end;
@@ -168,7 +179,8 @@ else
 .workspace_root as $root
 | .workspace_members as $ids
 | [.packages[] | select(.id as $id | $ids | has($id))
-   | {name, dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml")),
+   | {name, layer: .metadata.unemu.layer,
+      dir: (.manifest_path | ltrimstr($root + "/") | rtrimstr("/Cargo.toml")),
       deps: [.dependencies[] | select(.path != null) | .path | ltrimstr($root + "/")]}]
   as $packages
 | ($packages | map({(.dir): .name}) | add) as $by_dir
@@ -221,6 +233,10 @@ else
     deny: ($files | any(.deny)),
     boundaries: ($full or ($changed | any(test(boundary_inputs) or test(boundary_scripts)))),
     boundaries_self_test: ($changed | any(test(boundary_scripts))),
+    # Manifests can change layer membership even without a Rust source edit.
+    core_host_guard: ($full or ($changed | any(core_host_source($members)
+      or test(core_host_scripts) or test("(^|/)Cargo[.]toml$")))),
+    core_host_guard_self_test: ($changed | any(test(core_host_scripts))),
     docs: [$files[] | select(.class == "docs") | .path],
     shell: [$changed[] | select(test("[.]sh$"))],
     self_test: ($changed | any(test(runner_self))),
@@ -346,6 +362,8 @@ print_plan_text() {
      else empty end),
     "crate boundaries: \(if .boundaries then "check" else "skip" end)"
       + (if .boundaries_self_test then " and self-test" else "" end),
+    "core host guard: \(if .core_host_guard then "check" else "skip" end)"
+      + (if .core_host_guard_self_test then " and self-test" else "" end),
     "dependency policy (cargo deny): \(if .deny then "yes" else "no" end)",
     (if .mode != "none" then "checks: publication guard"
       + (if (.docs | length) > 0 then ", whitespace of the changed documentation" else "" end)
@@ -365,7 +383,9 @@ print_plan_vars() {
     "docs=\(.docs | join(" "))", "shell=\(.shell | join(" "))",
     "self_test=\(if .self_test then 1 else 0 end)",
     "boundaries=\(if .boundaries then 1 else 0 end)",
-    "boundaries_self_test=\(if .boundaries_self_test then 1 else 0 end)"
+    "boundaries_self_test=\(if .boundaries_self_test then 1 else 0 end)",
+    "core_host_guard=\(if .core_host_guard then 1 else 0 end)",
+    "core_host_guard_self_test=\(if .core_host_guard_self_test then 1 else 0 end)"
   '
 }
 
@@ -783,13 +803,19 @@ check_whitespace() {
 
 # Checks that need no build, for every change.
 if (( guard )); then step guard none bash scripts/publication-guard.sh; fi
-# --no-guard delegates only publication to bead-gate; boundaries still belong
-# here so the gate and a direct runner invocation enforce the same plan.
+# --no-guard delegates only publication to bead-gate; the other guards still
+# belong here so the gate and a direct invocation enforce the same plan.
 if [[ $(field .boundaries_self_test) == true ]]; then
   step crate-boundaries-self-test none check_boundaries --self-test
 fi
 if [[ $(field .boundaries) == true ]]; then
   step crate-boundaries none check_boundaries
+fi
+if [[ $(field .core_host_guard_self_test) == true ]]; then
+  step core-host-guard-self-test none bash scripts/core-host-guard.sh --self-test
+fi
+if [[ $(field .core_host_guard) == true ]]; then
+  step core-host-guard none bash scripts/core-host-guard.sh
 fi
 docs=()
 while IFS= read -r path; do [[ -n $path ]] && docs+=("$path"); done < <(field '.docs[]')

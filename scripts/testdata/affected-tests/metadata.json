@@ -91,7 +91,12 @@
           "kind": "dev"
         }
       ],
-      "manifest_path": "/workspace/crates/assembly/Cargo.toml"
+      "manifest_path": "/workspace/crates/assembly/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "audio",
@@ -109,7 +114,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/audio/Cargo.toml"
+      "manifest_path": "/workspace/crates/audio/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "bus",
@@ -127,7 +137,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/bus/Cargo.toml"
+      "manifest_path": "/workspace/crates/bus/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "chipset",
@@ -152,7 +167,12 @@
           "path": "/workspace/crates/testkit"
         }
       ],
-      "manifest_path": "/workspace/crates/chipset/Cargo.toml"
+      "manifest_path": "/workspace/crates/chipset/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "cpu",
@@ -169,7 +189,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/cpu/Cargo.toml"
+      "manifest_path": "/workspace/crates/cpu/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "device",
@@ -181,7 +206,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/device/Cargo.toml"
+      "manifest_path": "/workspace/crates/device/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "devices",
@@ -211,7 +241,12 @@
           "path": "/workspace/crates/video"
         }
       ],
-      "manifest_path": "/workspace/crates/devices/Cargo.toml"
+      "manifest_path": "/workspace/crates/devices/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "journal",
@@ -238,7 +273,12 @@
           "kind": "dev"
         }
       ],
-      "manifest_path": "/workspace/crates/journal/Cargo.toml"
+      "manifest_path": "/workspace/crates/journal/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "journal-files",
@@ -291,7 +331,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/journal-files/Cargo.toml"
+      "manifest_path": "/workspace/crates/journal-files/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "pc"
+        }
+      }
     },
     {
       "name": "machine",
@@ -339,7 +384,12 @@
           "path": "/workspace/crates/testkit"
         }
       ],
-      "manifest_path": "/workspace/crates/machine/Cargo.toml"
+      "manifest_path": "/workspace/crates/machine/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "machine-file",
@@ -495,7 +545,12 @@
           "path": "/workspace/crates/video"
         }
       ],
-      "manifest_path": "/workspace/crates/machine-file/Cargo.toml"
+      "manifest_path": "/workspace/crates/machine-file/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "pc"
+        }
+      }
     },
     {
       "name": "pc-config",
@@ -533,7 +588,12 @@
           "kind": null
         }
       ],
-      "manifest_path": "/workspace/crates/pc-config/Cargo.toml"
+      "manifest_path": "/workspace/crates/pc-config/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "pc-harness",
@@ -634,7 +694,12 @@
           "kind": "dev"
         }
       ],
-      "manifest_path": "/workspace/crates/pc-harness/Cargo.toml"
+      "manifest_path": "/workspace/crates/pc-harness/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "pc"
+        }
+      }
     },
     {
       "name": "testkit",
@@ -653,7 +718,12 @@
           "path": "/workspace/crates/device"
         }
       ],
-      "manifest_path": "/workspace/crates/testkit/Cargo.toml"
+      "manifest_path": "/workspace/crates/testkit/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "unemu-pc-core",
@@ -724,7 +794,12 @@
           "kind": "dev"
         }
       ],
-      "manifest_path": "/workspace/crates/pc-core/Cargo.toml"
+      "manifest_path": "/workspace/crates/pc-core/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     },
     {
       "name": "unemupc",
@@ -807,7 +882,12 @@
           "path": "/workspace/crates/machine-file"
         }
       ],
-      "manifest_path": "/workspace/crates/unemupc/Cargo.toml"
+      "manifest_path": "/workspace/crates/unemupc/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "pc"
+        }
+      }
     },
     {
       "name": "video",
@@ -820,7 +900,12 @@
           "path": "/workspace/crates/device"
         }
       ],
-      "manifest_path": "/workspace/crates/video/Cargo.toml"
+      "manifest_path": "/workspace/crates/video/Cargo.toml",
+      "metadata": {
+        "unemu": {
+          "layer": "emulation"
+        }
+      }
     }
   ],
   "workspace_members": [
