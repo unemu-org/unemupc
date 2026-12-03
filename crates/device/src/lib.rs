@@ -597,6 +597,25 @@ pub trait Device {
     /// and errors.
     fn name(&self) -> &'static str;
 
+    /// Largest event-free run of whole elements at this data port. Zero
+    /// keeps the ordinary single-access path. This passive query must not
+    /// consume data. A nonzero answer promises no observable transition
+    /// before the last element, including IRQ, timer and shared-state effects.
+    /// See `backlog/docs/design/scheduler.md` §Bulk string port transfers.
+    fn port_string_limit(&self, _port: u16, _size: u8, _write: bool, _elements: u32) -> u32 {
+        0
+    }
+
+    /// Transfer an admitted run at its last element's access-start time.
+    /// The caller has synchronized the device and bounded the run by every
+    /// scheduler deadline. The default consumes nothing. Implementations
+    /// must return exactly the number admitted by `port_string_limit`. Any
+    /// timer or shared-state change belongs to this final element; admission
+    /// must end at an earlier element if that element can cause such a change.
+    fn port_string_transfer(&mut self, _port: u16, _write: bool, _buf: &mut [u8]) -> u32 {
+        0
+    }
+
     /// Read `size` bytes from port `port`. Returns the value in the low bytes.
     fn port_read(&mut self, port: u16, size: u8) -> Result<u32, DeviceError>;
 

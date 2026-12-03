@@ -85,7 +85,7 @@ impl Case {
         ) -> Result<assembly::AssembledMachine, assembly::AssemblyError>,
     ) -> assembly::AssembledMachine {
         assert!(include_str!("../../../../Cargo.lock")
-            .contains("a986550d878d1869fcb8de7400d0f61cf96d86fe"));
+            .contains("dc52e956ca4c8370909e1a5ff4cde2b3638772cb"));
         let mut config = speed::board(self.rom, board);
         config.cpu.chip = chip;
         let mut rig = assemble(

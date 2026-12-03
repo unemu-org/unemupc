@@ -13,6 +13,13 @@
 //! read operation leave room for other image formats without changing the PIO
 //! state machine. Bases have a verified SHA-256 identity and are never writable.
 
+//! Bulk 16-bit string I/O stops at the command packet or byte-count block
+//! boundary (ATA/ATAPI-4 §9, SFF-8020i Packet Command Protocol). Its last word
+//! retains ordinary padding, completion and IRQ effects. Shared audio status
+//! acknowledgement is bounded to one word; traced transfers stay scalar. See
+//! `backlog/docs/design/scheduler.md` §Bulk string port transfers.
+//!
+
 use device::{
     AccessDir, Device, DeviceError, NextEvent, TraceBuffer, TraceEvent, TracePolicy, VClock,
 };
@@ -1093,6 +1100,52 @@ impl Atapi {
 }
 
 impl Device for Atapi {
+    fn port_string_limit(&self, port: u16, size: u8, write: bool, elements: u32) -> u32 {
+        let s = &self.state;
+        if port != self.base
+            || size != 2
+            || self.trace.policy() != TracePolicy::Off
+            || s.regs[6] & 0x10 != 0
+            || s.control & 4 != 0
+            || s.regs[7] & DRQ == 0
+        {
+            return 0;
+        }
+        let remaining = match (s.phase, write) {
+            (1, true) => 12 - s.packet_len,
+            (4, true) | (2 | 3, false) => s.buffer.len() - s.cursor,
+            _ => return 0,
+        };
+        // The subchannel status acknowledgement changes shared audio state
+        // on its own word, so retain that element's ordinary access boundary.
+        if s.phase == 2 && s.packet[0] == 0x42 {
+            return elements.min(1);
+        }
+        elements.min(remaining.div_ceil(2) as u32)
+    }
+
+    fn port_string_transfer(&mut self, _port: u16, write: bool, buf: &mut [u8]) -> u32 {
+        let s = &mut self.state;
+        let prefix = buf.len() - 2;
+        if s.phase == 1 {
+            s.packet[s.packet_len..s.packet_len + prefix].copy_from_slice(&buf[..prefix]);
+            s.packet_len += prefix;
+        } else {
+            if write {
+                s.buffer[s.cursor..s.cursor + prefix].copy_from_slice(&buf[..prefix]);
+            } else {
+                buf[..prefix].copy_from_slice(&s.buffer[s.cursor..s.cursor + prefix]);
+            }
+            s.cursor += prefix;
+        }
+        let word = write.then(|| u16::from_le_bytes([buf[prefix], buf[prefix + 1]]));
+        let value = self.data(word);
+        if !write {
+            buf[prefix..].copy_from_slice(&value.to_le_bytes());
+        }
+        (buf.len() / 2) as u32
+    }
+
     fn name(&self) -> &'static str {
         "atapi"
     }
@@ -1584,6 +1637,133 @@ mod tests {
             }
         }
     }
+    fn compare_bulk(
+        scalar: &mut MockBus,
+        bulk: &mut MockBus,
+        write: bool,
+        bytes: &[u8],
+    ) -> Vec<u8> {
+        let k = bulk.device().port_string_limit(0x170, 2, write, 4096);
+        assert!(k > 0);
+        let mut actual = vec![0; k as usize * 2];
+        if write {
+            actual.copy_from_slice(&bytes[..k as usize * 2]);
+        }
+        let mut expected = actual.clone();
+        for (i, word) in expected.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            if i != 0 {
+                scalar.tick(1);
+            }
+            if write {
+                scalar
+                    .port_write(0x170, 2, u32::from(u16::from_le_bytes([word[0], word[1]])))
+                    .unwrap();
+            } else {
+                word.copy_from_slice(&(scalar.port_read(0x170, 2).unwrap() as u16).to_le_bytes());
+            }
+        }
+        bulk.tick(u64::from(k - 1));
+        assert_eq!(
+            bulk.device_mut()
+                .port_string_transfer(0x170, write, &mut actual),
+            k
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(bulk.device().save(), scalar.device().save());
+        assert_eq!(bulk.device().irq_pending(), scalar.device().irq_pending());
+        bulk.tick(1);
+        scalar.tick(1);
+        actual
+    }
+
+    #[test]
+    fn bulk_packet_reads_preserve_odd_padding_byte_count_blocks_and_completion() {
+        for (cdb, limit) in [
+            (vec![0x12, 0, 0, 0, 35], 35),
+            (vec![0x12, 0, 0, 0, 35], 8),
+            (vec![0x28, 0, 0, 0, 0, 0, 0, 0, 3], 512),
+        ] {
+            let mut scalar = bus();
+            let mut bulk = bus();
+            for b in [&mut scalar, &mut bulk] {
+                packet(b, &cdb, limit);
+            }
+            while get(&mut scalar, 7) & DRQ != 0 {
+                assert_eq!(get(&mut bulk, 7) & DRQ, DRQ);
+                let count = u16::from_le_bytes([get(&mut bulk, 4), get(&mut bulk, 5)]);
+                let data = compare_bulk(&mut scalar, &mut bulk, false, &[]);
+                assert_eq!(data.len(), usize::from(count).div_ceil(2) * 2);
+                if !count.is_multiple_of(2) {
+                    assert_eq!(data.last(), Some(&0));
+                }
+            }
+            get(&mut bulk, 7);
+            assert_eq!(bulk.device().save(), scalar.device().save());
+            assert_eq!(bulk.device().port_string_limit(0x170, 2, false, 9), 0);
+        }
+    }
+
+    #[test]
+    fn bulk_packet_outs_handles_cdb_and_mode_select_data_blocks() {
+        let mut scalar = bus();
+        let mut bulk = bus();
+        let mut page = vec![0; 4];
+        page.extend_from_slice(&[14, 14]);
+        page.extend_from_slice(&cd(&mut scalar).audio().borrow().page(false));
+        for b in [&mut scalar, &mut bulk] {
+            put(b, 4, 8);
+            put(b, 5, 0);
+            put(b, 7, 0xA0);
+        }
+        let cdb = [0x15, 0x10, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(compare_bulk(&mut scalar, &mut bulk, true, &cdb).len(), 12);
+        let mut offset = 0;
+        while offset < page.len() {
+            get(&mut scalar, 7);
+            get(&mut bulk, 7);
+            offset += compare_bulk(&mut scalar, &mut bulk, true, &page[offset..]).len();
+        }
+        assert_eq!(get(&mut scalar, 7), READY);
+        assert_eq!(get(&mut bulk, 7), READY);
+        assert_eq!(bulk.device().save(), scalar.device().save());
+    }
+
+    #[test]
+    fn bulk_packet_absent_slave_cannot_consume_the_master_data_phase() {
+        let mut b = bus();
+        packet(&mut b, &[0x12, 0, 0, 0, 35], 35);
+        put(&mut b, 6, 0x10);
+        let before = b.device().save();
+        for write in [false, true] {
+            assert_eq!(b.device().port_string_limit(0x170, 2, write, 99), 0);
+        }
+        assert_eq!(b.port_read(0x170, 2).unwrap(), 0xFFFF);
+        b.port_write(0x170, 2, 0xA5A5).unwrap();
+        assert_eq!(b.device().save(), before);
+        put(&mut b, 6, 0);
+        assert_eq!(b.device().port_string_limit(0x170, 2, false, 99), 18);
+    }
+
+    #[test]
+    fn bulk_packet_declines_idle_wrong_direction_width_and_traces() {
+        let mut b = bus();
+        assert_eq!(b.device().port_string_limit(0x170, 2, false, 9), 0);
+        packet(&mut b, &[0x12, 0, 0, 0, 35], 35);
+        let before = b.device().save();
+        for (port, size, write) in [
+            (0x171, 2, false),
+            (0x170, 1, false),
+            (0x170, 4, false),
+            (0x170, 2, true),
+        ] {
+            assert_eq!(b.device().port_string_limit(port, size, write, 256), 0);
+            assert_eq!(b.device().save(), before);
+        }
+        b.device_mut()
+            .set_trace_policy(TracePolicy::Ring { capacity: 4 });
+        assert_eq!(b.device().port_string_limit(0x170, 2, false, 256), 0);
+    }
+
     fn bus() -> MockBus {
         MockBus::new(Box::new(
             Atapi::new(0x170, 0x376, vec![Box::new(Medium)], Some(0)).unwrap(),
@@ -2791,7 +2971,7 @@ mod mixed_tests {
 
 #[cfg(test)]
 mod recorded_media_tests {
-    use super::tests::{cd, packet, response, sense};
+    use super::tests::{cd, packet, put, response, sense};
     use super::*;
     use device::clock::{ClockDomain, Ratio};
     use testkit::MockBus;
@@ -2999,6 +3179,43 @@ mod recorded_media_tests {
             Atapi::new(0x170, 0x376, vec![Box::new(MultiplexedQ { adr })], Some(0)).unwrap(),
         ))
     }
+    #[test]
+    fn bulk_play_packet_changes_audio_only_at_the_final_cdb_word() {
+        let mut scalar = audio_bus(1);
+        let mut bulk = audio_bus(1);
+        for b in [&mut scalar, &mut bulk] {
+            put(b, 4, 0);
+            put(b, 5, 0);
+            put(b, 7, 0xA0);
+        }
+        let mut cdb = [0x45, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0];
+        assert_eq!(bulk.device().port_string_limit(0x170, 2, true, 999), 6);
+        for word in cdb[..10].as_chunks::<2>().0 {
+            scalar
+                .port_write(0x170, 2, u32::from(u16::from_le_bytes(*word)))
+                .unwrap();
+            scalar.tick(1);
+        }
+        bulk.tick(4);
+        assert_eq!(
+            bulk.device_mut()
+                .port_string_transfer(0x170, true, &mut cdb[..10]),
+            5
+        );
+        assert_ne!(cd(&mut bulk).audio().borrow().status(), 0x11);
+        bulk.tick(1);
+        assert_eq!(bulk.device().port_string_limit(0x170, 2, true, 999), 1);
+        assert_eq!(
+            bulk.device_mut()
+                .port_string_transfer(0x170, true, &mut cdb[10..]),
+            1
+        );
+        scalar.port_write(0x170, 2, 0).unwrap();
+        assert_eq!(bulk.device().save(), scalar.device().save());
+        assert_eq!(cd(&mut bulk).audio().borrow().status(), 0x11);
+        assert_eq!(bulk.device().port_string_limit(0x170, 2, true, 999), 0);
+    }
+
     fn start_audio(b: &mut MockBus) {
         packet(b, &[0x45, 0, 0, 0, 0, 0, 0, 0, 100], 0);
         b.device_mut()

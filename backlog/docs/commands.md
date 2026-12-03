@@ -1296,3 +1296,49 @@ Separate copies of the initial journals preserve their replayed generations;
 base images are never rewritten. The private hook is not part of the open
 campaign and must be run locally by the maintainer. Its diagnostics contain
 addresses, counts and component names, with guest code bytes withheld.
+
+## Bulk string I/O A/B
+
+`UNEMUPC_DISABLE_STRING_IO=1` disables bulk string-port callbacks for diagnostics
+and tests. It is read once when each CPU is constructed; ordinary in-process
+single accesses remain enabled. `X86JitCpu::set_string_io_enabled` permits tests
+to select the same policy without changing the process environment. No guest
+configuration or timing parameter changes.
+
+The project-owned protected-mode probe reads 4 MiB with REP INSW and writes
+four sectors of word-counter data starting at `0xa500` with REP OUTSW on a
+volatile overlay. Rebuild its ROM with
+`nasm -f bin tools/ide-string/rep-insw.asm -o tools/ide-string/rep-insw.bin`.
+The integration test compares both CPU engines, both IDE channels, full mapped
+RAM, register diagnostics, disk SHA-256, settled device states and virtual time.
+It also checks every disk byte against the expected counter or unchanged base
+content independently of the on/off comparison.
+A second test compares successive caps inside REP at three CPU clock ratios.
+
+```sh
+cargo build --offline --release -p pc-harness --example ide_string_io --features host-profile,jit-counters
+UNEMUPC_JIT_SYNC_TIER_UP=1 /usr/bin/time -l target/release/examples/ide_string_io jit
+UNEMUPC_JIT_SYNC_TIER_UP=1 UNEMUPC_DISABLE_STRING_IO=1 /usr/bin/time -l target/release/examples/ide_string_io jit
+```
+
+Use the build's target directory when a wrapper overrides `CARGO_TARGET_DIR`.
+The passive host-profile observer counts actual port handler calls (single
+accesses and whole chunks), including accesses returned to the machine loop.
+The printed serving counters separately count chunks and their elements;
+`ports` retains its existing element-count meaning. `/usr/bin/time -l` on macOS
+reports host instructions for the whole process, including setup and hashing.
+The probe also prints `proc_pid_rusage` host instructions on macOS, measured
+only around execution (including JIT compilation), excluding setup and hashing;
+this works when the sandbox blocks the time tool’s sysctl.
+
+The real-mode FreeDOS CD-driver golden also runs chunks on/off on both engines,
+comparing each million-step poll through the directory listing and file read.
+Enable the passive observer to print secondary-IDE task-file/data handler counts:
+
+```sh
+cargo test --offline -p pc-harness --features host-profile,jit-counters --test atapi_cdrom_golden real_mode_cd_driver_chunks_match_single_service_on_both_engines -- --ignored --exact --nocapture
+```
+
+This test uses the same open BIOS, FreeDOS, UDVD2, SHSUCDX and project ISO as the
+CD golden. It compares all RAM/media hashes, registers, device snapshots, clocks
+and output bytes and requires positive bulk use in each enabled run.

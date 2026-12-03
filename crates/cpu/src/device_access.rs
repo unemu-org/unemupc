@@ -61,6 +61,31 @@ pub struct DeviceAccess {
     pub delivery: bool,
 }
 
+/// A backend-planned string port run, in element order. `first.steps`
+/// includes element zero; element i is at `first.steps + i`. The backend
+/// has proved all guest RAM accesses safe before calling the handler.
+#[derive(Copy, Clone, Debug)]
+pub struct StringAccess {
+    pub first: DeviceAccess,
+    pub elements: u32,
+    /// Step coordinate of the backend's final element position. Retirement
+    /// at instruction completion stays with the backend; the machine clock
+    /// uses this step coordinate without adjusting the retired count.
+    pub last_steps: u64,
+}
+
+/// Bulk service result. A handled prefix may set a deadline only at its
+/// final element's boundary or later; earlier effects require a shorter prefix.
+/// Temporary refusals use `Fallback`; `NotSupported`
+/// may disable future offers for this port, independent of direction or size.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum StringAccessResult {
+    Handled(u32),
+    Fallback,
+    NotSupported,
+    Fault,
+}
+
 /// What a [`DeviceAccessHandler`] did with an access.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AccessResult {
@@ -140,6 +165,17 @@ pub trait GuestRam {
 /// error carrying the panic message, and the backend may refuse to run its
 /// CPU again (the x86jit core poisons the whole VM).
 pub trait DeviceAccessHandler {
+    /// Serve a whole string run, or retain the existing single-access path.
+    /// Effects land after its last element, so stop before any earlier event.
+    fn string_transfer(
+        &mut self,
+        _access: &StringAccess,
+        _buf: &mut [u8],
+        _control: &mut AccessControl,
+    ) -> StringAccessResult {
+        StringAccessResult::NotSupported
+    }
+
     /// Serve or decline one access.
     fn access(&mut self, access: &DeviceAccess, control: &mut AccessControl) -> AccessResult;
 

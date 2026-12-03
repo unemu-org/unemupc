@@ -117,7 +117,7 @@ use crate::{
 /// coprocessor ports F0h–FFh, whose acknowledgement only the loop can pass
 /// to the CPU, and system control port A (92h), which drives the A20 gate
 /// and the fast reset.
-pub const SERVED_RANGES: [ServedRange; 23] = [
+pub const SERVED_RANGES: [ServedRange; 24] = [
     ServedRange::Ports(0x00..=0x0F),
     ServedRange::Ports(0x20..=0x21),
     ServedRange::Ports(0x40..=0x43),
@@ -126,6 +126,7 @@ pub const SERVED_RANGES: [ServedRange; 23] = [
     ServedRange::Ports(0x80..=0x8F),
     ServedRange::Ports(0xA0..=0xA1),
     ServedRange::Ports(0xC0..=0xDF),
+    ServedRange::Ports(0x170..=0x177),
     ServedRange::Ports(0x1F0..=0x1F7),
     ServedRange::Ports(0x201..=0x201),
     ServedRange::Ports(0x220..=0x22F),
@@ -175,6 +176,22 @@ impl ServedAccesses {
     }
 }
 
+/// Bulk PIO diagnostics, excluded from guest state and virtual time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StringAccesses {
+    /// Calls to a device's bulk transfer handler.
+    pub calls: u64,
+    /// Whole elements moved by those calls; also included in served ports.
+    pub elements: u64,
+}
+
+impl StringAccesses {
+    pub(crate) fn add(&mut self, other: &Self) {
+        self.calls += other.calls;
+        self.elements += other.elements;
+    }
+}
+
 /// What the loop finishes after a run served by [`InProcess`].
 #[derive(Debug, Default)]
 pub(crate) struct ServedRun {
@@ -201,6 +218,8 @@ pub(crate) struct ServedRun {
     pub error: Option<MachineError>,
     /// Accesses served in this run.
     pub served: ServedAccesses,
+    /// Bulk PIO diagnostics for this run.
+    pub strings: StringAccesses,
 }
 
 /// The port writes a memory-map hook observes.
@@ -474,6 +493,83 @@ impl InProcess<'_> {
 }
 
 impl cpu::DeviceAccessHandler for InProcess<'_> {
+    fn string_transfer(
+        &mut self,
+        request: &cpu::StringAccess,
+        buf: &mut [u8],
+        control: &mut AccessControl,
+    ) -> cpu::StringAccessResult {
+        use cpu::StringAccessResult as R;
+        let first = &request.first;
+        // These are the streaming disk ports. Other devices keep their
+        // existing handler and scheduler path, including diagnostic traces.
+        if !matches!(first.address, 0x170 | 0x1F0) {
+            return R::NotSupported;
+        }
+        if first.size != 2 || (first.write && self.deadline_write.is_some()) {
+            return self.string_single(request, buf, control);
+        }
+        if !self.eligible(first) {
+            return R::Fallback;
+        }
+        let Some(charge) = first
+            .steps
+            .checked_sub(self.outcome.charged)
+            .filter(|n| *n > 0)
+        else {
+            return R::Fallback;
+        };
+        // Leave the cap/deadline element to the ordinary path, which may
+        // keep an INS answer pending until the next run's cap check.
+        let end = self.deadline_at.unwrap_or(0).min(self.budget);
+        let offered = request
+            .elements
+            .min(end.saturating_sub(first.steps).min(u64::from(u32::MAX)) as u32);
+        if offered == 0 {
+            return self.string_single(request, buf, control);
+        }
+        if let Err(error) = self.advance(charge - 1) {
+            self.fail(error);
+            return R::Fault;
+        }
+        let port = first.address as u16;
+        let k = self
+            .bus
+            .port_string_limit(port, first.size, first.write, offered);
+        if k == 0 {
+            return self.string_single(request, buf, control);
+        }
+        // Interior elements have no observable transitions. Move to the
+        // last element's start before its shared completion logic runs:
+        // a read-block timer must be anchored there, not at element zero.
+        if let Err(error) = self.advance(u64::from(k - 1)) {
+            self.fail(error);
+            return R::Fault;
+        }
+        let count = self.bus.port_string_transfer(
+            port,
+            first.size,
+            first.write,
+            &mut buf[..k as usize * usize::from(first.size)],
+        );
+        assert_eq!(count, k, "device violated its bulk transfer admission");
+        let last = DeviceAccess {
+            steps: if k == request.elements {
+                request.last_steps
+            } else {
+                first.steps + u64::from(k - 1)
+            },
+            ..*first
+        };
+        self.outcome.strings.calls += 1;
+        self.outcome.strings.elements += u64::from(k);
+        self.outcome.served.ports += u64::from(k - 1);
+        match self.finish_access(&last, control, Ok(0)) {
+            AccessResult::Handled(_) => R::Handled(k),
+            _ => R::Fault,
+        }
+    }
+
     fn access(&mut self, access: &DeviceAccess, control: &mut AccessControl) -> AccessResult {
         self.serve(access, control, None)
     }
@@ -489,6 +585,35 @@ impl cpu::DeviceAccessHandler for InProcess<'_> {
 }
 
 impl InProcess<'_> {
+    /// A temporary bulk refusal retains the existing in-process single
+    /// callback, including its trace and cap behavior. Returning Fallback
+    /// directly would instead force this access out to the machine loop.
+    fn string_single(
+        &mut self,
+        request: &cpu::StringAccess,
+        buf: &mut [u8],
+        control: &mut AccessControl,
+    ) -> cpu::StringAccessResult {
+        use cpu::StringAccessResult as R;
+        let mut access = request.first;
+        let len = usize::from(access.size);
+        if access.write {
+            let mut value = [0; 8];
+            value[..len].copy_from_slice(&buf[..len]);
+            access.value = u64::from_le_bytes(value);
+        }
+        match self.serve(&access, control, None) {
+            AccessResult::Handled(value) => {
+                if !access.write {
+                    buf[..len].copy_from_slice(&value.to_le_bytes()[..len]);
+                }
+                R::Handled(1)
+            }
+            AccessResult::Fallback => R::Fallback,
+            AccessResult::Fault => R::Fault,
+        }
+    }
+
     /// Without a RAM window, the RAM capability is unused. Separate the
     /// entry so it need not stay live across device calls on every store.
     #[inline]
@@ -785,6 +910,144 @@ mod tests {
     use cpu::DeviceAccessHandler;
     use device::{Device, DeviceError, NextEvent};
     use std::rc::Rc;
+
+    #[test]
+    fn bulk_sector_completion_anchors_irq_and_read_deadline_at_the_last_word() {
+        fn run(
+            chunked: bool,
+            write: bool,
+            numerator: u64,
+            denominator: u64,
+            offered: u32,
+        ) -> (Vec<u8>, Vec<u8>, VClock, u64, u64, NextEvent, bool) {
+            use bus::{PortRange, PortWidth};
+            use devices::ata::{Ata, AtaDrive, AtaGeometry};
+            let geometry = AtaGeometry::new(1, 1, 4).unwrap();
+            let drive = AtaDrive::new(geometry, vec![0xA5; 2048]).unwrap();
+            let mut bus = Bus::new(
+                vec![Box::new(Ata::with_drives([Some(drive), None]).unwrap())],
+                DecodeMap {
+                    ports: vec![PortRange {
+                        ports: 0x1F0..=0x1F7,
+                        device: 0,
+                        width: PortWidth::Word,
+                    }],
+                    mmio: vec![],
+                },
+            );
+            for (offset, value) in [
+                (6, 0xE0),
+                (2, 2),
+                (3, 0),
+                (4, 0),
+                (5, 0),
+                (7, if write { 0x30 } else { 0x20 }),
+            ] {
+                bus.port_write(0x1F0 + offset, 1, value).unwrap();
+            }
+            // Clear the initial read IRQ, so only this sector's completion
+            // can affect the comparison's pending line.
+            bus.port_read(0x1F7, 1).unwrap();
+            bus.next_event();
+            let mut pic = chipset::NoInterruptController;
+            let mut clock = VClock::ZERO;
+            let (mut completed, mut remainder) = (0, 0);
+            let mut handler = InProcess {
+                bus: &mut bus,
+                pic: &mut pic,
+                clock: &mut clock,
+                completed_steps: &mut completed,
+                clock_remainder: &mut remainder,
+                cpu_rate_numerator: NonZeroU64::new(numerator).unwrap(),
+                cpu_tick_denominator: u128::from(denominator),
+                irq_lines: &[],
+                last_levels: &mut [],
+                dma_wirings: &[],
+                dma_channel_wirings: &[],
+                a20_line: None,
+                reset_signal: None,
+                deadline_write: None,
+                memory_map: ObservedPorts::None,
+                ram_window: None,
+                irq_stop_armed: false,
+                budget: 10000,
+                deadline_at: None,
+                settled: true,
+                outcome: ServedRun::default(),
+            };
+            let access = DeviceAccess {
+                space: AccessSpace::Port,
+                write,
+                address: 0x1F0,
+                size: 2,
+                value: 0x5A5A,
+                steps: 1,
+                delivery: false,
+            };
+            let mut data = vec![0x5A; 512];
+            if chunked {
+                let mut control = AccessControl::default();
+                assert_eq!(
+                    handler.string_transfer(
+                        &cpu::StringAccess {
+                            first: access,
+                            elements: offered,
+                            last_steps: u64::from(offered),
+                        },
+                        &mut data,
+                        &mut control
+                    ),
+                    cpu::StringAccessResult::Handled(256)
+                );
+                assert!(control.stop().is_none_or(|at| at >= 256));
+            } else {
+                for (i, word) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                    let AccessResult::Handled(value) = handler.access(
+                        &DeviceAccess {
+                            steps: i as u64 + 1,
+                            ..access
+                        },
+                        &mut AccessControl::default(),
+                    ) else {
+                        panic!("word was not served");
+                    };
+                    if !write {
+                        word.copy_from_slice(&(value as u16).to_le_bytes());
+                    }
+                }
+            }
+            let next = bus.next_event();
+            bus.settle();
+            (
+                data,
+                bus.device(0).unwrap().save(),
+                clock,
+                completed,
+                remainder,
+                next,
+                bus.device(0).unwrap().irq_pending(),
+            )
+        }
+        // The large step crosses the newly armed read timer, so charging
+        // must return to the loop at this word rather than inside the chunk.
+        for (num, den) in [(1, 1), (3, 2), (2, 5), (1, 100_000)] {
+            for write in [false, true] {
+                let expected = run(false, write, num, den, 256);
+                for offered in [256, 999] {
+                    let actual = run(true, write, num, den, offered);
+                    assert_eq!(
+                        actual, expected,
+                        "write={write} rate={num}/{den} offer={offered}"
+                    );
+                    if write {
+                        assert!(actual.6);
+                    } else {
+                        assert!(matches!(actual.5, NextEvent::At(_)));
+                    }
+                }
+            }
+        }
+    }
 
     const WINDOW: u64 = 0xA0000;
 

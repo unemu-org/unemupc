@@ -21,7 +21,7 @@ use std::{
 #[path = "support/fixtures.rs"]
 mod fixtures;
 
-const CPU_REV: &str = "a986550d878d1869fcb8de7400d0f61cf96d86fe";
+const CPU_REV: &str = "dc52e956ca4c8370909e1a5ff4cde2b3638772cb";
 
 fn policy() -> ObservationPolicy {
     ObservationPolicy {

@@ -17,7 +17,7 @@ mod iso;
 fn configuration(floppy: bool) -> assembly::MachineConfig {
     assert!(fixtures::fixture("seabios/bios-1.17.0-isa.bin").is_some());
     assert!(
-        include_str!("../../../Cargo.lock").contains("#a986550d878d1869fcb8de7400d0f61cf96d86fe")
+        include_str!("../../../Cargo.lock").contains("#dc52e956ca4c8370909e1a5ff4cde2b3638772cb")
     );
     let path = fixtures::root().join(if floppy {
         "machines/generic-486-freedos.toml"
@@ -113,7 +113,7 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver() {
     freedos_lists_and_reads_iso_with_open_cd_driver_with(false);
 }
 
-fn freedos_lists_and_reads_iso_with_open_cd_driver_with(differential: bool) {
+fn freedos_cd_configuration() -> assembly::MachineConfig {
     let directory = machine_file::test_support::TempDir::new("unemu-cdrom-freedos");
     let scratch = directory.path();
     let floppy = scratch.join("boot.img");
@@ -134,6 +134,11 @@ fn freedos_lists_and_reads_iso_with_open_cd_driver_with(differential: bool) {
         .find(|d| d.controller == DeviceId::Fdc)
         .unwrap()
         .image = ImageSource::Inline(std::fs::read(floppy).unwrap());
+    config
+}
+
+fn freedos_lists_and_reads_iso_with_open_cd_driver_with(differential: bool) {
+    let config = freedos_cd_configuration();
     if differential {
         pc_harness::differential::report("atapi-freedos", &config, 1_000_000, 30000000).unwrap();
         return;
@@ -467,4 +472,133 @@ fn diff_engines_freedos_lists_and_reads_iso_with_open_cd_driver() {
 #[ignore = "differential engine campaign: ATAPI open workload"]
 fn diff_engines_seabios_boots_project_mixed_mode_bin_cue() {
     seabios_boots_project_mixed_mode_bin_cue_with(true);
+}
+
+#[cfg(feature = "host-profile")]
+#[derive(Default)]
+struct CdCalls {
+    ports: std::cell::Cell<u64>,
+    data: std::cell::Cell<u64>,
+}
+
+#[cfg(feature = "host-profile")]
+impl device::profile::HostProfiler for CdCalls {
+    fn enter(&self, _: device::profile::ProfilePhase) {}
+    fn leave(&self, _: device::profile::ProfilePhase) {}
+    fn cpu_run(&self, _: u64, _: u64, _: u64, _: device::profile::ProfileExit) {}
+    fn event(&self, _: device::profile::ProfileEvent) {}
+    fn access(&self, space: device::profile::ProfileSpace, address: u64, _: bool) {
+        if space == device::profile::ProfileSpace::Port && (0x170..=0x177).contains(&address) {
+            self.ports.set(self.ports.get() + 1);
+            if address == 0x170 {
+                self.data.set(self.data.get() + 1);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "slow: real-mode FreeDOS CD driver with chunks on/off on both engines"]
+fn real_mode_cd_driver_chunks_match_single_service_on_both_engines() {
+    use pc_harness::differential::Prepared;
+
+    let mut config = freedos_cd_configuration();
+    for engine in [assembly::CpuEngine::Interpreter, assembly::CpuEngine::Jit] {
+        config.cpu.engine = engine;
+        let mut sides = [false, true].map(|enabled| {
+            let rig = assembly::assemble_mounted_with_jit(
+                &config,
+                &policy(),
+                assembly::AssemblyOptions {
+                    allow_unlisted_firmware: false,
+                },
+                std::rc::Rc::new(machine_file::FileMount::new()),
+                Some(assembly::JitBackendFactory(|| {
+                    Box::new(pc_harness::jit_backend())
+                })),
+            )
+            .unwrap();
+            assert_eq!(rig.machine.cpu().engine(), engine);
+            rig.machine.cpu().set_string_io_enabled(enabled);
+            Prepared::new(config.clone(), rig)
+        });
+        #[cfg(feature = "host-profile")]
+        let calls = sides.each_mut().map(|side| {
+            let calls = std::rc::Rc::new(CdCalls::default());
+            side.assembled
+                .machine
+                .bus_mut()
+                .set_profile(device::profile::ProfileHook::new(calls.clone()));
+            calls
+        });
+        let mut serial = String::new();
+        for cap in (1_000_000..=150_000_000).step_by(1_000_000) {
+            let outcomes = sides
+                .each_mut()
+                .map(|side| side.assembled.machine.run_bounded(Some(cap)).unwrap());
+            assert_eq!(outcomes[0], outcomes[1], "{engine:?} cap={cap}");
+            assert_eq!(
+                sides[0].assembled.machine.cpu().completed_steps(),
+                sides[1].assembled.machine.cpu().completed_steps(),
+            );
+            for (device, kind) in [
+                (DeviceId::Uart, ByteStreamKind::SerialTx),
+                (DeviceId::DebugConsole, ByteStreamKind::DebugConsole),
+            ] {
+                let output = sides.each_mut().map(|side| {
+                    side.assembled
+                        .observation
+                        .drain_bytes(device, kind)
+                        .unwrap()
+                });
+                assert_eq!(output[0], output[1], "{engine:?} {device:?} cap={cap}");
+                if device == DeviceId::Uart {
+                    serial.push_str(&String::from_utf8_lossy(&output[0]));
+                }
+            }
+            let states = sides.each_mut().map(|side| side.checkpoint().unwrap());
+            assert!(
+                states[0].difference(&states[1]).is_none(),
+                "{engine:?} cap={cap}: {:?}",
+                states[0].difference(&states[1]),
+            );
+            assert_eq!(
+                sides[0].assembled.machine.cpu().diagnostic_state(),
+                sides[1].assembled.machine.cpu().diagnostic_state(),
+            );
+            if serial.contains("CDTEST DONE") {
+                break;
+            }
+        }
+        assert!(serial.contains("CDTEST DONE"), "DOS script did not finish");
+        assert!(serial.contains("README"), "CD directory was not listed");
+        assert!(serial.contains(std::str::from_utf8(iso::CONTENT).unwrap().trim()));
+        for (index, side) in sides.iter().enumerate() {
+            let machine = &side.assembled.machine;
+            assert_eq!(
+                machine.cpu().debug_registers().unwrap().mode,
+                cpu::DebugMode::Real
+            );
+            let bulk = machine.string_accesses();
+            if index == 0 {
+                assert_eq!(bulk.calls, 0);
+            } else {
+                assert!(bulk.calls > 0 && bulk.elements > bulk.calls, "{bulk:?}");
+            }
+            eprintln!(
+                "REAL_MODE_AB engine={engine:?} chunks={} retired={} completed={} virtual={} clock={:?} bulk={bulk:?}",
+                index == 1, machine.cpu().retired(), machine.cpu().completed_steps(),
+                machine.virtual_time(), machine.clock(),
+            );
+            #[cfg(feature = "host-profile")]
+            eprintln!(
+                "REAL_MODE_CALLS engine={engine:?} chunks={} ide_handlers={} data_handlers={}",
+                index == 1,
+                calls[index].ports.get(),
+                calls[index].data.get(),
+            );
+        }
+        #[cfg(feature = "host-profile")]
+        assert!(calls[1].data.get() < calls[0].data.get());
+    }
 }

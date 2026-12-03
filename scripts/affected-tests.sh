@@ -386,7 +386,11 @@ check_boundaries() (
   cargo() {
     local cmd
     read -r -a cmd <<< "${AFFECTED_CARGO:-cargo}"
-    command "${cmd[@]}" --offline "$@"
+    if [[ " ${cmd[*]} $* " == *" --offline "* ]]; then
+      command "${cmd[@]}" "$@"
+    else
+      command "${cmd[@]}" --offline "$@"
+    fi
   }
   export -f cargo
   bash scripts/crate-boundaries.sh "$@"
@@ -560,6 +564,20 @@ PROBE
     echo "ok   boundary check uses the cargo wrapper offline and propagates failure"
   else
     echo "FAIL boundary check cargo wrapper (status $status, arguments: $got)"
+    failures=$((failures + 1))
+  fi
+
+  # Reach the second metadata call, which already carries --offline.
+  { printf '%s\n' 'if [[ " $* " == *" --no-deps "* ]]; then echo "{}"; exit 0; fi';
+    printf '%s\n' 'printf "%s\n" "$@" > "$BOUNDARY_CARGO_LOG"' 'exit 37'; } > "$tmp/cargo-probe"
+  status=0
+  BOUNDARY_CARGO_LOG="$tmp/boundary-cargo.log" AFFECTED_CARGO="bash $tmp/cargo-probe" \
+    check_boundaries > "$tmp/boundary-output.log" 2>&1 || status=$?
+  got=$(grep -c '^--offline$' "$tmp/boundary-cargo.log")
+  if [[ $status -eq 37 && $got == 1 ]]; then
+    echo "ok   boundary metadata receives offline exactly once"
+  else
+    echo "FAIL boundary metadata offline count (status $status, count $got)"
     failures=$((failures + 1))
   fi
 

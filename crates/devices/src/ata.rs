@@ -84,6 +84,12 @@
 //! 16-bit cycles; 8-bit and 32-bit accesses are rejected. Host-bus IOCS16#
 //! cycle splitting belongs to the bus, not this device.
 
+//! Bulk port strings copy only the event-free prefix of a sector; the last
+//! word uses the ordinary ATA-2 §§8.3–8.4 PIO transition at that word's
+//! access-start time. This preserves next-block timer and IRQ ordering. See
+//! `backlog/docs/design/scheduler.md` §Bulk string port transfers.
+//!
+
 use device::clock::{ClockDomain, Ratio};
 use device::media::{InMemoryMedia, SectorMedia, SectorWrite};
 
@@ -940,6 +946,42 @@ impl Ata {
 }
 
 impl Device for Ata {
+    fn port_string_limit(&self, port: u16, size: u8, write: bool, elements: u32) -> u32 {
+        let index = self.register_device();
+        let task = &self.tasks[index];
+        if port != self.base
+            || size != 2
+            || self.trace.policy() != TracePolicy::Off
+            || self.control & 4 != 0
+            || self.drives[index].is_none()
+            || task.phase == 0
+            || task.status & DRQ == 0
+            || write != (task.phase == 2)
+        {
+            return 0;
+        }
+        elements.min(u32::from(256 - task.word))
+    }
+
+    fn port_string_transfer(&mut self, _port: u16, write: bool, buf: &mut [u8]) -> u32 {
+        let index = self.register_device();
+        let task = &mut self.tasks[index];
+        let prefix = buf.len() - 2;
+        let start = usize::from(task.word) * 2;
+        if write {
+            task.buffer[start..start + prefix].copy_from_slice(&buf[..prefix]);
+        } else {
+            buf[..prefix].copy_from_slice(&task.buffer[start..start + prefix]);
+        }
+        task.word += (prefix / 2) as u16;
+        let word = write.then(|| u16::from_le_bytes([buf[prefix], buf[prefix + 1]]));
+        let value = self.data(index, word);
+        if !write {
+            buf[prefix..].copy_from_slice(&value.to_le_bytes());
+        }
+        (buf.len() / 2) as u32
+    }
+
     fn name(&self) -> &'static str {
         NAME
     }
@@ -1348,6 +1390,137 @@ mod tests {
 
     /// Virtual ticks between read blocks on the test disk's 4-sector track.
     const BLOCK: u64 = read_block_clock(GEOMETRY.sectors_per_track).ticks(1);
+
+    #[test]
+    fn bulk_pio_matches_words_at_sector_block_and_transfer_boundaries() {
+        for opcode in [0x20, 0xC4, 0x30, 0xC5, 0xEC] {
+            let write = matches!(opcode, 0x30 | 0xC5);
+            let mut scalar = bus();
+            let mut bulk = bus();
+            for b in [&mut scalar, &mut bulk] {
+                set_multiple(b, 4);
+                lba(b, 0, 5, false);
+                command(b, opcode);
+            }
+            let sectors = if opcode == 0xEC { 1 } else { 5 };
+            for sector in 0..sectors {
+                if alt(&mut scalar) & BSY != 0 {
+                    assert_eq!(bulk.device().port_string_limit(0x1F0, 2, write, 999), 0);
+                    scalar.tick(BLOCK);
+                    bulk.tick(BLOCK);
+                }
+                let mut left = 256;
+                while left != 0 {
+                    let offer = if left == 256 { 13 } else { 999 };
+                    let k = bulk.device().port_string_limit(0x1F0, 2, write, offer);
+                    assert_eq!(k, offer.min(left));
+                    let mut actual: Vec<u8> = (0..k * 2)
+                        .map(|i| (i as u8).wrapping_add(sector as u8))
+                        .collect();
+                    let mut expected = actual.clone();
+                    for (i, word) in expected.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        if i != 0 {
+                            scalar.tick(1);
+                        }
+                        if write {
+                            scalar
+                                .port_write(
+                                    0x1F0,
+                                    2,
+                                    u32::from(u16::from_le_bytes([word[0], word[1]])),
+                                )
+                                .unwrap();
+                        } else {
+                            word.copy_from_slice(
+                                &(scalar.port_read(0x1F0, 2).unwrap() as u16).to_le_bytes(),
+                            );
+                        }
+                    }
+                    bulk.tick(u64::from(k - 1));
+                    assert_eq!(
+                        bulk.device_mut()
+                            .port_string_transfer(0x1F0, write, &mut actual),
+                        k
+                    );
+                    assert_eq!(actual, expected);
+                    assert_eq!(
+                        bulk.device().save(),
+                        scalar.device().save(),
+                        "opcode={opcode:x} sector={sector}"
+                    );
+                    assert_eq!(bulk.device().irq_pending(), scalar.device().irq_pending());
+                    scalar.tick(1);
+                    bulk.tick(1);
+                    left -= k;
+                }
+            }
+            assert_eq!(bulk.device().port_string_limit(0x1F0, 2, write, 256), 0);
+            let image = |b: &mut MockBus| {
+                b.device_mut()
+                    .as_any_mut()
+                    .unwrap()
+                    .downcast_mut::<Ata>()
+                    .unwrap()
+                    .drive(0)
+                    .unwrap()
+                    .image()
+            };
+            assert_eq!(image(&mut bulk), image(&mut scalar));
+        }
+    }
+
+    #[test]
+    fn bulk_read_timer_is_armed_only_by_the_sector_final_word() {
+        let mut b = bus();
+        lba(&mut b, 0, 2, false);
+        command(&mut b, 0x20);
+        status(&mut b);
+        assert_eq!(b.device().port_string_limit(0x1F0, 2, false, 999), 256);
+        b.tick(254);
+        let mut prefix = [0; 510];
+        assert_eq!(
+            b.device_mut()
+                .port_string_transfer(0x1F0, false, &mut prefix),
+            255
+        );
+        assert_eq!(b.device().next_event(b.clock()), NextEvent::Dormant);
+        assert!(!b.device().irq_pending());
+        b.tick(1);
+        assert_eq!(b.device().port_string_limit(0x1F0, 2, false, 999), 1);
+        let mut last = [0; 2];
+        assert_eq!(
+            b.device_mut().port_string_transfer(0x1F0, false, &mut last),
+            1
+        );
+        assert_eq!(
+            b.device().next_event(b.clock()),
+            NextEvent::At(VClock(255 + BLOCK))
+        );
+        assert_eq!(b.device().port_string_limit(0x1F0, 2, false, 999), 0);
+        assert!(!b.device().irq_pending());
+        b.tick(BLOCK);
+        assert!(b.device().irq_pending());
+    }
+
+    #[test]
+    fn bulk_pio_declines_idle_wrong_direction_width_and_tracing() {
+        let mut b = bus();
+        assert_eq!(b.device().port_string_limit(0x1F0, 2, false, 256), 0);
+        command(&mut b, 0xEC);
+        let before = b.device().save();
+        for (port, size, write) in [
+            (0x1F1, 2, false),
+            (0x1F0, 1, false),
+            (0x1F0, 4, false),
+            (0x1F0, 2, true),
+        ] {
+            assert_eq!(b.device().port_string_limit(port, size, write, 256), 0);
+            assert_eq!(b.device().save(), before);
+        }
+        b.device_mut()
+            .set_trace_policy(TracePolicy::Ring { capacity: 4 });
+        assert_eq!(b.device().port_string_limit(0x1F0, 2, false, 256), 0);
+    }
 
     fn disk(fill: u8) -> AtaDrive {
         AtaDrive::new(GEOMETRY, vec![fill; 64 * SECTOR]).unwrap()

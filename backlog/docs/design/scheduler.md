@@ -843,7 +843,7 @@ for the accesses in `machine::SERVED_RANGES`: the DMA controllers and their
 page registers (00h–0Fh, 81h–8Fh, C0h–DFh), the interrupt controllers
 (20h–21h, A0h–A1h), the timer (40h–43h), the keyboard controller with system
 control port B (60h–64h), the RTC and CMOS RAM (70h–71h), the diagnostic
-checkpoint port 80h, the fixed-disk task file (1F0h–1F7h), the game port
+checkpoint port 80h, the fixed-disk task files (170h–177h and 1F0h–1F7h), the game port
 (201h), the sound card's base window (220h–22Fh), the parallel ports
 (278h–27Fh, 378h–37Fh), the serial ports (2E8h–2EFh, 2F8h–2FFh, 3E8h–3EFh,
 3F8h–3FFh), the FM synthesizer (388h–38Bh), the display adapters' registers
@@ -1076,6 +1076,72 @@ traces at every poll, the same PCM where
 it renders audio (`audio`), the same host input given to both ways before a
 poll (`inject`), and the same devices, RAM, processor state and delivery log
 at the end, and requires that the served way served something.
+
+### Bulk string port transfers
+
+The CPU adapter forwards x86jit's string-port callback through additive neutral
+`StringAccess` / `StringAccessResult` types. `last_steps` projects the CPU's
+explicit `StringRequest::last` position into machine time. The CPU retains the
+retired-instruction coordinate, including retirement on the instruction's final
+element; the adapter applies no retired-count correction. A shortened chunk uses
+`first.steps + k - 1`, since it cannot retire the offered instruction. The default handler answers
+`NotSupported`; existing devices retain their single-access path. A temporary
+refusal uses `Fallback`: x86jit requires a positive `Handled(k)` and rejects
+`Handled(0)`. Never permanently disable a data port because of its current
+phase, direction or width. A zero device limit routes element zero through
+the existing in-process single-access handler, preserving its serving and
+trace behavior without suppressing later chunk offers.
+
+Both IDE task files (170h–177h and 1F0h–1F7h) are served. ATA and ATAPI admit
+16-bit data cycles only, matching their existing hardware models; 32-bit port
+cycles retain the bus's existing split-cycle behavior. The bus queries an
+additive passive `Device::port_string_limit` capability, default zero, and
+executes the admitted run through `port_string_transfer`. Split bus cycles
+cannot be bulk-served. Tracing retains the single-element path so each trace
+keeps its original access-start clock and overflow count.
+
+Admission bounds each chunk by the CPU's safe-RAM/page/permission plan, the run
+cap and every device deadline. The cap/deadline element itself remains on the
+ordinary path, including a pending INS answer at a cap. Memory-map observers,
+DMA, delivery and deadline-write hooks keep their existing refusal rules.
+ATA stops at each sector end, even inside READ/WRITE MULTIPLE. ATAPI stops at
+each command-packet or byte-count block, including its padded odd final word;
+READ SUB-CHANNEL status acknowledgement keeps its own one-word boundary.
+
+The machine charges to element zero's access start, obtains the device limit,
+then charges the interior event-free steps to the last element's access start.
+The device copies the interior bytes directly and runs its existing single-word
+state transition on the last word. Thus sector loading, errors, PIO completion,
+IRQ changes and ATA's next-block BSY timer have exactly the reference element's
+virtual timestamp. Chunk-end IRQ effects match single service: sample after
+the final port transaction and its own step, before CPU interrupt acceptance.
+An access-created deadline inside that own step returns charging to the normal
+loop, which visits it at its exact clock. The resulting CPU deadline is the
+last served element's boundary or later, never a point inside the served chunk.
+No wall clock enters execution.
+
+Deadline audit: ATA admission stops at every sector; its only data-path timer is
+the next read block's `ready_at`, created by the final sector word. IDENTIFY,
+write completion, media submission and errors do not arm an interior timer.
+ATAPI admission stops at every CDB and DRQ block. Packet commands that start,
+pause, stop or seek CD audio, MODE SELECT's shared audio-page update and response
+completion all run on the last word. READ SUB-CHANNEL acknowledgement remains a
+single-word chunk. ATAPI itself reports no deadline; shared audio consumers are
+synchronized at the last transaction and every cached deadline is invalidated
+after it. Bus synchronization before the transaction stays before all previously
+advertised deadlines. DMA, memory-map and deadline-write restrictions still
+apply. No path changes an observable timer before its admitted boundary.
+
+Isolation tests compare data, snapshots, IRQ and disk bytes at sector, DRQ block,
+packet and transfer boundaries. The protected-mode project probe and capped
+fractional-clock tests in `pc-harness/tests/ide_string_io.rs` compare both CPU
+engines with chunks enabled and disabled. The FreeDOS ATAPI CD golden also
+compares both chunk policies on each engine at every million-step poll through
+UDVD2/SHSUCDX listing and reading the project CD: registers, RAM, media, settled
+devices, clocks and output bytes must agree. With `host-profile`, it reports
+complete secondary-IDE handler counts, including transfers returned to the loop.
+See commands §Bulk string I/O A/B
+for the diagnostic switch, reproducible ROM and host measurement procedure.
 
 ### Served VGA stores
 

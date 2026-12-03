@@ -384,6 +384,33 @@ impl Bus {
                 .all(|&dependent| accept(dependent))
     }
 
+    /// Passively admit a bulk run of unsplit port cycles. The caller must
+    /// keep the entire run before every device deadline; no timed transition
+    /// can change the synchronized phase while this cached state is queried.
+    pub fn port_string_limit(&self, port: u16, size: u8, write: bool, elements: u32) -> u32 {
+        let (index, width) = self.port_chunk(port, size);
+        let Some(index) = index.filter(|_| width == size) else {
+            return 0;
+        };
+        self.devices[index].port_string_limit(port, size, write, elements)
+    }
+
+    /// Execute a previously admitted run at the current bus time.
+    pub fn port_string_transfer(
+        &mut self,
+        port: u16,
+        size: u8,
+        write: bool,
+        buf: &mut [u8],
+    ) -> u32 {
+        let (index, width) = self.port_chunk(port, size);
+        let Some(index) = index.filter(|_| width == size) else {
+            return 0;
+        };
+        self.sync_access(index);
+        self.devices[index].port_string_transfer(port, write, buf)
+    }
+
     /// Dispatch a guest `in` at `port`, `size` bytes wide.
     ///
     /// Cycles use the starting window's width and combine little-endian, as

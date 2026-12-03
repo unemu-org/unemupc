@@ -48,7 +48,7 @@ pub use delivery_tap::{
     DeliveryEntry, DeliveryRecording, DeliveryRing, RecentDeliveries, RECENT_DELIVERIES,
     RECORDED_ENTRIES,
 };
-pub use in_process::{ServedAccesses, SERVED_RANGES};
+pub use in_process::{ServedAccesses, StringAccesses, SERVED_RANGES};
 
 use device::clock::{PIT, TICKS_PER_PIT_CLOCK};
 use std::num::NonZeroU64;
@@ -328,6 +328,7 @@ pub struct Machine<C: Cpu> {
     served_ranges: Option<bool>,
     /// Accesses served while the CPU ran, since construction.
     served_accesses: ServedAccesses,
+    string_accesses: StringAccesses,
 }
 
 /// Reset requests in a row, each fewer than [`cpu::RESET_STORM_STEPS`]
@@ -427,6 +428,7 @@ impl<C: Cpu> Machine<C> {
             in_process_devices: true,
             served_ranges: None,
             served_accesses: ServedAccesses::default(),
+            string_accesses: StringAccesses::default(),
         }
     }
 
@@ -772,6 +774,12 @@ impl<C: Cpu> Machine<C> {
     /// it never affects the guest.
     pub fn served_accesses(&self) -> ServedAccesses {
         self.served_accesses
+    }
+
+    /// Bulk data-port calls and elements since construction. Diagnostic only;
+    /// ordinary serving counters retain their existing element semantics.
+    pub fn string_accesses(&self) -> StringAccesses {
+        self.string_accesses
     }
 
     /// The selected device timer dispatch policy.
@@ -1361,6 +1369,7 @@ impl<C: Cpu> Machine<C> {
                     // settle the bus, the accessed devices first.
                     let completed = self.cpu.completed_steps() - before;
                     self.served_accesses.add(&served.served);
+                    self.string_accesses.add(&served.strings);
                     if served.finish {
                         if served.sync_a20 {
                             self.sync_a20();
@@ -1422,6 +1431,7 @@ impl<C: Cpu> Machine<C> {
                 run.steps
             };
             self.served_accesses.add(&served.served);
+            self.string_accesses.add(&served.strings);
             let prefix = prefix
                 .checked_sub(served.charged)
                 .ok_or_else(|| scheduler_error("served accesses charged past the stop"))?;

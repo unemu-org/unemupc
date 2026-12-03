@@ -113,12 +113,26 @@ pub struct X86JitCpu {
 /// The machine's served ranges ([`Cpu::set_served_ranges`]) and the core
 /// registrations that carry them. The core accepts registration changes only
 /// while no access is outstanding, so a change waits for such a run start.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ServedRanges {
+    bulk_disabled: std::cell::Cell<bool>,
     wanted: Vec<crate::ServedRange>,
     /// `wanted` differs from what is registered.
     dirty: bool,
     handles: Vec<x86jit_core::DeviceHandle>,
+}
+
+impl Default for ServedRanges {
+    fn default() -> Self {
+        Self {
+            bulk_disabled: std::cell::Cell::new(
+                std::env::var_os("UNEMUPC_DISABLE_STRING_IO").is_some(),
+            ),
+            wanted: Vec::new(),
+            dirty: false,
+            handles: Vec::new(),
+        }
+    }
 }
 
 /// Guest backing allocation diagnostics, excluding tracking metadata and RSS.
@@ -134,6 +148,12 @@ pub struct MemoryBackingStats {
 }
 
 impl X86JitCpu {
+    /// Diagnostic A/B switch; leave enabled in production. Disabling retains
+    /// all single-access serving and changes only string chunk offers.
+    pub fn set_string_io_enabled(&self, enabled: bool) {
+        self.served.bulk_disabled.set(!enabled);
+    }
+
     /// Inspect backing commitment independently of the guest's address span.
     pub fn memory_backing_stats(&self) -> MemoryBackingStats {
         let stats = self.vm.memory_stats();
@@ -1004,6 +1024,7 @@ impl X86JitCpu {
                 Some(handler) => {
                     let mut adapter = ServingAdapter {
                         handler,
+                        bulk_disabled: self.served.bulk_disabled.get(),
                         offset: steps,
                         stop_at: &mut stop_at,
                         panic: &mut panic,
@@ -1202,12 +1223,77 @@ fn step_run_error(error: StepRunError) -> CpuError {
 /// delivery-stall bound), so `offset` holds the steps of the calls before.
 struct ServingAdapter<'a, 'h> {
     handler: &'a mut (dyn DeviceAccessHandler + 'h),
+    bulk_disabled: bool,
     offset: u64,
     stop_at: &'a mut Option<u64>,
     panic: &'a mut Option<String>,
 }
 
 impl DeviceIo for ServingAdapter<'_, '_> {
+    fn string_transfer(
+        &mut self,
+        request: &x86jit_core::StringRequest,
+        buf: &mut [u8],
+        context: &mut DeviceContext<'_>,
+    ) -> x86jit_core::StringResult {
+        use crate::StringAccessResult as R;
+        use x86jit_core::StringResult as S;
+        if self.bulk_disabled {
+            return S::NotSupported;
+        }
+        let write = match request.direction {
+            DeviceDirection::Read => false,
+            DeviceDirection::Write => true,
+            _ => return S::Fallback,
+        };
+        let access = crate::StringAccess {
+            first: crate::DeviceAccess {
+                space: crate::AccessSpace::Port,
+                write,
+                address: u64::from(request.port),
+                size: request.size,
+                value: 0,
+                steps: self.offset + request.position.steps,
+                delivery: false,
+            },
+            elements: request.elements,
+            last_steps: self.offset + request.last.steps,
+        };
+        let mut control = crate::AccessControl::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.handler.string_transfer(&access, buf, &mut control)
+        }));
+        let result = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                *self.panic = Some(
+                    payload
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| payload.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "a non-text panic".to_string()),
+                );
+                std::panic::resume_unwind(payload)
+            }
+        };
+        match result {
+            R::Handled(k) => {
+                if let Some(level) = control.intr() {
+                    context.set_intr(level);
+                }
+                if let Some(at) = control.stop() {
+                    let _ =
+                        context.set_deadline(DeviceDeadline::Steps(at.saturating_sub(self.offset)));
+                    *self.stop_at = Some(self.stop_at.map_or(at, |old| old.min(at)));
+                }
+                S::Handled(k)
+            }
+            R::Fallback => S::Fallback,
+            R::NotSupported => S::NotSupported,
+            R::Fault => S::DeviceFault(DeviceError::new(0)),
+        }
+    }
+
     fn access(&mut self, request: &DeviceRequest, context: &mut DeviceContext<'_>) -> DeviceResult {
         let space = match request.space {
             DeviceSpace::Port => crate::AccessSpace::Port,

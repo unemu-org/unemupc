@@ -68,7 +68,7 @@ pub use delivery::{
 };
 pub use device_access::{
     AccessControl, AccessResult, AccessSpace, DeviceAccess, DeviceAccessHandler, GuestRam,
-    ServedRange,
+    ServedRange, StringAccess, StringAccessResult,
 };
 pub use diagnostic::CpuDiagnostic;
 pub use stop_report::CpuStopReport;

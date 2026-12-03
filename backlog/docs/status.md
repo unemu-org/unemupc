@@ -1,5 +1,7 @@
 # Status
 
+ATA and ATAPI data ports support bounded REP INSW/OUTSW chunks through the pinned CPU seam; sector/packet boundaries and virtual timing retain the single-word path’s behavior (see scheduler §Bulk string port transfers).
+
 ## Differential CPU engine campaign (2026-12-02)
 
 Measured against x86jit `260351feb926619032660a41d741433d11db2d0e`: all 65

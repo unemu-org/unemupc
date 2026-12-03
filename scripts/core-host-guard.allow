@@ -4,3 +4,4 @@
 # Removing an entry with a live use fails; removing or moving its use fails
 # until the stale entry is removed. A repeated identical line needs one entry.
 crates/cpu/src/x86jit_backend.rs: std::env::var_os("UNEMUPC_JIT_SYNC_TIER_UP").as_deref(),: Construction-only diagnostic policy for synchronous JIT measurements.
+crates/cpu/src/x86jit_backend.rs: std::env::var_os("UNEMUPC_DISABLE_STRING_IO").is_some(),: Construction-only A/B switch retaining the single-access reference path.
