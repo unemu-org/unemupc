@@ -47,6 +47,7 @@ def arguments(argv):
     parser.add_argument("--engines", help="jit,interpreter (default jit)", default="jit", type=lambda v: choices(v, ["jit", "interpreter"]))
     parser.add_argument("--profile", default="", type=lambda v: list(WORKLOAD_MACHINES) if v == "all" else (choices(v, list(WORKLOAD_MACHINES)) if v else []), help="one extra Linux instructions:u sample pass for selected workloads, or all (default off)")
     parser.add_argument("--profile-a", action="store_true", help="profile A as well as B (default B only)")
+    parser.add_argument("--jit-background-tier-up", action="store_true", help="keep background JIT compilation for wall-time studies (default synchronous, compile time included)")
     parser.add_argument("--repeats", default=3, type=positive, help="interleaved pairs (default 3; use >=2 for a noise estimate)")
     parser.add_argument("--stop-after-step", default=6, type=positive, help="last demo step, 1-based (default 6)")
     parser.add_argument("--out", required=True, type=Path, help="new private output directory; contains raw logs, never publish it")
@@ -138,7 +139,7 @@ def counters(system, text):
     return dict(values, wall=float(match[1]), rss=int(match[2]))
 
 
-def render(rows, pins, ref):
+def render(rows, pins, ref, jit_background_tier_up=False):
     output = ["# Speed A/B", "", f"unemupc `{ref}`; A `{pins['A']}`; B `{pins['B']}`.", "",
               "Counters cover the whole process. Guest counts and milestones match every run.", "",
               "| workload | engine | variant | status | guest retired | host instructions mean [min, max] | host/guest | A→B | pair spread | cycles mean | wall s mean | peak RSS KiB max |",
@@ -160,6 +161,9 @@ def render(rows, pins, ref):
         milestones = ", ".join(f"{name}={value}" for name, value in a[0]["identity"])
         details.append("")
         details.append(f"{workload} / {engine}: {milestones}.")
+        if engine == "jit":
+            mode = "background" if jit_background_tier_up else "synchronous (compile time included)"
+            details.append(f"{workload} / jit / A and B: tier-up {mode}.")
         verdict = "insufficient repeats for A/A spread" if spread is None else (
             "change bigger than 3× the A/A spread" if abs(change) > 3 * spread else "within noise")
         details.append(f"{workload} / {engine}: {verdict}" + (f" (A/A range/mean {spread:.3f}%)." if spread is not None else "."))
@@ -288,6 +292,17 @@ def check_fixtures(source, workloads):
                     raise ValueError(f"{workload}: missing fixture {image.relative_to(source)}; build it in this checkout first")
 
 
+def verify_codegen_units(text):
+    # Cargo's status colors can insert resets between Running and its command.
+    text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", text)
+    # A sibling crate's flags cannot prove how the CPU core was compiled.
+    commands = [line for line in text.splitlines()
+                if "Running `" in line and re.search(r"--crate-name\s+x86jit_core\s", line)]
+    return bool(commands) and all(
+        re.findall(r"(?:^|\s)(?:-C\s*|--codegen(?:=|\s+))codegen-units=(\d+)(?=\s|`|$)", line)[-1:] == ["1"]
+        for line in commands)
+
+
 def build(source, target, sha, args, label):
     manifest = source / "Cargo.toml"
     old = re.search(r'x86jit-core\s*=.*?rev\s*=\s*"([0-9a-f]{40})"', manifest.read_text())[1]
@@ -302,15 +317,25 @@ def build(source, target, sha, args, label):
     example = source / "crates/pc-harness/examples/cpu_speed_ceiling.rs"
     if not all(hook in example.read_text() for hook in ["UNEMUPC_PROBE_ENGINE", "BENCH_START"]):
         raise ValueError("selected unemupc ref lacks the open probe engine/startup hooks")
+    if "jit" in args.engines and not args.jit_background_tier_up:
+        backend = source / "crates/cpu/src/x86jit_backend.rs"
+        if not backend.is_file() or "UNEMUPC_JIT_SYNC_TIER_UP" not in backend.read_text():
+            raise ValueError("selected unemupc ref lacks the synchronous JIT tier-up hook; use --jit-background-tier-up or a newer ref")
     cargo = shlex.split(os.environ.get("BENCH_CARGO", "cargo"))
     if args.offline:
         cargo += ["--offline"]
     env = dict(os.environ, CARGO_TARGET_DIR=str(target), TMPDIR=str(args.out / "scratch"))
+    compile_logs = []
     def run(params, name):
         log = args.out / (label + "-" + name + ".log")
+        if params[0] in ("build", "test"):
+            params = [*params, "--color=never"]
         quiet(cargo + params, log, cwd=source, env=env)
+        text = log.read_text()
+        if params[0] in ("build", "test"):
+            compile_logs.append(text)
         artifacts = []
-        for line in log.read_text().splitlines():
+        for line in text.splitlines():
             try:
                 msg = json.loads(line)
             except json.JSONDecodeError:
@@ -328,12 +353,16 @@ def build(source, target, sha, args, label):
     quiet(cargo + ["metadata", "--format-version", "1", "--locked"], metadata,
           stderr_log=args.out / (label + "-metadata-stderr.log"), cwd=source, env=env)
     verify_cpu_sources(json.loads(metadata.read_text())["packages"], sha)
-    bins = run(["test", "--locked", "--release", "-p", "machine-file", "--test", "user_media_win95", "--no-run", "--message-format=json"], "media-build")
-    bins.update(run(["build", "--locked", "--release", "-p", "pc-harness", "--example", "cpu_speed_ceiling", "--message-format=json"], "open-build"))
+    bins = run(["test", "--verbose", "--locked", "--release", "-p", "machine-file", "--test", "user_media_win95", "--no-run", "--message-format=json"], "media-build")
+    bins.update(run(["build", "--verbose", "--locked", "--release", "-p", "pc-harness", "--example", "cpu_speed_ceiling", "--message-format=json"], "open-build"))
     if (source / "crates/pc-harness/examples/served_vga_stores.rs").exists():
-        bins.update(run(["build", "--locked", "--release", "-p", "pc-harness", "--example", "served_vga_stores", "--message-format=json"], "vga-build"))
+        bins.update(run(["build", "--verbose", "--locked", "--release", "-p", "pc-harness", "--example", "served_vga_stores", "--message-format=json"], "vga-build"))
     if "win95-boot" in args.workloads:
-        bins.update(run(["build", "--locked", "--release", "-p", "unemupc", "--message-format=json"], "cli-build"))
+        bins.update(run(["build", "--verbose", "--locked", "--release", "-p", "unemupc", "--message-format=json"], "cli-build"))
+    verified = verify_codegen_units("\n".join(compile_logs))
+    print(f"{label}: x86jit-core codegen-units=1: {'yes' if verified else 'no'}", file=sys.stderr, flush=True)
+    if not verified:
+        raise ValueError("x86jit-core compile did not prove -C codegen-units=1; check the workspace release profile override and use a fresh target directory")
     return bins
 
 
@@ -443,6 +472,9 @@ def prepare_run(args, media, bins, sources, name, workload, engine, label, run_d
     for key in list(env):
         if key.startswith("UNEMUPC_USER_") or key.startswith("UNEMUPC_BENCH_") or key.startswith("UNEMUPC_PRIVATE_") or key == "UNEMUPC_JITDUMP_DIR":
             env.pop(key)
+    env.pop("UNEMUPC_JIT_SYNC_TIER_UP", None)
+    if engine == "jit" and not args.jit_background_tier_up:
+        env["UNEMUPC_JIT_SYNC_TIER_UP"] = "1"
     if workload == "open":
         command = [bins[label][name]]
         # This probe takes its engine as an argument, not from the environment.
@@ -574,7 +606,7 @@ def main(argv):
                             variants[label].append(sample)
                             shutil.rmtree(run_dir)
                     rows[name, engine] = variants
-            summary = render(rows, pins, ref)
+            summary = render(rows, pins, ref, args.jit_background_tier_up)
             for name, workload in workloads:
                 if workload in args.profile:
                     for engine in args.engines:
@@ -642,6 +674,9 @@ def selftest():
                 example = source / "crates/pc-harness/examples/cpu_speed_ceiling.rs"
                 example.parent.mkdir(parents=True)
                 example.write_text("UNEMUPC_PROBE_ENGINE BENCH_START")
+                backend = source / "crates/cpu/src/x86jit_backend.rs"
+                backend.parent.mkdir(parents=True)
+                backend.write_text("UNEMUPC_JIT_SYNC_TIER_UP")
                 args = arguments(["--a", sha, "--b", sha, "--out", temporary, "--workloads", "open", "--offline"])
                 for lock_source, metadata_source in [(None, expected),
                                                      (expected.replace(sha, "b" * 40), expected),
@@ -673,6 +708,9 @@ def selftest():
                 example = source / "crates/pc-harness/examples/cpu_speed_ceiling.rs"
                 example.parent.mkdir(parents=True)
                 example.write_text("UNEMUPC_PROBE_ENGINE BENCH_START")
+                backend = source / "crates/cpu/src/x86jit_backend.rs"
+                backend.parent.mkdir(parents=True)
+                backend.write_text("UNEMUPC_JIT_SYNC_TIER_UP")
                 args = arguments(["--a", sha, "--b", sha, "--out", temporary, "--workloads", "open", "--offline"])
                 def stale_update(command, log, **kwargs):
                     self.assertIn("update", command)
@@ -744,6 +782,9 @@ def selftest():
                 example = root / "crates/pc-harness/examples/cpu_speed_ceiling.rs"
                 example.parent.mkdir(parents=True)
                 example.write_text("UNEMUPC_PROBE_ENGINE BENCH_START")
+                backend = root / "crates/cpu/src/x86jit_backend.rs"
+                backend.parent.mkdir(parents=True)
+                backend.write_text("UNEMUPC_JIT_SYNC_TIER_UP")
                 # Output inside the checkout must still build outside its ancestry.
                 out = root / "output"
                 order, targets, commands = [], [], []
@@ -767,9 +808,12 @@ def selftest():
                         if "metadata" in command:
                             log.write_text(json.dumps({"packages": packages}))
                             return
+                        self.assertIn("--verbose", command)
+                        log.write_text("     Running `rustc --crate-name x86jit_core --crate-type lib -C codegen-units=1 source.rs`\n")
                         targets.append(kwargs["env"]["CARGO_TARGET_DIR"])
                         name = "cpu_speed_ceiling" if "--example" in command else "user_media_win95"
-                        log.write_text(json.dumps(dict(reason="compiler-artifact", target=dict(name=name), executable=str(kwargs["cwd"] / name))) + "\n")
+                        with log.open("a") as output:
+                            output.write(json.dumps(dict(reason="compiler-artifact", target=dict(name=name), executable=str(kwargs["cwd"] / name))) + "\n")
                     elif command[0] == "/usr/bin/time":
                         self.assertEqual(sum("metadata" in c for c in commands), 2)
                         self.assertTrue(Path(kwargs["env"]["TMPDIR"]).is_relative_to(out / "scratch"))

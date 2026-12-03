@@ -15,6 +15,12 @@
 //! `x86jit-core` is depended on through a git dependency pinned to an exact
 //! revision rather than a plain path, so a clean checkout or CI resolves the same
 //! CPU without any local x86jit checkout present.
+//!
+//! JIT backends read `UNEMUPC_JIT_SYNC_TIER_UP` once at construction. An exact
+//! value of `1` compiles hot blocks synchronously at the tier-up threshold,
+//! making host-instruction benchmarks repeatable with compilation included.
+//! Other values retain background compilation for interactive execution.
+//! See `backlog/docs/commands.md` § Speed A/B on the bench runner.
 
 use x86jit_core::{
     CpuMode, CpuModel, CpuState, DeviceContext, DeviceDeadline, DeviceDirection, DeviceError,
@@ -67,16 +73,24 @@ const JIT_TIER_UP_AFTER: u32 = 50;
 
 /// The sparse 32-bit board VM with the embedder's JIT backend.
 ///
-/// Hot blocks compile on the backend's own worker thread and are swapped in
-/// when ready, so the vCPU never waits for a compile. The CPU core keeps the
-/// retired-instruction stream identical whether a block runs interpreted or
+/// By default, hot blocks compile on the backend's own worker thread and are
+/// swapped in when ready, so the vCPU never waits for a compile. The benchmark
+/// environment hook instead includes compilation on the vCPU at the threshold.
+/// The CPU core keeps the retired-instruction stream identical whether a block
+/// runs interpreted or
 /// compiled, and whenever its compile lands, so virtual time and every guest
 /// result match the interpreter.
 fn jit_vm(space_bytes: u64, jit: JitBackendFactory) -> Result<Vm, x86jit_core::SparseError> {
     let mut vm = Vm::with_backend_sparse(VmConfig::reserved(space_bytes), (jit.0)())?;
     vm.set_tier_up_after(Some(JIT_TIER_UP_AFTER));
-    vm.set_tier_up_background(true);
+    vm.set_tier_up_background(jit_tier_up_background(
+        std::env::var_os("UNEMUPC_JIT_SYNC_TIER_UP").as_deref(),
+    ));
     Ok(vm)
+}
+
+fn jit_tier_up_background(sync: Option<&std::ffi::OsStr>) -> bool {
+    sync != Some(std::ffi::OsStr::new("1"))
 }
 
 /// A CPU backed by the `x86jit` interpreter core (§2.1).
@@ -3931,6 +3945,16 @@ mod i486_tests {
 #[cfg(test)]
 mod engine_tests {
     use super::*;
+
+    #[test]
+    fn sync_tier_up_env_selects_synchronous_compilation_only_for_one() {
+        use std::ffi::OsStr;
+        assert!(!jit_tier_up_background(Some(OsStr::new("1"))));
+        assert!(jit_tier_up_background(None));
+        for value in ["", "0", "true", "01", " 1", "1 "] {
+            assert!(jit_tier_up_background(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
 
     // Runs on a supplied JIT backend are tested where a backend exists, in
     // machine-file's cpu_engine tests: this crate links none.

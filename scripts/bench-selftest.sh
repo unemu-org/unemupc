@@ -7,6 +7,7 @@ python3 - "$(dirname "$0")/bench.sh" <<'PY'
 import argparse
 import contextlib
 import io
+import json
 import os
 import signal
 import subprocess
@@ -22,12 +23,110 @@ bench = {"__name__": "bench_test"}
 exec(compile(source, "bench.sh", "exec"), bench)
 
 
+class TierUpAndCodegen(unittest.TestCase):
+    def test_run_environment_is_explicit_for_both_engines_and_workloads(self):
+        for background in [False, True]:
+            for engine in ["jit", "interpreter"]:
+                for workload in ["open", "win95-game"]:
+                    for inherited in ["1", "0"]:
+                        with self.subTest(background=background, engine=engine, workload=workload, inherited=inherited):
+                            args = argparse.Namespace(jit_background_tier_up=background, stop_after_step=6)
+                            with patch.dict(os.environ, {"UNEMUPC_JIT_SYNC_TIER_UP": inherited}):
+                                command, env = bench["prepare_run"](args, Path("media"),
+                                    {"A": {"cpu_speed_ceiling": "probe", "user_media_win95": "test"}},
+                                    {"A": Path("source")}, "cpu_speed_ceiling", workload,
+                                    engine, "A", Path("run"), Path("prefix"))
+                            self.assertEqual(env.get("UNEMUPC_JIT_SYNC_TIER_UP"),
+                                             "1" if engine == "jit" and not background else None)
+
+    def test_codegen_check_uses_the_core_compile_and_effective_flag(self):
+        check = bench["verify_codegen_units"]
+        core = "     Running `rustc --crate-name x86jit_core --crate-type lib "
+        self.assertTrue(check(core + "-C opt-level=3 -C codegen-units=1 core.rs`"))
+        for text in ["", "Fresh x86jit-core v0.4.0", core + "core.rs`",
+                     core + "-C codegen-units=16 core.rs`",
+                     core + "-C codegen-units=1 -C codegen-units=16 core.rs`",
+                     core + "-C codegen-units=1 -Ccodegen-units=16 core.rs`",
+                     core + "-C codegen-units=1 --codegen=codegen-units=16 core.rs`",
+                     core + "-C codegen-units=10 core.rs`",
+                     core.replace("x86jit_core", "x86jit_cranelift") + "-C codegen-units=1 core.rs`",
+                     core + "-C codegen-units=1 core.rs`\n" + core + "-C codegen-units=16 core.rs`"]:
+            with self.subTest(text=text):
+                self.assertFalse(check(text))
+
+    def test_codegen_check_accepts_colored_running_status(self):
+        self.assertTrue(bench["verify_codegen_units"](
+            "\x1b[1m\x1b[32m     Running\x1b[0m \x1b[1m`rustc --crate-name x86jit_core "
+            "--crate-type lib -C codegen-units=1 core.rs`\x1b[0m"))
+
+    def test_build_checks_verbose_output_without_an_extra_build(self):
+        for flag, succeeds, colored in [("-C codegen-units=1", True, False),
+                                        ("-C codegen-units=16", False, False),
+                                        ("", False, False),
+                                        ("-C codegen-units=1", True, True)]:
+            with self.subTest(flag=flag, colored=colored), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sha = "a" * 40
+                expected = f"git+{bench['REPO']}?rev={sha}#{sha}"
+                (root / "Cargo.toml").write_text(f'x86jit-core = {{ rev = "{sha}" }}')
+                (root / "Cargo.lock").write_text(f'[[package]]\nname = "x86jit-core"\nsource = "{expected}"\n')
+                example = root / "crates/pc-harness/examples/cpu_speed_ceiling.rs"
+                example.parent.mkdir(parents=True)
+                example.write_text("UNEMUPC_PROBE_ENGINE BENCH_START")
+                backend = root / "crates/cpu/src/x86jit_backend.rs"
+                backend.parent.mkdir(parents=True)
+                backend.write_text("UNEMUPC_JIT_SYNC_TIER_UP")
+                args = bench["arguments"](["--a", sha, "--b", sha, "--out", temporary, "--workloads", "open", "--offline"])
+                commands = []
+                def cargo(command, log, **kwargs):
+                    commands.append(command)
+                    self.assertIn("--offline", command)
+                    if "metadata" in command:
+                        log.write_text(json.dumps({"packages": [{"name": "x86jit-core", "source": expected}]}))
+                    else:
+                        self.assertIn("--verbose", command)
+                        self.assertIn("--color=never", command)
+                        running = "\x1b[1m\x1b[32m     Running\x1b[0m \x1b[1m" if colored else "     Running "
+                        log.write_text(f"{running}`rustc --crate-name x86jit_core --crate-type lib {flag} core.rs`\n"
+                                       if "test" in command else "Fresh x86jit-core v0.4.0\n")
+                errors = io.StringIO()
+                with patch.dict(bench, quiet=cargo), patch.dict(os.environ, {"BENCH_CARGO": "cargo"}), contextlib.redirect_stderr(errors):
+                    if succeeds:
+                        bench["build"](root, root / "target", sha, args, "A")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "x86jit-core.*codegen-units=1"):
+                            bench["build"](root, root / "target", sha, args, "A")
+                self.assertEqual(len(commands), 3)
+                self.assertIn("x86jit-core codegen-units=1: " + ("yes" if succeeds else "no"), errors.getvalue())
+                backend.write_text("older backend")
+                with self.assertRaisesRegex(ValueError, "lacks the synchronous JIT tier-up hook"):
+                    bench["build"](root, root / "target", sha, args, "A")
+                args.jit_background_tier_up = True
+                with patch.dict(bench, quiet=cargo), patch.dict(os.environ, {"BENCH_CARGO": "cargo"}), contextlib.redirect_stderr(io.StringIO()):
+                    if succeeds:
+                        bench["build"](root, root / "target", sha, args, "A")
+                    else:
+                        with self.assertRaisesRegex(ValueError, "x86jit-core.*codegen-units=1"):
+                            bench["build"](root, root / "target", sha, args, "A")
+
+    def test_summary_names_each_jit_row_mode(self):
+        sample = dict(instructions=100, guest=10, cycles=200, wall=1, rss=42, identity=[("end", 10)])
+        rows = {(name, engine): {"A": [sample], "B": [sample]}
+                for name in ["cpu_speed_ceiling", "win95-game"] for engine in ["jit", "interpreter"]}
+        for background, mode in [(False, "synchronous (compile time included)"), (True, "background")]:
+            text = bench["render"](rows, {"A": "a", "B": "b"}, "c", background)
+            self.assertEqual(text.count("tier-up " + mode), 2)
+            self.assertNotIn("interpreter / A and B: tier-up", text)
+
+
 class Profiles(unittest.TestCase):
     def test_options(self):
         base = ["--a", "main", "--b", "main", "--out", "output"]
         parse = bench["arguments"]
         self.assertEqual(parse(base).profile, [])
         self.assertFalse(parse(base).profile_a)
+        self.assertFalse(parse(base).jit_background_tier_up)
+        self.assertTrue(parse(base + ["--jit-background-tier-up"]).jit_background_tier_up)
         self.assertEqual(parse(base + ["--profile", "all"]).profile, ["open", "win95-boot", "win95-game"])
         self.assertEqual(parse(base + ["--profile", "win95-game,open", "--profile-a"]).profile, ["win95-game", "open"])
         self.assertTrue(parse(base + ["--profile-a"]).profile_a)
@@ -47,6 +146,7 @@ args = sys.argv[1:]
 mode = args[0]
 print("PRIVATE_SENTINEL /private/media/key.txt 0xfeedface", file=sys.stderr)
 if mode == "record":
+    assert os.environ.get("UNEMUPC_JIT_SYNC_TIER_UP") == ("1" if os.environ["UNEMUPC_PROBE_ENGINE"] == "jit" else None)
     assert args[args.index("-e") + 1] == "instructions:u"
     assert args[args.index("-c") + 1] == "100000"
     assert "-g" not in args and "--call-graph" not in args
@@ -85,7 +185,7 @@ if mode == "script":
             perf.chmod(0o700)
             if failure == "missing":
                 perf.unlink()
-            args = argparse.Namespace(out=root, stop_after_step=6)
+            args = argparse.Namespace(out=root, stop_after_step=6, jit_background_tier_up=False)
             output = io.StringIO()
             with patch.dict(os.environ, {"PATH": str(root), "FAKE_PERF_FAIL": failure,
                                          "UNEMUPC_JITDUMP_DIR": "/private/inherited"}), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
@@ -180,7 +280,7 @@ if mode == "script":
             def quiet(command, log, **kwargs):
                 log.write_text("1000 [unknown] (/private/test_binary)\n" if command[1] == "script" else "")
             with patch.dict(bench, quiet=quiet, prepare_run=lambda *a: (["bash", "-c", "private command"], {})):
-                result = bench["profile_pass"](argparse.Namespace(out=root), root,
+                result = bench["profile_pass"](argparse.Namespace(out=root, jit_background_tier_up=False), root,
                     {"B": {"user_media_win95": "/private/test_binary"}}, {"B": root},
                     "win95-boot", "win95-boot", "interpreter", "B", 10000, "Linux")
             self.assertIn("main binary 100.00% (100.00%)", result)
@@ -222,7 +322,7 @@ while True:
                 driver.write_text("import argparse, os, sys\nfrom pathlib import Path\n" + source.split('if __name__ == "__main__":')[0] + r'''
 root = Path(sys.argv[1])
 try:
-    profile_pass(argparse.Namespace(out=root, stop_after_step=6), root,
+    profile_pass(argparse.Namespace(out=root, stop_after_step=6, jit_background_tier_up=False), root,
                  {"B": {"cpu_speed_ceiling": "/private/workload"}}, {"B": root},
                  "cpu_speed_ceiling", "open", "jit", "B", 10000, "Linux")
 except BenchInterrupted as error:
@@ -268,7 +368,7 @@ except BenchInterrupted as error:
     def test_profiles_follow_all_pairs_and_respect_selection(self):
         import tarfile
         from types import SimpleNamespace
-        for selection, include_a in [("", False), ("open", False), ("all", True), ("win95-boot", False)]:
+        for selection, include_a, background in [("", False, False), ("open", False, False), ("all", True, False), ("win95-boot", False, False), ("", False, True)]:
             with self.subTest(selection=selection, include_a=include_a), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary).resolve()
                 events = []
@@ -279,6 +379,8 @@ except BenchInterrupted as error:
                     log.write_text("")
                     if command[0] == "/usr/bin/time":
                         self.assertNotIn("UNEMUPC_JITDUMP_DIR", kwargs["env"])
+                        self.assertEqual(kwargs["env"].get("UNEMUPC_JIT_SYNC_TIER_UP"),
+                                         "1" if kwargs["env"]["UNEMUPC_PROBE_ENGINE"] == "jit" and not background else None)
                         events.append(("counter", kwargs["cwd"].name))
                         Path(command[command.index("-o") + 1]).write_text("BENCH_TIME 1 42\n")
                         perf = command[command.index("perf"):]
@@ -297,6 +399,8 @@ except BenchInterrupted as error:
                         "--repeats", "2", "--out", str(root / "output"), "--profile", selection]
                 if include_a:
                     argv.append("--profile-a")
+                if background:
+                    argv.append("--jit-background-tier-up")
                 with patch.dict(bench, replacements), patch("subprocess.check_output", side_effect=lambda command, **k: str(root) + "\n" if "--show-toplevel" in command else "c" * 40 + "\n"), patch("subprocess.run", side_effect=archive), patch("os.uname", return_value=SimpleNamespace(sysname="Linux")), contextlib.redirect_stdout(io.StringIO()) as output:
                     bench["main"](argv)
                 profiles = [e for e in events if e[0] == "profile"]

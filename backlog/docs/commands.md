@@ -1005,11 +1005,29 @@ when the pin changes, and verifies every `x86jit-*` package in both the lockfile
 and Cargo's locked metadata against the exact requested git source and full SHA.
 Path and patch overrides fail before workloads run. Release builds use the locked
 dependencies and separate target directories under the output directory.
+Each build captures verbose Cargo output and checks the `x86jit-core` rustc
+invocation for `-C codegen-units=1`, as required by the workspace release profile
+override. The log prints `x86jit-core codegen-units=1: yes/no` for each variant;
+a missing compile invocation or different codegen-unit count aborts the run.
+No extra build is needed for this check.
 Uncommitted changes are excluded. The selected ref must contain the open probes'
 `UNEMUPC_PROBE_ENGINE` and startup-count hooks. The 286 reference cases always use
 the interpreter because the host JIT requires a 386 or newer CPU. The open table
 row covers the whole example process and all its cases, including guest setup
 and warmup. An optional `served_vga_stores` example is included when present.
+
+JIT rows use synchronous tier-up by default: the script sets
+`UNEMUPC_JIT_SYNC_TIER_UP=1` for the measured A/B and optional profile passes.
+The CPU backend reads this hook once when each JIT VM is constructed. Only the
+exact value `1` disables background compilation; an unset or other value leaves
+the interactive default unchanged. Hot blocks compile on the vCPU at the existing
+threshold and publish immediately, so the first compiled entry occurs at the
+same guest retired count every run. Compilation counts in the measurement.
+A selected ref without this hook is rejected for synchronous JIT rows.
+Pass `--jit-background-tier-up` locally, or set the dispatch input
+`jit_background_tier_up: true`, to retain background tier-up for wall-time studies.
+The script clears inherited hook values for background and interpreter rows.
+Each JIT row's summary names its mode for both variants.
 
 Linux requires `perf` and GNU `time`. Its primary metric is host user-space
 instructions retired (`perf stat -x, -e instructions:u,cycles:u`) divided by
@@ -1017,9 +1035,9 @@ guest retired instructions. This count is largely insensitive to competing
 host load. macOS uses `/usr/bin/time -l`; its retired-instruction count includes
 both user and kernel execution and must not be compared directly to Linux.
 Cycles, wall seconds and peak RSS are supporting metrics and remain sensitive
-to host conditions. The counter covers the whole process, including the compile
-thread, boot, harness and cleanup; it is not a measurement of guest execution
-alone. Compare pin against pin with the same source, workloads and engine.
+to host conditions. The counter covers the whole process, including compilation
+(on the vCPU or background thread), boot, harness and cleanup; it is not a
+measurement of guest execution alone. Compare pin against pin with the same source, workloads and engine.
 Guest retired counts and named milestones must match on every run, including
 repeated runs of the same pin; any difference aborts the comparison.
 
