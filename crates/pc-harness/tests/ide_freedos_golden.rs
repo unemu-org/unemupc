@@ -18,7 +18,7 @@
 //! See `backlog/docs/design/firmware-and-machine-classes.md` §9 and
 //! `backlog/docs/design/spec.md` §7.5 for the keyboard input path.
 //! Firmware and media are pinned by machines/at-ide.toml; the CPU revision is
-//! pinned at 260351feb926619032660a41d741433d11db2d0e in Cargo.lock.
+//! pinned at a986550d878d1869fcb8de7400d0f61cf96d86fe in Cargo.lock.
 //! Prompt polls use the existing DOS session cadence.
 
 use assembly::{
@@ -57,7 +57,7 @@ fn screen_hash(text: &str) -> u64 {
 #[ignore = "slow: BIOS POST, XTIDE detection and an interactive FreeDOS DIR C: session"]
 fn freedos_lists_the_readonly_ide_marker() {
     assert!(
-        include_str!("../../../Cargo.lock").contains("#260351feb926619032660a41d741433d11db2d0e")
+        include_str!("../../../Cargo.lock").contains("#a986550d878d1869fcb8de7400d0f61cf96d86fe")
     );
     for path in [
         "unemu-at-bios/bios-unemu-at.bin",
