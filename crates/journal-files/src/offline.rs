@@ -170,6 +170,13 @@ impl JournalTool {
             .map_err(|e| path_error("journal", &self.path, e))
     }
 
+    /// Validate without keeping a replayed image. This has the same inspection
+    /// lock and grammar as `verify`, but retains no completed sector payloads.
+    pub fn verify_report(&mut self) -> Result<crate::VerificationReport, ToolError> {
+        crate::verify_reader(&mut self.journal, &self.base, self.base.byte_len())
+            .map_err(|e| path_error("journal", &self.path, e))
+    }
+
     /// Export one closed recovery point without changing either input. The shared
     /// lock stays held through verification and no-clobber publication.
     pub fn commit(&mut self, generation: u64, output: &Path) -> Result<(), ToolError> {

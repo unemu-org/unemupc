@@ -132,7 +132,10 @@ impl contract::Record for JournalFile {
         self.0.size().map_err(journal_error)
     }
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<(), contract::Error> {
-        self.0.read_at(offset, buf).map_err(journal_error)
+        self.0.read_at(offset, buf).map_err(journal_error)?;
+        #[cfg(feature = "test-support")]
+        count_journal_read(buf.len());
+        Ok(())
     }
     fn append(&mut self, bytes: &[u8]) -> Result<(), contract::Error> {
         self.0.append(bytes).map_err(journal_error)
@@ -434,7 +437,7 @@ struct ToolFile {
 impl Read for ToolFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
         #[cfg(test)]
-        IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        count_read(bytes.len());
         let count = read_inode(&self.file, bytes, self.position)?;
         self.position += count as u64;
         Ok(count)
@@ -525,12 +528,39 @@ pub(crate) fn journal_replacement<'a>(
         .map_err(journal_error)
 }
 struct JournalReplacement<'a>(Box<dyn contract::Replacement + 'a>);
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    static JOURNAL_READ_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Successful positional bytes read on this thread from journal records and
+/// their replacements, respectively. Excludes base reads and mounted frame reads.
+#[cfg(feature = "test-support")]
+pub fn journal_read_bytes() -> (u64, u64) {
+    JOURNAL_READ_BYTES.with(|counts| counts.get())
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn count_journal_read(bytes: usize) {
+    JOURNAL_READ_BYTES.with(|counts| {
+        let (source, replacement) = counts.get();
+        counts.set((source + bytes as u64, replacement));
+    });
+}
+
 impl contract::Replacement for JournalReplacement<'_> {
     fn size(&self) -> Result<u64, contract::Error> {
         self.0.size().map_err(journal_error)
     }
     fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> Result<(), contract::Error> {
-        self.0.read_at(offset, bytes).map_err(journal_error)
+        self.0.read_at(offset, bytes).map_err(journal_error)?;
+        #[cfg(feature = "test-support")]
+        JOURNAL_READ_BYTES.with(|counts| {
+            let (source, replacement) = counts.get();
+            counts.set((source, replacement + bytes.len() as u64));
+        });
+        Ok(())
     }
     fn append(&mut self, bytes: &[u8]) -> Result<(), contract::Error> {
         self.0.append(bytes).map_err(journal_error)
@@ -690,8 +720,21 @@ impl HostOps for SyncFilesystem {
 #[cfg(test)]
 thread_local! {
     pub(crate) static IO_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    pub(crate) static IO_READ_VOLUME: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
     pub(crate) static WRITE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static SYNC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_read(bytes: usize) {
+    IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+    IO_READ_VOLUME.with(|volume| {
+        let (total, frames) = volume.get();
+        volume.set((
+            total + bytes,
+            frames + usize::from(bytes == crate::FRAME_LEN),
+        ));
+    });
 }
 
 #[cfg(test)]
@@ -699,7 +742,7 @@ struct CountingFile(Box<dyn FileIo>);
 #[cfg(test)]
 impl Read for CountingFile {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        count_read(bytes.len());
         self.0.read(bytes)
     }
 }

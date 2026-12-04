@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MEASUREMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 fn add(size: usize) {
     let live = LIVE.fetch_add(size, Ordering::Relaxed) + size;
     PEAK.fetch_max(live, Ordering::Relaxed);
@@ -68,6 +69,7 @@ fn load(path: &std::path::Path) -> machine_file::LoadedMachine {
 
 #[test]
 fn check_reuses_verified_bases_without_whole_disk_allocations() {
+    let _measurement = MEASUREMENT.lock().unwrap();
     use journal_files::{ClosingReason, Frame, Header, Record, SECTOR_LEN};
     let directory =
         Directory(std::env::temp_dir().join(format!("sparse-check-{}", std::process::id())));
@@ -149,8 +151,84 @@ fn check_reuses_verified_bases_without_whole_disk_allocations() {
 }
 
 #[test]
+fn check_discards_replayed_payloads_with_and_without_a_lock() {
+    let _measurement = MEASUREMENT.lock().unwrap();
+    use journal_files::{ClosingReason, Frame, Header, Record, SECTOR_LEN};
+    let directory =
+        Directory(std::env::temp_dir().join(format!("check-payloads-{}", std::process::id())));
+    let path = fixture(&directory, 256);
+    let loaded = load(&path);
+    let base = journal_files::VerifiedBase::open(&directory.0.join("base.img")).unwrap();
+    let sectors = 131_072;
+    let mut output = std::io::BufWriter::new(File::create(directory.0.join("disk.upfj")).unwrap());
+    output
+        .write_all(
+            &Header {
+                anchor_generation: 1,
+                ..base.identity().clone()
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap();
+    for lba in 0..sectors {
+        output
+            .write_all(
+                &Frame {
+                    sequence: lba + 1,
+                    generation: 1,
+                    record: Record::Sector {
+                        lba,
+                        bytes: Box::new([0x55; SECTOR_LEN]),
+                    },
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    for (sequence, record) in [
+        (sectors + 1, Record::CommandEnd { sectors }),
+        (
+            sectors + 2,
+            Record::GenerationEnd {
+                reason: ClosingReason::RetentionAnchor,
+            },
+        ),
+    ] {
+        output
+            .write_all(
+                &Frame {
+                    sequence,
+                    generation: 1,
+                    record,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    output.flush().unwrap();
+    drop(output);
+    let hashes = journal_files::hash_passes();
+    for locked in [false, true] {
+        if locked {
+            File::create(directory.0.join("disk.upfj.lock")).unwrap();
+        }
+        let baseline = LIVE.load(Ordering::Relaxed);
+        PEAK.store(baseline, Ordering::Relaxed);
+        loaded.check().unwrap();
+        let peak = PEAK.load(Ordering::Relaxed).saturating_sub(baseline);
+        eprintln!("check payload regression: locked={locked} peak additional live heap={peak}");
+        assert!(peak < 32 * 1024 * 1024, "retained journal payloads: {peak}");
+    }
+    assert_eq!(journal_files::hash_passes() - hashes, 0);
+}
+
+#[test]
 #[ignore = "synthetic check timing; requires UNEMUPC_JOURNAL_MEASURE=1"]
 fn journal_check_measurement() {
+    let _measurement = MEASUREMENT.lock().unwrap();
     use journal_files::{ClosingReason, Frame, Header, Record, SECTOR_LEN};
     use std::time::Instant;
     if std::env::var("UNEMUPC_JOURNAL_MEASURE").as_deref() != Ok("1") {

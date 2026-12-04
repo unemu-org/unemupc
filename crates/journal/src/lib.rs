@@ -17,8 +17,8 @@ pub mod scan;
 pub use codec::{ClosingReason, Error, Frame, Header, Record, FRAME_LEN, HEADER_LEN, SECTOR_LEN};
 pub use overlay::{FrameReadError, FrameSource, SectorSource, SparseOverlay, VerifiedBase};
 pub use scan::{
-    scan, scan_overlay_reader, scan_reader, Generation, Refusal, Scan, SparseScan, Status, Tail,
-    Tip, VerificationReport,
+    scan, scan_overlay_reader, scan_reader, verify_reader, Generation, Refusal, Scan, SparseScan,
+    Status, Tail, Tip, VerificationReport,
 };
 
 mod durability;

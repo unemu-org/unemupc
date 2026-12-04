@@ -8,6 +8,8 @@ use crate::codec::intact_generation_end;
 use crate::overlay::Stored;
 use crate::{ClosingReason, Error, Frame, Header, Record, FRAME_LEN, HEADER_LEN, SECTOR_LEN};
 use crate::{FrameSource, SectorSource, SparseOverlay, VerifiedBase};
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
@@ -113,6 +115,13 @@ pub struct SparseScan {
     pub overlay: Option<SparseOverlay>,
 }
 
+enum Replay {
+    Copy,
+    Frames(Rc<dyn FrameSource>),
+    Offsets,
+    Verify,
+}
+
 fn materialized(scan: SparseScan) -> Scan {
     Scan {
         report: scan.report,
@@ -130,7 +139,7 @@ pub fn scan(journal: &[u8], base: &[u8], geometry_length: u64) -> Scan {
         &base,
         &base,
         geometry_length,
-        None,
+        Replay::Copy,
         |offset, bytes| {
             bytes.copy_from_slice(&journal[offset..offset + bytes.len()]);
             Ok::<_, std::convert::Infallible>(())
@@ -163,10 +172,39 @@ pub fn scan_overlay_reader<R: Read + Seek>(
 ) -> io::Result<SparseScan> {
     base.check_unchanged()?;
     let length = journal.seek(SeekFrom::End(0))?;
-    scan_sized(length, base, geometry_length, None, |offset, bytes| {
-        journal.seek(SeekFrom::Start(offset as u64))?;
-        journal.read_exact(bytes)
-    })
+    scan_sized(
+        length,
+        base,
+        geometry_length,
+        Replay::Copy,
+        |offset, bytes| {
+            journal.seek(SeekFrom::Start(offset as u64))?;
+            journal.read_exact(bytes)
+        },
+    )
+}
+
+/// Validate every frame with the replay grammar, retaining only pending LBA
+/// metadata and generation summaries. Completed sector payloads are discarded.
+/// The caller must exclude concurrent writers, as for `scan_overlay_reader`.
+pub fn verify_reader<R: Read + Seek>(
+    journal: &mut R,
+    base: &VerifiedBase,
+    geometry_length: u64,
+) -> io::Result<VerificationReport> {
+    base.check_unchanged()?;
+    let length = journal.seek(SeekFrom::End(0))?;
+    scan_sized(
+        length,
+        base,
+        geometry_length,
+        Replay::Verify,
+        |offset, bytes| {
+            journal.seek(SeekFrom::Start(offset as u64))?;
+            journal.read_exact(bytes)
+        },
+    )
+    .map(|scan| scan.report)
 }
 
 /// The same replay over a record of the contract: its length, then reads at
@@ -194,24 +232,30 @@ pub fn scan_record_with_frames(
     let length = journal
         .size()
         .map_err(|error| io::Error::other(error.message))?;
-    scan_sized(length, base, geometry_length, frames, |offset, bytes| {
-        journal
-            .read_at(offset as u64, bytes)
-            .map_err(|error| io::Error::other(error.message))
-    })
+    scan_sized(
+        length,
+        base,
+        geometry_length,
+        frames.map_or(Replay::Copy, Replay::Frames),
+        |offset, bytes| {
+            journal
+                .read_at(offset as u64, bytes)
+                .map_err(|error| io::Error::other(error.message))
+        },
+    )
 }
 
 fn scan_sized(
     length: u64,
     base: &VerifiedBase,
     geometry_length: u64,
-    frames: Option<Rc<dyn FrameSource>>,
+    replay: Replay,
     read: impl FnMut(usize, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<SparseScan> {
     let length = usize::try_from(length)
         .map_err(|_| io::Error::other("journal offsets exceed address space"))?;
     let read_base = base.read_batch()?;
-    let scan = scan_source(length, base, &read_base, geometry_length, frames, read)?;
+    let scan = scan_source(length, base, &read_base, geometry_length, replay, read)?;
     base.check_unchanged()?;
     let reason = match &scan.report.status {
         Status::TornTail(tail) => Some(&tail.reason),
@@ -229,7 +273,7 @@ fn scan_source<E>(
     base: &VerifiedBase,
     read_base: &VerifiedBase,
     geometry_length: u64,
-    frames: Option<Rc<dyn FrameSource>>,
+    replay: Replay,
     mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
 ) -> Result<SparseScan, E> {
     let mut report = VerificationReport {
@@ -260,7 +304,7 @@ fn scan_source<E>(
             });
         }
     };
-    let mut state = State::new(&header, base, read_base, frames);
+    let mut state = State::new(&header, base, read_base, replay);
     if header.anchor_generation == 0 {
         report.safe_offset = HEADER_LEN;
         report.last_closed_generation = Some(0);
@@ -350,7 +394,7 @@ fn finish(state: State, mut report: VerificationReport) -> SparseScan {
             sectors: state.sectors,
         });
     }
-    let overlay = if matches!(report.status, Status::Refused(_)) {
+    let overlay = if !state.retain_image || matches!(report.status, Status::Refused(_)) {
         None
     } else {
         Some(state.image)
@@ -359,6 +403,8 @@ fn finish(state: State, mut report: VerificationReport) -> SparseScan {
 }
 
 struct State {
+    retain_image: bool,
+    offsets: bool,
     base: VerifiedBase,
     image: SparseOverlay,
     pending: BTreeMap<u64, Stored>,
@@ -371,13 +417,16 @@ struct State {
 }
 
 impl State {
-    fn new(
-        header: &Header,
-        base: &VerifiedBase,
-        read_base: &VerifiedBase,
-        frames: Option<Rc<dyn FrameSource>>,
-    ) -> Self {
+    fn new(header: &Header, base: &VerifiedBase, read_base: &VerifiedBase, replay: Replay) -> Self {
+        let retain_image = !matches!(replay, Replay::Verify);
+        let offsets = matches!(replay, Replay::Offsets | Replay::Verify);
+        let frames = match replay {
+            Replay::Frames(frames) => Some(frames),
+            _ => None,
+        };
         Self {
+            retain_image,
+            offsets,
             base: read_base.clone(),
             // Replay may omit per-sector checks, but the mounted overlay must
             // keep checking its original parent after the scan ends.
@@ -457,9 +506,9 @@ impl State {
                         return Err(Error::Anchor("unchanged base sector"));
                     }
                 }
-                // With a frame source the sector stays in the journal: its
-                // frame starts one frame length before `end_offset`.
-                let stored = if self.image.keeps_frames() {
+                // Validation needs only the pending LBA set. Retention and
+                // mounted frame sources can read the payload back when needed.
+                let stored = if self.offsets || self.image.keeps_frames() {
                     Stored::Frame((end_offset - FRAME_LEN) as u64)
                 } else {
                     Stored::Bytes(bytes)
@@ -489,7 +538,9 @@ impl State {
                     .checked_add(sectors)
                     .ok_or(Error::IntegerExhausted)?;
                 for (lba, stored) in std::mem::take(&mut self.pending) {
-                    self.image.replace_stored(lba, stored);
+                    if self.retain_image {
+                        self.image.replace_stored(lba, stored);
+                    }
                 }
                 self.commands = commands;
                 self.sectors = total_sectors;
@@ -572,22 +623,27 @@ impl ClosedScan {
             report.last_closed_generation = Some(0);
         }
         Ok(Self {
-            state: State::new(&header, base, base, None),
+            state: State::new(&header, base, base, Replay::Offsets),
             report,
             length,
             offset: HEADER_LEN,
         })
     }
 
-    pub(crate) fn image(&self) -> &SparseOverlay {
-        &self.state.image
+    pub(crate) fn replacements<'a>(
+        &'a self,
+        frames: &'a dyn FrameSource,
+    ) -> impl Iterator<Item = io::Result<(u64, Cow<'a, [u8; SECTOR_LEN]>)>> + 'a {
+        self.state.image.replacements_from(frames)
     }
 
     pub(crate) fn next_generation(
         &mut self,
-        source: &mut impl Read,
+        source: &mut (impl Read + Seek),
         mut visit: impl FnMut(Frame) -> io::Result<()>,
     ) -> io::Result<bool> {
+        // Resume at the scanner's boundary, independent of the reader's position.
+        source.seek(SeekFrom::Start(self.offset as u64))?;
         while self.offset < self.length {
             let mut bytes = [0; FRAME_LEN];
             source.read_exact(&mut bytes)?;
@@ -611,6 +667,19 @@ impl ClosedScan {
     }
 }
 
+/// An operation-local reader borrowed from retention, never an escaping file
+/// descriptor. Both histories stay unchanged after their closed scans validate
+/// each frame, so comparison can reread payloads without repeating their hashes.
+pub(crate) struct ReaderFrames<'a, R>(pub(crate) RefCell<&'a mut R>);
+
+impl<T: crate::store::ReadAt + ?Sized> FrameSource
+    for ReaderFrames<'_, crate::store::Cursor<'_, T>>
+{
+    fn read_frame(&self, offset: u64, frame: &mut [u8; FRAME_LEN]) -> io::Result<()> {
+        self.0.borrow_mut().read_frame_at(offset, frame)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,7 +690,7 @@ mod tests {
         let header = Header::new(&base, 0).unwrap();
         let mut report = scan(&header.encode().unwrap(), &base, SECTOR_LEN as u64).report;
         let base = VerifiedBase::memory(&base);
-        let mut state = State::new(&header, &base, &base, None);
+        let mut state = State::new(&header, &base, &base, Replay::Copy);
         state.sequence = u64::MAX;
         let mut frame = Frame {
             sequence: u64::MAX,

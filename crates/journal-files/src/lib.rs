@@ -21,10 +21,12 @@ mod sink;
 mod temporary;
 
 pub use journal::{
-    scan, scan_overlay_reader, scan_reader, Generation, Refusal, Scan, SparseScan, Status, Tail,
-    Tip, VerificationReport,
+    scan, scan_overlay_reader, scan_reader, verify_reader, Generation, Refusal, Scan, SparseScan,
+    Status, Tail, Tip, VerificationReport,
 };
 pub use journal::{ClosingReason, Error, Frame, Header, Record, FRAME_LEN, HEADER_LEN, SECTOR_LEN};
+#[cfg(feature = "test-support")]
+pub use journal_file::journal_read_bytes;
 pub use journal_file::{check_journal_path, JournalFile};
 pub use overlay::{SectorSource, SparseOverlay, VerifiedBase};
 pub use sink::{JournalMedia, MaintenanceFailure, OpenError, SinkFailure, SinkStatus};

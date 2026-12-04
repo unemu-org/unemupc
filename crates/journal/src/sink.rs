@@ -22,6 +22,7 @@ use crate::{
     ClosingReason, Error, Frame, FrameSource, Header, Record, Refusal, SectorSource, SparseOverlay,
     Status, VerificationReport, VerifiedBase, FRAME_LEN, SECTOR_LEN,
 };
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::io;
@@ -661,7 +662,8 @@ impl JournalMedia {
                     replacement.append(&header).map_err(storage_error)?;
                     new_header = Some(header);
                     let mut sectors = 0;
-                    for replacement_sector in old.image().replacements() {
+                    let frames = crate::scan::ReaderFrames(RefCell::new(&mut reader));
+                    for replacement_sector in old.replacements(&frames) {
                         let (lba, bytes) = replacement_sector?;
                         if *bytes != base.read_sector(lba)? {
                             emit(
@@ -713,7 +715,15 @@ impl JournalMedia {
                     .map_err(|error| {
                         io::Error::other(format!("retention state verification failed: {error}"))
                     })?
-                    || !equivalent(Some(after.image()), Some(before.image()), &base)?
+                    || !equivalent(
+                        after.replacements(&crate::scan::ReaderFrames(RefCell::new(
+                            &mut after_reader,
+                        ))),
+                        before.replacements(&crate::scan::ReaderFrames(RefCell::new(
+                            &mut before_reader,
+                        ))),
+                        &base,
+                    )?
                 {
                     return Err(io::Error::other("retention state verification failed"));
                 }
@@ -858,21 +868,13 @@ impl JournalMedia {
     }
 }
 
-fn equivalent(
-    a: Option<&SparseOverlay>,
-    b: Option<&SparseOverlay>,
+fn equivalent<'a>(
+    mut a_items: impl Iterator<Item = io::Result<(u64, Cow<'a, [u8; SECTOR_LEN]>)>>,
+    mut b_items: impl Iterator<Item = io::Result<(u64, Cow<'a, [u8; SECTOR_LEN]>)>>,
     base: &VerifiedBase,
 ) -> io::Result<bool> {
-    let (Some(a), Some(b)) = (a, b) else {
-        return Ok(false);
-    };
-    if a.same_replacements(b) {
-        return Ok(true);
-    }
     // A restore may be present in only one map. Read its missing value from
     // the operation's batch base, never through an overlay's mounted parent.
-    let mut a_items = a.replacements();
-    let mut b_items = b.replacements();
     let mut a_next = a_items.next().transpose()?;
     let mut b_next = b_items.next().transpose()?;
     loop {
@@ -1004,10 +1006,10 @@ mod comparison_tests {
         b.replace(4095, Box::new([0; SECTOR_LEN]));
         let batch = base.read_batch().unwrap();
         source.checks.set(0);
-        assert!(equivalent(Some(&a), Some(&b), &batch).unwrap());
+        assert!(equivalent(a.replacements(), b.replacements(), &batch).unwrap());
         assert_eq!(source.checks.get(), 0);
         assert_eq!(source.reads.get(), 2);
         b.replace(2048, Box::new([0x66; SECTOR_LEN]));
-        assert!(!equivalent(Some(&a), Some(&b), &batch).unwrap());
+        assert!(!equivalent(a.replacements(), b.replacements(), &batch).unwrap());
     }
 }

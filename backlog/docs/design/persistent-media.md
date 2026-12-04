@@ -219,11 +219,15 @@ sequence/command/anchor grammar and closed EOF are verified before commit.
 This catches damage to an earlier recovery point even if later writes overwrite
 that sector or an injected final write damages earlier temporary bytes.
 
-For F source frames and R replacement frames, retention performs 2F+R+1 frame
-decodes and 2F+2R+1 frame checksum computations. The extra one is the initial
-closed-boundary check. The second source replay supplies exact expected states
-without keeping a copy per generation or trusting source bytes reread from disk;
-only two current sparse overlays coexist during verification. Repeated prefix
+For F source frames and R replacement frames, the grammar scans perform
+2F+R+1 frame decodes and 2F+2R+1 frame checksum computations, including output
+encoding. The extra one is the initial closed-boundary check. Retention keeps
+frame offsets in its sparse states; emitting the anchor and comparing retained
+points additionally reread the indexed sector payloads without decoding or
+hashing them again. Their closed scans already checked every frame; both readers
+stay unchanged until the comparison ends. The second source replay supplies
+exact expected states without keeping a copy per generation;
+only two current sparse offset maps coexist during verification. Repeated prefix
 replays and a separate final replacement scan are unnecessary because this
 readback already checks their grammar, state and history. Publication barriers,
 rename ordering and uncertain-failure handling remain unchanged.
@@ -554,7 +558,11 @@ successfully synchronized checkpoint or session-end marker.
 Recovery scanner entry points share validation and classification.
 `scan_overlay_reader` uses `Read + Seek` and returns `SparseScan` (evidence plus
 an optional sparse overlay); offline verification, rollback and repair use it.
-Retention's strict closed-history reader shares the same replay grammar, but
+`verify_reader` uses the same grammar but returns only the report. It retains
+pending LBA metadata for duplicate/order/count checks, discards decoded sector
+payloads immediately, and discards the pending entries at command completion.
+Machine check uses this path both with and without a stable inspection lock.
+Retention's strict `ClosedScan` reader shares the same replay grammar, but
 refuses every invalid/open suffix instead of proposing tail recovery. The byte-slice `scan` and `scan_reader` compatibility helpers explicitly
 materialize a small image for existing codec callers/tests. They are not used by
 file-backed journal mounts or maintenance. Offsets must fit the host's `usize`;
@@ -672,10 +680,23 @@ holds as pending until their command ends.
   session does.
 - **Unchanged invariants.** Guest-visible bytes, determinism, journal bytes,
   retention output and recovery are unchanged. A host read failure was already
-  possible for base reads and follows the same latching path. Retention still
-  replays into in-memory copies. Its own scans, the source history and the
-  readback of the replacement, are not frame-backed, so the session-end peak
-  of two coexisting sparse states remains.
+  possible for base reads and follows the same latching path. Retention's
+  `ClosedScan` states also keep offsets, including pending anchor sectors.
+  Their operation-local `ReaderFrames` borrows the existing source or replacement
+  cursor through the overlay interface. Closed scans check every frame's checksum
+  and grammar before indexing it; these operation-local payload rereads do not
+  repeat decoding or hashing. Mounted reads retain their per-read checks.
+  Grammar scans keep their 1 MiB read-ahead window. Indexed payload rereads
+  reuse a fully cached frame or read exactly one 640-byte frame directly,
+  preserving the scan window and position. Thus N payload requests read at
+  most N × 640 bytes from their journal source, even when ascending LBAs map
+  to descending or shuffled frame offsets across many windows.
+  The next generation resumes from the scanner's saved offset. These readers
+  are dropped before commit, open no extra descriptors and do not escape the
+  prune. This also works for
+  contract records and non-Unix hosts without changing the Unix-only gates of
+  the mounted descriptor path. All temporary writes precede replacement
+  readback; both histories remain unchanged throughout comparison.
 - **Cost.** One 640-byte positional read and one SHA-256 frame check per guest
   read of a replayed sector, against a memory copy before. The index costs one
   map entry per replayed sector, about 40 to 50 bytes.
@@ -727,12 +748,15 @@ Unchanged writes still emit their original journal records and may occupy one
 map entry; retention emits only entries differing from the immutable base.
 
 Let D be distinct written sectors, P the largest pending command and G generation
-summaries. Media memory is O(512 × (D + P) + G + 64 KiB), independent of
-base length and payload history; configured machine RAM/ROM allocations are
-additional. Retention holds a constant number of sparse
-prefix states while comparing each retained recovery point, then streams its
-canonical anchor and old frames. Finish moves the overlay to the readable closed
-session; it never clones a disk. Commit streams base plus overlay into a new
+summaries. Copied replay uses O(512 × (D + P) + G + 64 KiB) memory. On a Unix
+file-backed mount, replayed payloads instead cost O(D + P) map entries plus
+in-memory sectors written this session. Report-only validation costs O(P + G)
+metadata, with no retained sector payloads. Retention holds a constant number of
+O(D + P) sparse offset maps and bounded read/write windows while comparing every
+retained recovery point and streaming its canonical anchor and old frames.
+All bounds are independent of base capacity and superseded payload history;
+configured machine RAM/ROM allocations are additional. Finish moves the overlay
+to the readable closed session; it never clones a disk. Commit streams base plus overlay into a new
 file in 64 KiB ranges, verifies the temporary, and leaves both inputs untouched.
 Byte-backed callers still own their small base bytes; the explicit `materialize`
 capture helper allocates a complete image only when requested.
@@ -995,6 +1019,20 @@ ignored test with `--nocapture`. It reports wall time, streamed hash-pass count
 and peak additional live heap bytes; the counting allocator measures application
 allocations, not filesystem cache or process RSS. Ordinary golden runs skip the
 large fixture unless explicitly enabled.
+
+The matching opt-in `journal_retention_measurement` test in
+`crates/journal-files/tests/retention_memory.rs` measures session finish with
+keep=2 and three closed generations over a 1,024,003,328-byte synthetic journal.
+It reports allocator peak heap, streamed base hash counts, finish wall time and
+the replacement journal's SHA-256. Test-support counters also report successful
+positional bytes read during finish, separately for the source journal and its
+replacement (including grammar scans and payload rereads, excluding base reads
+and mounted frame reads). Run with the same environment opt-in and
+`--features test-support` for hash counters. The ordinary allocator regressions
+use 131,072 replayed sectors for check (below 32 MiB additional heap, including
+hardware assembly) and 32,768 for retention (below 16 MiB). The retention fixture
+also checks the unchanged base and the old, overwritten and newly written sector
+views.
 
 There is no new frontend flag or serialized journal configuration in this step.
 The existing presets and goldens remain volatile; journal selection is explicit

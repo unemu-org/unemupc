@@ -573,7 +573,10 @@ impl contract::Record for SharedRecord {
         self.0
             .borrow_mut()
             .read_at(offset, bytes)
-            .map_err(journal_error)
+            .map_err(journal_error)?;
+        #[cfg(feature = "test-support")]
+        crate::journal_file::count_journal_read(bytes.len());
+        Ok(())
     }
     fn append(&mut self, bytes: &[u8]) -> Result<(), contract::Error> {
         self.0.borrow_mut().append(bytes).map_err(journal_error)

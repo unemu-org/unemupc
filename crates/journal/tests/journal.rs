@@ -901,6 +901,43 @@ fn streaming_matches_slice_at_every_cut_and_bounds_read_requests() {
 }
 
 #[test]
+fn verification_only_matches_replay_at_every_cut_and_corrupted_byte() {
+    let (base, bytes) = fixture();
+    let anchor = journal(
+        &base,
+        1,
+        &[
+            sector(1, 1, 0, 0x11),
+            sector(2, 1, 2, 0x22),
+            command(3, 1, 2),
+            end(4, 1, ClosingReason::RetentionAnchor),
+        ],
+    );
+    let verified = journal::VerifiedBase::from_bytes(&base).unwrap();
+    for bytes in [&bytes, &anchor] {
+        let check = |bytes: &[u8]| {
+            let mut reader = BoundedReader {
+                cursor: std::io::Cursor::new(bytes.to_vec()),
+                fail_at: None,
+                max_read: 0,
+            };
+            assert_eq!(
+                journal::verify_reader(&mut reader, &verified, base.len() as u64).unwrap(),
+                scan(bytes, &base, base.len() as u64).report,
+            );
+        };
+        for cut in 0..=bytes.len() {
+            check(&bytes[..cut]);
+        }
+        for index in 0..bytes.len() {
+            let mut damaged = bytes.clone();
+            damaged[index] ^= 1;
+            check(&damaged);
+        }
+    }
+}
+
+#[test]
 fn streaming_io_errors_abort_instead_of_classifying_tail() {
     let (base, journal) = fixture();
     for offset in [
@@ -915,6 +952,12 @@ fn streaming_io_errors_abort_instead_of_classifying_tail() {
             max_read: 0,
         };
         assert!(journal::scan_reader(&mut input, &base, base.len() as u64).is_err());
+        assert!(journal::verify_reader(
+            &mut input,
+            &journal::VerifiedBase::from_bytes(&base).unwrap(),
+            base.len() as u64
+        )
+        .is_err());
     }
     // Failure while checking for later markers also aborts; otherwise an I/O
     // error could hide closed history and incorrectly authorize truncation.
@@ -926,6 +969,12 @@ fn streaming_io_errors_abort_instead_of_classifying_tail() {
         max_read: 0,
     };
     assert!(journal::scan_reader(&mut input, &base, base.len() as u64).is_err());
+    assert!(journal::verify_reader(
+        &mut input,
+        &journal::VerifiedBase::from_bytes(&base).unwrap(),
+        base.len() as u64
+    )
+    .is_err());
 }
 
 #[test]
@@ -959,6 +1008,15 @@ fn nvram_block_rejects_clock_changes_padding_and_other_short_bases() {
         let mut bad = block;
         bad[index] ^= 1;
         let bytes = journal(&base, 0, &frames(bad));
+        assert_eq!(
+            journal::verify_reader(
+                &mut std::io::Cursor::new(&bytes),
+                &journal::VerifiedBase::from_bytes(&base).unwrap(),
+                64
+            )
+            .unwrap(),
+            journal::scan(&bytes, &base, 64).report,
+        );
         assert!(
             matches!(
                 journal::scan(&bytes, &base, 64).report.status,

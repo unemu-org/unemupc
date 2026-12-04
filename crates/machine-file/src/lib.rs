@@ -671,9 +671,8 @@ fn inspect_journal(
         // that, so inspect this snapshot with its scanner and disclose no lock.
         let mut file = std::fs::File::open(&canonical)
             .map_err(|error| format!("journal {}: {error}", path.display()))?;
-        journal_files::scan_overlay_reader(&mut file, verified, geometry_length)
+        journal_files::verify_reader(&mut file, verified, geometry_length)
             .map_err(|error| format!("journal {}: {error}", path.display()))?
-            .report
     } else {
         let mut tool = match JournalTool::inspect_verified(base, verified, path) {
             Ok(tool) => tool,
@@ -686,7 +685,7 @@ fn inspect_journal(
             }
             Err(error) => return Err(error.to_string()),
         };
-        tool.verify().map_err(|error| error.to_string())?.report
+        tool.verify_report().map_err(|error| error.to_string())?
     };
     if let journal_files::Status::Refused(refusal) = &report.status {
         return Err(format!(

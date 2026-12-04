@@ -316,6 +316,15 @@ impl Frame {
     }
 }
 
+/// Retention rereads only frames already checked by its closed scan, through
+/// unchanged operation-local readers. Keep payload layout knowledge here;
+/// ordinary overlay reads must use `Frame::decode` to revalidate their source.
+pub(crate) fn validated_sector_payload(frame: &[u8; FRAME_LEN]) -> [u8; SECTOR_LEN] {
+    let mut sector = [0; SECTOR_LEN];
+    sector.copy_from_slice(&frame[64..576]);
+    sector
+}
+
 #[cfg(any(test, feature = "test-support"))]
 #[path = "codec_tests.rs"]
 mod diagnostics;

@@ -302,6 +302,26 @@ impl SparseOverlay {
             .iter()
             .map(|(&lba, stored)| self.stored_bytes(lba, stored).map(|bytes| (lba, bytes)))
     }
+    /// Only closed scans may use this view: every indexed frame was validated,
+    /// and retention leaves both readers unchanged until comparison finishes.
+    /// Rereading their payloads avoids hashing the same frame at every recovery
+    /// point. Mounted reads still decode and check their frames on every access.
+    pub(crate) fn replacements_from<'a>(
+        &'a self,
+        frames: &'a dyn FrameSource,
+    ) -> impl Iterator<Item = io::Result<(u64, Cow<'a, [u8; SECTOR_LEN]>)>> + 'a {
+        self.sectors.iter().map(move |(&lba, stored)| {
+            let bytes = match stored {
+                Stored::Bytes(bytes) => Cow::Borrowed(&**bytes),
+                Stored::Frame(offset) => {
+                    let mut raw = [0; FRAME_LEN];
+                    frames.read_frame(*offset, &mut raw)?;
+                    Cow::Owned(crate::codec::validated_sector_payload(&raw))
+                }
+            };
+            Ok((lba, bytes))
+        })
+    }
     pub fn replace(&mut self, lba: u64, bytes: Box<[u8; SECTOR_LEN]>) {
         self.sectors.insert(lba, Stored::Bytes(bytes));
     }

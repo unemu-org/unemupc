@@ -108,6 +108,7 @@ fn measure(writes: usize, close: bool, recovered: bool, bounded: bool) {
         assert_eq!(Sha256::digest(std::fs::read(&path).unwrap()), input_sha);
     }
     crate::journal_file::IO_WORK.with(|work| work.set((0, 0)));
+    crate::journal_file::IO_READ_VOLUME.with(|volume| volume.set((0, 0)));
     #[cfg(feature = "test-support")]
     journal::codec::FRAME_WORK.with(|work| work.set((0, 0)));
     let start = Instant::now();
@@ -129,6 +130,7 @@ fn measure(writes: usize, close: bool, recovered: bool, bounded: bool) {
     }
     let elapsed = start.elapsed();
     let (reads, metadata) = crate::journal_file::IO_WORK.with(Cell::get);
+    let (read_bytes, frame_reads) = crate::journal_file::IO_READ_VOLUME.with(Cell::get);
     #[cfg(feature = "test-support")]
     let work = journal::codec::FRAME_WORK.with(Cell::get);
     #[cfg(not(feature = "test-support"))]
@@ -136,7 +138,7 @@ fn measure(writes: usize, close: bool, recovered: bool, bounded: bool) {
     assert!(media.status().maintenance_failure().is_none());
     let bytes = std::fs::read(&path).unwrap();
     let output_sha = Sha256::digest(&bytes);
-    eprintln!("prune writes={writes} close={close} recovered={recovered} input_bytes={input_bytes} frames={} elapsed_ms={:.3} reads={reads} metadata={metadata} decodes={} frame_hashes={} output_bytes={} input_sha={input_sha:x} output_sha={output_sha:x}", (input_bytes as usize - HEADER_LEN) / FRAME_LEN, elapsed.as_secs_f64()*1000.0, work.0, work.1, bytes.len());
+    eprintln!("prune writes={writes} close={close} recovered={recovered} input_bytes={input_bytes} frames={} elapsed_ms={:.3} reads={reads} read_bytes={read_bytes} frame_reads={frame_reads} metadata={metadata} decodes={} frame_hashes={} output_bytes={} input_sha={input_sha:x} output_sha={output_sha:x}", (input_bytes as usize - HEADER_LEN) / FRAME_LEN, elapsed.as_secs_f64()*1000.0, work.0, work.1, bytes.len());
     let scan = journal::scan_overlay_reader(
         &mut std::io::Cursor::new(&bytes),
         base.core(),
@@ -146,9 +148,20 @@ fn measure(writes: usize, close: bool, recovered: bool, bounded: bool) {
     assert_eq!(scan.report.status, Status::Valid);
     assert_eq!(scan.report.generations.len(), 2);
     if bounded {
+        // Payload rereads trade read-ahead for bounded bytes. Keep the scan
+        // call limit separately so many small frames cannot hide scan churn.
         assert!(
-            reads <= 8 * (input_bytes as usize).div_ceil(1024 * 1024) + 32,
+            reads - frame_reads <= 8 * (input_bytes as usize).div_ceil(1024 * 1024) + 32,
             "reads={reads}"
+        );
+        // One anchor emission and two maps at each of two retained points.
+        assert!(
+            frame_reads <= 5 * capacity + 32,
+            "frame reads={frame_reads}"
+        );
+        assert!(
+            read_bytes <= 8 * input_bytes as usize + 2 * 1024 * 1024,
+            "read bytes={read_bytes}"
         );
         assert!(metadata <= 16, "metadata={metadata}");
         #[cfg(feature = "test-support")]
@@ -518,6 +531,7 @@ fn many_anchors_mount_and_prune_use_bounded_reads_and_metadata() {
     let base =
         VerifiedBase::from_verified_source(Rc::new(base.clone()), base.identity().clone()).unwrap();
     many_anchor_fixture(&path, &base, sectors, sectors);
+    let input_bytes = std::fs::metadata(&path).unwrap().len();
     crate::journal_file::IO_WORK.with(|work| work.set((0, 0)));
     let mut media =
         JournalMedia::open_verified(&path, &base, base.byte_len(), SinkStatus::default())
@@ -531,15 +545,22 @@ fn many_anchors_mount_and_prune_use_bounded_reads_and_metadata() {
     assert!(mount.0 < 2 * sectors + 64, "mount reads={}", mount.0);
     assert!(mount.1 < 32, "mount metadata={}", mount.1);
     crate::journal_file::IO_WORK.with(|work| work.set((0, 0)));
+    crate::journal_file::IO_READ_VOLUME.with(|volume| volume.set((0, 0)));
     media
         .prune_with(Rc::new(RefCell::new(crate::offline::HostIo)))
         .unwrap();
     let prune = crate::journal_file::IO_WORK.with(Cell::get);
+    let (read_bytes, frame_reads) = crate::journal_file::IO_READ_VOLUME.with(Cell::get);
     eprintln!(
-        "many_anchors prune_reads={} prune_metadata={}",
+        "many_anchors prune_reads={} prune_metadata={} read_bytes={read_bytes} frame_reads={frame_reads}",
         prune.0, prune.1
     );
-    assert!(prune.0 < 96, "prune reads={}", prune.0);
+    assert!(prune.0 - frame_reads < 96, "prune reads={}", prune.0);
+    assert!(frame_reads <= 3 * sectors + 32, "frame reads={frame_reads}");
+    assert!(
+        read_bytes <= 8 * input_bytes as usize + 2 * 1024 * 1024,
+        "read bytes={read_bytes}"
+    );
     assert!(prune.1 < 32, "prune metadata={}", prune.1);
     assert_eq!(media.read_sector(8192), [0; SECTOR_LEN]);
     drop(media);

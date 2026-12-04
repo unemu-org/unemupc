@@ -59,6 +59,30 @@ impl<'a, T: ReadAt + ?Sized> Cursor<'a, T> {
             cache: ReadWindow::default(),
         })
     }
+
+    pub(crate) fn read_frame_at(
+        &mut self,
+        offset: u64,
+        frame: &mut [u8; crate::FRAME_LEN],
+    ) -> io::Result<()> {
+        if self.len.saturating_sub(offset) < frame.len() as u64 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let cached = offset
+            .checked_sub(self.cache.start)
+            .and_then(|start| usize::try_from(start).ok())
+            .and_then(|start| self.cache.bytes.get(start..))
+            .and_then(|bytes| bytes.get(..frame.len()));
+        if let Some(bytes) = cached {
+            frame.copy_from_slice(bytes);
+            Ok(())
+        } else {
+            // LBA order can scatter these offsets. Read-ahead on each miss can
+            // amplify I/O by thousands; preserve the grammar scan's window and
+            // position so it can resume without refilling after comparisons.
+            self.source.read_exact_at(offset, frame).map_err(io_error)
+        }
+    }
 }
 
 impl<T: ReadAt + ?Sized> Read for Cursor<'_, T> {
@@ -237,6 +261,141 @@ mod tests {
                 (0, READ_CHUNK),
                 (2 * READ_CHUNK as u64, 73)
             ]
+        );
+    }
+
+    #[test]
+    fn retention_payload_rereads_bound_descending_lbas() {
+        retention_payload_rereads(4096, |index, sectors| sectors - 1 - index);
+    }
+
+    #[test]
+    fn retention_payload_rereads_bound_shuffled_lbas() {
+        // An odd multiplier permutes this power-of-two range reproducibly.
+        retention_payload_rereads(4096, |index, sectors| (index * 2053) % sectors);
+    }
+
+    fn retention_payload_rereads(sectors: u64, lba_at: impl Fn(u64, u64) -> u64) {
+        let base = crate::VerifiedBase::zero(sectors * SECTOR_LEN as u64).unwrap();
+        let mut bytes = base.identity().encode().unwrap().to_vec();
+        let mut sequence = 0;
+        let mut emit = |generation, record| {
+            sequence += 1;
+            bytes.extend_from_slice(
+                &Frame {
+                    sequence,
+                    generation,
+                    record,
+                }
+                .encode()
+                .unwrap(),
+            );
+        };
+        for index in 0..sectors {
+            let lba = lba_at(index, sectors);
+            emit(
+                1,
+                Record::Sector {
+                    lba,
+                    bytes: Box::new([lba as u8; SECTOR_LEN]),
+                },
+            );
+            emit(1, Record::CommandEnd { sectors: 1 });
+        }
+        emit(
+            1,
+            Record::GenerationEnd {
+                reason: ClosingReason::Checkpoint,
+            },
+        );
+        emit(
+            2,
+            Record::GenerationEnd {
+                reason: ClosingReason::SessionEnd,
+            },
+        );
+        let length = bytes.len();
+        assert!(length > 4 * READ_CHUNK);
+        let mut source = Source::new(bytes);
+        let mut cursor = Cursor::new(&mut source).unwrap();
+        let mut scan = crate::scan::ClosedScan::new(&mut cursor, &base).unwrap();
+        assert!(scan.next_generation(&mut cursor, |_| Ok(())).unwrap());
+        let scan_bytes: usize = cursor.source.reads.iter().map(|(_, count)| count).sum();
+        assert_eq!(
+            scan_bytes, length,
+            "grammar scan keeps sequential read-ahead"
+        );
+        let scan_reads = cursor.source.reads.len();
+        let frames = crate::scan::ReaderFrames(std::cell::RefCell::new(&mut cursor));
+        let mut seen = 0;
+        for (expected, item) in scan.replacements(&frames).enumerate() {
+            let (lba, bytes) = item.unwrap();
+            assert_eq!(lba, expected as u64);
+            assert_eq!(*bytes, [lba as u8; SECTOR_LEN]);
+            seen += 1;
+        }
+        assert_eq!(seen, sectors);
+        let reread_bytes: usize = cursor.source.reads[scan_reads..]
+            .iter()
+            .map(|(_, count)| count)
+            .sum();
+        eprintln!(
+            "retention payload rereads: sectors={sectors} bytes={reread_bytes} bound={}",
+            sectors as usize * FRAME_LEN
+        );
+        assert!(
+            reread_bytes <= sectors as usize * FRAME_LEN,
+            "payload rereads use at most one frame per sector: {reread_bytes}"
+        );
+        assert!(cursor.source.reads[scan_reads..]
+            .iter()
+            .all(|(_, count)| *count <= FRAME_LEN));
+        let payload_reads = cursor.source.reads.len();
+        assert!(scan.next_generation(&mut cursor, |_| Ok(())).unwrap());
+        assert!(!scan.next_generation(&mut cursor, |_| Ok(())).unwrap());
+        assert_eq!(
+            cursor.source.reads.len(),
+            payload_reads,
+            "payload reads preserve the scan window"
+        );
+        assert_eq!(scan.report.generations.len(), 2);
+    }
+
+    #[test]
+    fn retention_frame_read_failure_preserves_scan_window_and_position() {
+        use crate::FrameSource;
+        let offset = READ_CHUNK as u64 + 64;
+        let mut source = Source::new(vec![0x42; 2 * READ_CHUNK]);
+        source.fail_at = Some(offset);
+        let mut cursor = Cursor::new(&mut source).unwrap();
+        let mut prefix = [0; 16];
+        cursor.read_exact(&mut prefix).unwrap();
+        let mut frame = [0; FRAME_LEN];
+        let frames = crate::scan::ReaderFrames(std::cell::RefCell::new(&mut cursor));
+        assert_eq!(
+            frames
+                .read_frame(offset, &mut frame)
+                .unwrap_err()
+                .to_string(),
+            "injected partial window fill"
+        );
+        frames.read_frame(offset, &mut frame).unwrap();
+        assert_eq!(frame, [0x42; FRAME_LEN]);
+        frames.read_frame(32, &mut frame).unwrap();
+        assert_eq!(frame, [0x42; FRAME_LEN]);
+        assert_eq!(
+            frames
+                .read_frame((2 * READ_CHUNK - FRAME_LEN + 1) as u64, &mut frame)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(cursor.stream_position().unwrap(), 16);
+        cursor.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, [0x42; 16]);
+        assert_eq!(
+            cursor.source.reads,
+            [(0, READ_CHUNK), (offset, FRAME_LEN), (offset, FRAME_LEN)]
         );
     }
 
