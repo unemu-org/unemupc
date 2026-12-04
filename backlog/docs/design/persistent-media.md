@@ -647,8 +647,9 @@ holds as pending until their command ends.
   the header. Otherwise the read fails with a `FrameReadError` naming the
   offset. The session latches it as host operation `journal read` and returns
   a zero sector, as for a failed base read. Wrong bytes are never returned.
-- **Session writes win.** Sectors written in this session are held in memory
-  as before, and they replace a replayed entry of the same LBA. Records that
+- **Session writes win.** Sectors written in this session are held in a separate
+  in-memory map. Reads and ordered replacement walks consult that map first,
+  suppressing a replayed entry of the same LBA before reading its frame. Records that
   are not host journal files keep copies of replayed sectors, as before. These
   are front-end contract records, the test filesystems, and hosts other than
   Unix. A host that cannot open the descriptor also keeps copies; the mount
@@ -698,8 +699,17 @@ holds as pending until their command ends.
   the mounted descriptor path. All temporary writes precede replacement
   readback; both histories remain unchanged throughout comparison.
 - **Cost.** One 640-byte positional read and one SHA-256 frame check per guest
-  read of a replayed sector, against a memory copy before. The index costs one
-  map entry per replayed sector, about 40 to 50 bytes.
+  read of a replayed sector, against a memory copy before. The mounted replay
+  index is a sorted boxed slice of `(u64 LBA, u64 frame offset)` pairs, exactly
+  16 heap bytes per distinct replayed sector (24.8 MB for 1.55 million entries),
+  plus fixed overlay and descriptor state. Reads use binary search. Session
+  writes stay in a separate sparse map; ordered walks merge both sources with
+  session writes winning. Copy replay on other hosts keeps its existing map.
+  During replay a temporary `BTreeMap<u64, u64>` keeps the latest offset per LBA,
+  bounding repeated history by distinct sectors. Mount compacts it once; closed
+  retention scans merge it into the packed index at each generation boundary.
+  This reduces retained index heap, not necessarily peak replay heap: the
+  builder and packed output coexist briefly during compaction.
 
 A session is unchanged when no valid nonempty write batch reached its overlay
 since mount. Empty batches, out-of-range batches, invalid NVRAM batches and writes

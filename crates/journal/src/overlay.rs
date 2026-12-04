@@ -253,7 +253,8 @@ fn frame_error(offset: u64, message: impl std::fmt::Display) -> io::Error {
 /// back, checked, on each access. See persistent-media.md § Memory and hashing.
 pub struct SparseOverlay {
     parent: Rc<dyn SectorSource>,
-    sectors: BTreeMap<u64, Stored>,
+    sectors: BTreeMap<u64, Box<[u8; SECTOR_LEN]>>,
+    replayed: Box<[(u64, u64)]>,
     frames: Option<Rc<dyn FrameSource>>,
 }
 impl std::fmt::Debug for SparseOverlay {
@@ -261,6 +262,7 @@ impl std::fmt::Debug for SparseOverlay {
         f.debug_struct("SparseOverlay")
             .field("byte_len", &self.byte_len())
             .field("sectors", &self.sectors)
+            .field("replayed", &self.replayed)
             .finish()
     }
 }
@@ -273,6 +275,7 @@ impl SparseOverlay {
         Self {
             parent,
             sectors: BTreeMap::new(),
+            replayed: Box::default(),
             frames,
         }
     }
@@ -282,7 +285,7 @@ impl SparseOverlay {
     }
     /// Test only written sectors; an unchanged disk needs no full comparison pass.
     pub fn has_changes(&self) -> io::Result<bool> {
-        for (&lba, stored) in &self.sectors {
+        for (lba, stored) in self.entries(&self.replayed, ..) {
             if self.parent.read_sector(lba)? != *self.stored_bytes(lba, stored)? {
                 return Ok(true);
             }
@@ -291,16 +294,24 @@ impl SparseOverlay {
         Ok(false)
     }
     pub fn written_sectors(&self) -> usize {
-        self.sectors.len()
+        self.replayed.len()
+            + self
+                .sectors
+                .keys()
+                .filter(|&&lba| {
+                    self.replayed
+                        .binary_search_by_key(&lba, |&(key, _)| key)
+                        .is_err()
+                })
+                .count()
     }
     /// Every replacement in LBA order. Bytes held in memory are borrowed;
     /// replayed bytes are read back from their journal frame.
     pub fn replacements(
         &self,
     ) -> impl Iterator<Item = io::Result<(u64, Cow<'_, [u8; SECTOR_LEN]>)>> + '_ {
-        self.sectors
-            .iter()
-            .map(|(&lba, stored)| self.stored_bytes(lba, stored).map(|bytes| (lba, bytes)))
+        self.entries(&self.replayed, ..)
+            .map(|(lba, stored)| self.stored_bytes(lba, stored).map(|bytes| (lba, bytes)))
     }
     /// Only closed scans may use this view: every indexed frame was validated,
     /// and retention leaves both readers unchanged until comparison finishes.
@@ -310,12 +321,12 @@ impl SparseOverlay {
         &'a self,
         frames: &'a dyn FrameSource,
     ) -> impl Iterator<Item = io::Result<(u64, Cow<'a, [u8; SECTOR_LEN]>)>> + 'a {
-        self.sectors.iter().map(move |(&lba, stored)| {
+        self.entries(&self.replayed, ..).map(move |(lba, stored)| {
             let bytes = match stored {
-                Stored::Bytes(bytes) => Cow::Borrowed(&**bytes),
-                Stored::Frame(offset) => {
+                Entry::Bytes(bytes) => Cow::Borrowed(bytes),
+                Entry::Frame(offset) => {
                     let mut raw = [0; FRAME_LEN];
-                    frames.read_frame(*offset, &mut raw)?;
+                    frames.read_frame(offset, &mut raw)?;
                     Cow::Owned(crate::codec::validated_sector_payload(&raw))
                 }
             };
@@ -323,16 +334,44 @@ impl SparseOverlay {
         })
     }
     pub fn replace(&mut self, lba: u64, bytes: Box<[u8; SECTOR_LEN]>) {
-        self.sectors.insert(lba, Stored::Bytes(bytes));
+        self.sectors.insert(lba, bytes);
     }
-    pub(crate) fn replace_stored(&mut self, lba: u64, stored: Stored) {
-        self.sectors.insert(lba, stored);
+    /// Compact only at replay boundaries, never on a session write. The builder
+    /// bounds repeated writes by distinct LBAs; the mounted index has no node or
+    /// enum overhead, and closed scans can merge the next generation linearly.
+    pub(crate) fn merge_replayed(&mut self, updates: BTreeMap<u64, u64>) {
+        if updates.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.replayed).into_vec();
+        let mut compact = Vec::with_capacity(old.len() + updates.len());
+        compact.extend(merge(old.into_iter(), updates.into_iter()));
+        self.replayed = compact.into_boxed_slice();
+    }
+
+    fn entries<'a>(
+        &'a self,
+        replayed: &'a [(u64, u64)],
+        range: impl std::ops::RangeBounds<u64>,
+    ) -> impl Iterator<Item = (u64, Entry<'a>)> + 'a {
+        merge(
+            replayed
+                .iter()
+                .map(|&(lba, offset)| (lba, Entry::Frame(offset))),
+            self.sectors
+                .range(range)
+                .map(|(&lba, bytes)| (lba, Entry::Bytes(bytes))),
+        )
     }
     /// Structural equality of two overlays held in memory. Frame offsets of
     /// two journals say nothing about equal bytes, so an overlay that keeps
     /// frames never compares equal here; callers then compare bytes.
     pub fn same_replacements(&self, other: &Self) -> bool {
-        self.frames.is_none() && other.frames.is_none() && self.sectors == other.sectors
+        self.frames.is_none()
+            && other.frames.is_none()
+            && self.replayed.is_empty()
+            && other.replayed.is_empty()
+            && self.sectors == other.sectors
     }
     /// The session that owned the journal released it: from now on the frame
     /// source refuses a journal file that changed. See [`FrameSource::seal`].
@@ -355,11 +394,11 @@ impl SparseOverlay {
     fn stored_bytes<'a>(
         &'a self,
         lba: u64,
-        stored: &'a Stored,
+        stored: Entry<'a>,
     ) -> io::Result<Cow<'a, [u8; SECTOR_LEN]>> {
         match stored {
-            Stored::Bytes(bytes) => Ok(Cow::Borrowed(&**bytes)),
-            Stored::Frame(offset) => self.frame_bytes(lba, *offset).map(Cow::Owned),
+            Entry::Bytes(bytes) => Ok(Cow::Borrowed(bytes)),
+            Entry::Frame(offset) => self.frame_bytes(lba, offset).map(Cow::Owned),
         }
     }
 
@@ -404,7 +443,9 @@ impl SectorSource for SparseOverlay {
     fn read_range(&self, first_lba: u64, bytes: &mut [u8]) -> io::Result<()> {
         self.parent.read_range(first_lba, bytes)?;
         let end = first_lba + bytes.len().div_ceil(SECTOR_LEN) as u64;
-        for (&lba, stored) in self.sectors.range(first_lba..end) {
+        let first = self.replayed.partition_point(|&(lba, _)| lba < first_lba);
+        let last = self.replayed.partition_point(|&(lba, _)| lba < end);
+        for (lba, stored) in self.entries(&self.replayed[first..last], first_lba..end) {
             let sector = self.stored_bytes(lba, stored)?;
             let start = (lba - first_lba) as usize * SECTOR_LEN;
             let count = (bytes.len() - start).min(SECTOR_LEN);
@@ -415,10 +456,38 @@ impl SectorSource for SparseOverlay {
     fn read_sector(&self, lba: u64) -> io::Result<[u8; SECTOR_LEN]> {
         self.check_unchanged()?;
         match self.sectors.get(&lba) {
-            Some(stored) => self.stored_bytes(lba, stored).map(|bytes| *bytes),
-            None => self.parent.read_sector(lba),
+            Some(bytes) => Ok(**bytes),
+            None => match self.replayed.binary_search_by_key(&lba, |&(key, _)| key) {
+                Ok(index) => self.frame_bytes(lba, self.replayed[index].1),
+                Err(_) => self.parent.read_sector(lba),
+            },
         }
     }
+}
+
+/// Borrow copied sectors without adding an enum tag to every map value.
+enum Entry<'a> {
+    Bytes(&'a [u8; SECTOR_LEN]),
+    Frame(u64),
+}
+
+/// Merge ordered unique keys, suppressing the older entry before reading it.
+/// A session write must remain readable even if its shadowed frame is damaged.
+fn merge<T>(
+    older: impl Iterator<Item = (u64, T)>,
+    newer: impl Iterator<Item = (u64, T)>,
+) -> impl Iterator<Item = (u64, T)> {
+    let mut older = older.peekable();
+    let mut newer = newer.peekable();
+    std::iter::from_fn(move || match (older.peek(), newer.peek()) {
+        (Some((a, _)), Some((b, _))) if a < b => older.next(),
+        (Some((a, _)), Some((b, _))) if a == b => {
+            older.next();
+            newer.next()
+        }
+        (_, Some(_)) => newer.next(),
+        _ => older.next(),
+    })
 }
 
 #[cfg(test)]
@@ -631,6 +700,100 @@ mod frame_tests {
         frames.0.borrow_mut().truncate(HEADER_LEN);
         let error = frame_error_of(kept.read_sector(3));
         assert_eq!(error.offset, (HEADER_LEN + 2 * FRAME_LEN) as u64);
+    }
+
+    #[test]
+    fn session_writes_shadow_frames_in_every_ordered_view() {
+        let (base, bytes) = journal();
+        let frames = Rc::new(MemoryFrames(RefCell::new(bytes.clone())));
+        let mut kept = replay(&base, &bytes, Some(frames.clone()));
+        assert_eq!(kept.replayed.len(), 3);
+        assert!(kept.sectors.is_empty());
+        assert_eq!(std::mem::size_of_val(&*kept.replayed), 3 * 16);
+        for lba in [7, 2, 0, 3, 1, 2] {
+            kept.replace(lba, Box::new([lba as u8 + 0x50; SECTOR_LEN]));
+        }
+        frames.0.borrow_mut().clear();
+        assert_eq!(kept.written_sectors(), 5);
+        let expected: Vec<_> = [0, 1, 2, 3, 7]
+            .into_iter()
+            .map(|lba| (lba, Cow::Owned([lba as u8 + 0x50; SECTOR_LEN])))
+            .collect();
+        assert_eq!(
+            kept.replacements().collect::<io::Result<Vec<_>>>().unwrap(),
+            expected
+        );
+        assert_eq!(
+            kept.replacements_from(frames.as_ref())
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap(),
+            expected
+        );
+        let mut range = vec![0; 7 * SECTOR_LEN + 13];
+        kept.read_range(0, &mut range).unwrap();
+        let mut middle = [0; SECTOR_LEN + 13];
+        kept.read_range(2, &mut middle).unwrap();
+        assert_eq!(&middle[..SECTOR_LEN], &[0x52; SECTOR_LEN]);
+        assert_eq!(&middle[SECTOR_LEN..], &[0x53; 13]);
+        for lba in 0..SECTORS {
+            let expected = if [0, 1, 2, 3, 7].contains(&lba) {
+                [lba as u8 + 0x50; SECTOR_LEN]
+            } else {
+                [0; SECTOR_LEN]
+            };
+            assert_eq!(kept.read_sector(lba).unwrap(), expected);
+            let start = lba as usize * SECTOR_LEN;
+            let count = (range.len() - start).min(SECTOR_LEN);
+            assert_eq!(&range[start..start + count], &expected[..count]);
+        }
+        assert!(kept.has_changes().unwrap());
+    }
+
+    #[test]
+    fn replay_boundaries_merge_sorted_unique_offsets_with_newer_frames_winning() {
+        let mut kept = SparseOverlay::new(Rc::new(VerifiedBase::zero(4096).unwrap()));
+        kept.merge_replayed([(5, 50), (1, 10), (3, 30)].into());
+        kept.merge_replayed([(3, 300), (0, 0), (7, 70)].into());
+        assert_eq!(
+            &*kept.replayed,
+            &[(0, 0), (1, 10), (3, 300), (5, 50), (7, 70)]
+        );
+        assert_eq!(std::mem::size_of_val(&*kept.replayed), 5 * 16);
+        assert!(kept.sectors.is_empty());
+    }
+
+    #[test]
+    #[ignore = "synthetic lookup timing; requires UNEMUPC_JOURNAL_MEASURE=1"]
+    fn journal_replay_lookup_measurement() {
+        if std::env::var("UNEMUPC_JOURNAL_MEASURE").as_deref() != Ok("1") {
+            return;
+        }
+        let count = 1_550_000u64;
+        let old: BTreeMap<_, _> = (0..count)
+            .map(|lba| (lba * 2, Stored::Frame(lba * FRAME_LEN as u64)))
+            .collect();
+        let compact: Box<[_]> = (0..count)
+            .map(|lba| (lba * 2, lba * FRAME_LEN as u64))
+            .collect();
+        let reads = 1_000_000u64;
+        let start = std::time::Instant::now();
+        for index in 0..reads {
+            let lba = std::hint::black_box((index * 104_729) % (count * 2));
+            std::hint::black_box(old.get(&lba));
+        }
+        let old_ns = start.elapsed().as_nanos() as f64 / reads as f64;
+        let start = std::time::Instant::now();
+        for index in 0..reads {
+            let lba = std::hint::black_box((index * 104_729) % (count * 2));
+            std::hint::black_box(
+                compact
+                    .binary_search_by_key(&lba, |&(key, _)| key)
+                    .ok()
+                    .map(|index| compact[index].1),
+            );
+        }
+        let compact_ns = start.elapsed().as_nanos() as f64 / reads as f64;
+        eprintln!("replay lookup: entries={count} reads={reads} half_hits=true btree_ns={old_ns:.1} compact_ns={compact_ns:.1} compact_heap={}", std::mem::size_of_val(&*compact));
     }
 
     #[test]

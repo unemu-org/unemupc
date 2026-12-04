@@ -386,7 +386,7 @@ fn classify_failure<E>(
     Ok(())
 }
 
-fn finish(state: State, mut report: VerificationReport) -> SparseScan {
+fn finish(mut state: State, mut report: VerificationReport) -> SparseScan {
     if state.commands != 0 {
         report.unsealed_tip = Some(Tip {
             generation: state.generation,
@@ -397,6 +397,7 @@ fn finish(state: State, mut report: VerificationReport) -> SparseScan {
     let overlay = if !state.retain_image || matches!(report.status, Status::Refused(_)) {
         None
     } else {
+        state.compact_replayed();
         Some(state.image)
     };
     SparseScan { report, overlay }
@@ -408,6 +409,7 @@ struct State {
     base: VerifiedBase,
     image: SparseOverlay,
     pending: BTreeMap<u64, Stored>,
+    replayed: BTreeMap<u64, u64>,
     sequence: u64,
     generation: u64,
     commands: u64,
@@ -432,6 +434,7 @@ impl State {
             // keep checking its original parent after the scan ends.
             image: SparseOverlay::with_frames(Rc::new(base.clone()), frames),
             pending: BTreeMap::new(),
+            replayed: BTreeMap::new(),
             sequence: 1,
             generation: if header.anchor_generation == 0 {
                 1
@@ -443,6 +446,11 @@ impl State {
             anchor_pending: header.anchor_generation != 0,
             anchor_command_ended: false,
         }
+    }
+
+    fn compact_replayed(&mut self) {
+        self.image
+            .merge_replayed(std::mem::take(&mut self.replayed));
     }
 
     fn accept(
@@ -539,7 +547,12 @@ impl State {
                     .ok_or(Error::IntegerExhausted)?;
                 for (lba, stored) in std::mem::take(&mut self.pending) {
                     if self.retain_image {
-                        self.image.replace_stored(lba, stored);
+                        match stored {
+                            Stored::Bytes(bytes) => self.image.replace(lba, bytes),
+                            Stored::Frame(offset) => {
+                                self.replayed.insert(lba, offset);
+                            }
+                        }
                     }
                 }
                 self.commands = commands;
@@ -655,6 +668,7 @@ impl ClosedScan {
                 .map_err(io::Error::other)?;
             visit(frame)?;
             if closed {
+                self.state.compact_replayed();
                 return Ok(true);
             }
         }
