@@ -627,7 +627,17 @@ build, `seavgabios-1.17.0-unemu4-bochs`), installs the VMDisp9x VESA display
 driver and brings the desktop up at 640x480 in 16-bit colour, then, after a
 restart, at 800x600 in 32-bit colour. It needs the stage-4 variables plus
 `UNEMUPC_USER_VMDISP9X_DIR`, the directory of the driver's unpacked 2D
-package (MIT; VMDisp9x 1.2025.0.119b was used). Without that variable the
+package (MIT). The package used is upstream's VMDisp9x `v1.2025.0.119` 2D
+package (release `1.2025.0.119b`) with one file replaced: `vesamini.vxd`
+(upstream SHA-256
+`3a8fec2ad24e2c9b6c0a44e3d616a227d6b974d407d4ee16d33d88c3ca9d803a`) by the
+build from the unemu fork, <https://github.com/unemu-org/vmdisp9x> commit
+`93ffa04`: 26,403 bytes, SHA-256
+`76d7bef32d526c2e1ff47aea3be44d6fad457672a4c35b6bd3d477aab8b418b4`. The
+fork's `unemu/BUILD.md` pins the toolchain (Open Watcom v2 from nixpkgs)
+and `unemu/build.sh` rebuilds that file byte for byte and checks its hash;
+see the DOS-window finding below for what the fork changes. Every other file
+of the package is upstream's. Without that variable the
 test skips. It starts from a copy of the first retained directory it is
 given: `UNEMUPC_USER_WIN95_STAGE4_DIR` (stage 4's result); else
 `UNEMUPC_USER_WIN95_STAGE3_DIR`, after which it runs stage 4; else
@@ -842,10 +852,11 @@ mode byte (0449h) reads 03h, but the bytes at 04B9h–04BDh, where
 SeaVGABIOS keeps the mode it last set and from which it finds the current
 mode (`get_current_mode`), hold the desktop's VBE mode 111h with the linear
 framebuffer flag, the same in the session as on the desktop: Windows keeps
-the standard video fields per virtual machine, not these. The VESA driver's
-mini-VDD drops the session's INT 10h mode sets (VMDisp9x readme, "DOS in
-window"; registry value `DosWindowSetMode` 0 by default), so the BIOS never
-switches. Each INT 10h AH=0Eh teletype call from the session is then
+the standard video fields per virtual machine, not these. Upstream's VESA
+driver, the one measured here, drops the session's INT 10h mode sets
+(VMDisp9x readme, "DOS in window"; registry value `DosWindowSetMode` 0 by
+default), so the BIOS never switches; the fork's driver now lets them
+through on this card (see the DOS-window finding below). Each INT 10h AH=0Eh teletype call from the session is then
 followed by many INT 15h AH=87h block moves, SeaVGABIOS's way of writing a
 direct-colour framebuffer from real mode, which Windows performs on
 physical memory: the characters land in the card's framebuffer at
@@ -871,6 +882,52 @@ the `v1.17.0-unemu3` ROMs the stage now fails, as it should: after
 `dir c:\windows` 255,310 pixels above the taskbar differ from the desktop,
 the window never counts as closed, and the step stops at its deadline
 (**MEASURED**, interpreter).
+
+**Graphics programs started in a DOS window (driver), fixed in the
+fork.** Upstream's VESA build drops INT 10h AH=00h and AX=4F02h from DOS
+virtual machines while the desktop is in a VESA mode (`DosWindowSetMode` 0
+by default), so a DOS graphics program started in a window kept running
+unseen on the desktop. Setting `DosWindowSetMode` to 1 let the mode set
+through and Windows' VDD switched the window to full screen, but the
+VESA build did not trap ports 1CEh/1CFh: SeaVGABIOS's mode set for a
+standard mode writes DISPI ENABLE=0, which then reached the card from the
+window's virtual machine and left the desktop garbled while the window was
+open (**MEASURED** with an earlier local probe, not kept). The fork's `vesamini.vxd` reads the DISPI ID register at init. When it
+answers B0C0h–B0C5h, it installs the same 1CEh/1CFh handlers as upstream's
+QEMU build (while Windows owns the screen, a DISPI access from any other
+virtual machine is dropped; a full-screen one keeps physical access),
+registers the mini-VDD callbacks that switch those traps on and off, and,
+once both handlers are installed, makes `DosWindowSetMode` default to 1. A
+registry value still overrides that default, and other cards keep the
+upstream behaviour.
+
+**MEASURED** with a local probe that is not kept, x86jit `a0a8aae4`, on a
+copy of an installed Windows 95 OSR2 system on a 486DX2-66 class machine
+with the Bochs VBE card (desktop 800x600 at 8 bits per pixel) and the fork's
+`vesamini.vxd` (`76d7bef3…`), JIT: with MS-DOS Prompt open in a window and
+idle, DISPI stays enabled in the desktop mode and the desktop is intact. A
+project-made program that sets mode 13h through INT 10h, draws 16 colour
+bands and waits for a key, started in the window, makes Windows switch to
+full screen by itself and shows all 16 bands with DISPI disabled; after the
+key it sets mode 3 and Windows returns to the window by itself, with DISPI
+enabled and the desktop intact. Alt+Enter to full screen and back leaves
+the desktop intact with DISPI enabled, and Alt+Enter before starting the
+program works too. The interpreter gave the same results, and Quake 1.06
+shareware (`-nosound -nocdaudio`) started in the window played full screen
+and returned to the window when it quit (both on the fork's first build of
+the fix, `4605d280…`, which lacked the trap callbacks and the
+install-failure check). With upstream's `vesamini.vxd` on the same disk, the
+program's mode set is dropped and the frame stays on the desktop.
+
+With the fork's `vesamini.vxd` (`76d7bef3…`) in the package, this stage
+passes on both engines with identical milestones (**MEASURED**, x86jit
+`a0a8aae4`, release profile, resumed from a retained stage-4 directory):
+settled desktops at 807,326,070 and 1,410,347,069 retired, and after `exit`
+the desktop differs in 25 pixels, none above the taskbar. The MS-DOS Prompt
+text output costs more than with upstream's file in the same setup: the
+`dir c:\windows` step retired 172,014,316 instructions (853,209,656 to
+1,025,223,972) against 57,231,640 (849,674,362 to 906,906,002). The cause
+is not measured.
 
 **The exit stall has another cause.** **MEASURED**: with the serial console
 off, both exits still stall. During the stall, the only interrupt
