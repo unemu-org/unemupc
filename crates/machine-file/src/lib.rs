@@ -125,9 +125,11 @@ impl LoadedMachine {
     /// Check hardware and inspect journals without creating, recovering or closing them.
     /// Existing stable locks use the offline inspector's shared-lock path. With
     /// no lock entry, the same scanner runs without a lock and reports that fact.
-    /// Guest drives assemble as volatile; no guest instruction is executed.
+    /// Journal hard disks assemble as read-only sector sources; floppies keep
+    /// their in-memory snapshots. No guest instruction is executed.
     pub fn check(&self) -> Result<Vec<String>, LowerError> {
         let mut config = self.config.clone();
+        let mut bases = self.bases.clone();
         let mut notes = Vec::new();
         for (index, drive) in config.drives.iter_mut().enumerate() {
             if let Some(list) = &mut drive.media {
@@ -138,12 +140,13 @@ impl LoadedMachine {
                                 .diagnostics
                                 .drive_error(index, "internal error: journal base is not a file"));
                         };
-                        let message = inspect_journal(base, path, drive.kind.image_bytes())
-                            .map_err(|message| self.diagnostics.drive_error(index, message))?;
+                        let message =
+                            inspect_journal(base, &mut bases, path, drive.kind.image_bytes())
+                                .map_err(|message| self.diagnostics.drive_error(index, message))?;
                         if let Some(message) = message {
                             notes.push(self.diagnostics.drive_error(index, message).to_string());
                         }
-                        medium.write = assembly::WriteMode::Volatile;
+                        medium.write = assembly::WriteMode::ReadOnly;
                     }
                 }
             }
@@ -153,12 +156,12 @@ impl LoadedMachine {
                         .diagnostics
                         .drive_error(index, "internal error: journal base is not a file"));
                 };
-                let message = inspect_journal(base, path, drive.kind.image_bytes())
+                let message = inspect_journal(base, &mut bases, path, drive.kind.image_bytes())
                     .map_err(|message| self.diagnostics.drive_error(index, message))?;
                 if let Some(message) = message {
                     notes.push(self.diagnostics.drive_error(index, message).to_string());
                 }
-                drive.write = assembly::WriteMode::Volatile;
+                drive.write = assembly::WriteMode::ReadOnly;
             }
         }
         for device in &mut config.devices {
@@ -174,14 +177,14 @@ impl LoadedMachine {
             else {
                 continue;
             };
-            use sha2::{Digest, Sha256};
+            use sha2::Sha256;
             let error = |message| {
                 self.diagnostics
                     .nvram_error("board.rtc.nvram.image", message)
             };
-            let bytes = std::fs::read(image)
+            let base = journal_files::VerifiedBase::open(image)
                 .map_err(|e| error(format!("image {}: {e}", image.display())))?;
-            let actual: [u8; 32] = Sha256::digest(&bytes).into();
+            let actual = base.identity().base_digest;
             if &actual != expected_sha256 {
                 return Err(error(format!(
                     "image sha256 mismatch: expected {:x}, actual {:x}",
@@ -189,7 +192,8 @@ impl LoadedMachine {
                     sha2::digest::Output::<Sha256>::from(actual)
                 )));
             }
-            let message = inspect_journal(image, journal, 64).map_err(|message| {
+            bases.insert(image.clone(), base);
+            let message = inspect_journal(image, &mut bases, journal, 64).map_err(|message| {
                 self.diagnostics
                     .nvram_error("board.rtc.nvram.journal", message)
             })?;
@@ -207,7 +211,7 @@ impl LoadedMachine {
             &config,
             &assembly::ObservationPolicy::default(),
             self.options,
-            std::rc::Rc::new(FileMount::new()),
+            std::rc::Rc::new(FileMount::with_verified_bases(bases)),
             self.jit_backend,
         )
         .map_err(|error| self.diagnostics.map(error))?;
@@ -629,11 +633,23 @@ impl PreparedMachineFile {
 
 fn inspect_journal(
     base: &Path,
+    bases: &mut std::collections::BTreeMap<PathBuf, journal_files::VerifiedBase>,
     path: &Path,
     geometry_length: u64,
 ) -> Result<Option<String>, String> {
-    use journal_files::offline::{Access, JournalTool, ToolError};
+    use journal_files::offline::{JournalTool, ToolError};
     journal_files::check_journal_path(path).map_err(|error| error.message)?;
+    use journal_files::SectorSource;
+    let verified = match bases.entry(base.to_path_buf()) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => entry.insert(
+            journal_files::VerifiedBase::open(base)
+                .map_err(|error| format!("base {}: {error}", base.display()))?,
+        ),
+    };
+    verified
+        .check_unchanged()
+        .map_err(|error| format!("base {}: {error}", base.display()))?;
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Some("note: journal will be created".into()))
@@ -653,15 +669,13 @@ fn inspect_journal(
     let report = if no_lock {
         // The offline tool may create a missing stable lock. A check cannot do
         // that, so inspect this snapshot with its scanner and disclose no lock.
-        let base_bytes =
-            std::fs::read(base).map_err(|error| format!("base {}: {error}", base.display()))?;
         let mut file = std::fs::File::open(&canonical)
             .map_err(|error| format!("journal {}: {error}", path.display()))?;
-        journal_files::scan_reader(&mut file, &base_bytes, geometry_length)
+        journal_files::scan_overlay_reader(&mut file, verified, geometry_length)
             .map_err(|error| format!("journal {}: {error}", path.display()))?
             .report
     } else {
-        let mut tool = match JournalTool::open(base, path, Access::Inspect) {
+        let mut tool = match JournalTool::inspect_verified(base, verified, path) {
             Ok(tool) => tool,
             Err(ToolError::PathIo { source, .. })
                 if source.kind() == std::io::ErrorKind::WouldBlock =>

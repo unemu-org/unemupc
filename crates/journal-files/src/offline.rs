@@ -81,20 +81,42 @@ impl JournalTool {
         Self::open_with(&mut HostIo, base, journal, access)
     }
 
+    /// Inspect using the descriptor already verified by the machine loader.
+    /// Reusing its digest keeps inspection bound to the same immutable base.
+    pub fn inspect_verified(
+        base_path: &Path,
+        base: &VerifiedBase,
+        journal: &Path,
+    ) -> Result<Self, ToolError> {
+        Self::open_with_base(&mut HostIo, base_path, journal, Access::Inspect, Some(base))
+    }
+
     fn open_with(
         io: &mut impl ToolIo,
         base: &Path,
         journal: &Path,
         access: Access,
     ) -> Result<Self, ToolError> {
+        Self::open_with_base(io, base, journal, access, None)
+    }
+
+    fn open_with_base(
+        io: &mut impl ToolIo,
+        base: &Path,
+        journal: &Path,
+        access: Access,
+        verified: Option<&VerifiedBase>,
+    ) -> Result<Self, ToolError> {
         refuse_reserved_path("base", base)?;
         crate::check_journal_path(journal).map_err(|error| ToolError::Config(error.message))?;
         refuse_reserved_path("journal", journal)?;
         let journal_error = |error| path_error("journal", journal, error);
         refuse_creation_temp_name(journal).map_err(journal_error)?;
-        let base_file = io
-            .open_input(base, false)
-            .map_err(|e| path_error("base", base, e))?;
+        let base_file = match verified {
+            Some(verified) => verified.try_clone_verified_file(),
+            None => io.open_input(base, false),
+        }
+        .map_err(|e| path_error("base", base, e))?;
         // Check both inputs before creating lock metadata, but reopen the journal
         // under the lock so a cooperating retention replacement is respected.
         drop(io.open_input(journal, false).map_err(journal_error)?);
@@ -119,7 +141,15 @@ impl JournalTool {
         let base_metadata = base_file
             .metadata()
             .map_err(|e| path_error("base", base, e))?;
-        let base = VerifiedBase::from_file(base_file).map_err(|e| path_error("base", base, e))?;
+        let base = match verified {
+            Some(verified) => {
+                verified
+                    .check_unchanged()
+                    .map_err(|e| path_error("base", base, e))?;
+                verified.clone()
+            }
+            None => VerifiedBase::from_file(base_file).map_err(|e| path_error("base", base, e))?,
+        };
         Ok(Self {
             path,
             base,

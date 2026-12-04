@@ -1208,3 +1208,36 @@ fn nvram_machine_check_never_creates_or_repairs_journals() {
     assert!(!lock.exists());
     assert_eq!(std::fs::read(&journal).unwrap(), before);
 }
+
+#[test]
+fn check_changed_base_with_missing_journal_keeps_drive_origin() {
+    let temp = Temp::new();
+    temp.write("base.img", vec![0; 512]);
+    let path = temp.write("machine.toml", "schema=1\n[board]\nmodel='ibm-5170'\n[firmware.bios]\nimage='bios.bin'\nprovides=['fixed-disk']\n[[card]]\nkind='ide'\n[[card.drives]]\nchannel='master'\ngeometry={cylinders=1,heads=1,sectors=1}\nimage='base.img'\nwrite='journal'\njournal='disk.upfj'\n");
+    let loaded = machine_file::load_for_assembly(
+        &path,
+        AssemblyOptions {
+            allow_unlisted_firmware: true,
+        },
+    )
+    .unwrap();
+    temp.write("base.img", vec![1; 512]);
+    std::fs::File::options()
+        .write(true)
+        .open(temp.0.join("base.img"))
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(std::time::UNIX_EPOCH))
+        .unwrap();
+    let error = loaded.check().unwrap_err();
+    let (_, origins) = machine_file::resolve(&path).unwrap();
+    assert_eq!(&error.origin, origins.get("card[0].drives[0]"));
+    assert_eq!(error.field, "card[ide].drives[channel=master]");
+    assert!(
+        error
+            .message
+            .contains("base file changed after verification"),
+        "{error}"
+    );
+    assert!(!temp.0.join("disk.upfj").exists());
+    assert!(!temp.0.join("disk.upfj.lock").exists());
+}

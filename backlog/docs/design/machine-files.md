@@ -1859,8 +1859,9 @@ pin with it. A mismatch retains the existing SHA-256 diagnostic. The same open
 read-only descriptor supplies mounted sectors, with length/mtime/ctime checks
 before and after reads. An explicitly selected index that aliases the base
 bypasses persistence, so cache replacement cannot overwrite that base. Journal
-writes stay separate; offline inspection and commit tools continue to hash
-their bases in full.
+writes stay separate; standalone offline inspection and commit commands continue
+to hash their bases in full. Machine checks reuse the loader's verified descriptor
+and digest, with the same metadata guards as assembly.
 
 Filesystem eligibility uses `fstatfs` on the open descriptor, avoiding path
 replacement races. The conservative allowlist is APFS/HFS/UFS on macOS and
@@ -1935,7 +1936,14 @@ Frontends:
   warning; interior damage or wrong base binding is invalid at the drive origin.
   Busy journals are valid with a not-inspected warning. Existing locks use offline
   shared inspection; a missing lock uses the same read-only scanner without
-  creating a lock and reports that fact. Journal drives assemble as volatile.
+  creating a lock and reports that fact. Inspection and hardware assembly reuse
+  lowering's verified disk descriptors and digests, with metadata guards, geometry
+  and pin checks. Journal hard disks assemble as read-only sector sources;
+  neither step copies their bases or rehashes them. Checks use small in-memory
+  floppy snapshots. Normal read-only floppies also retain snapshots, including
+  parked catalogue entries. Retained bases are checked for changes even when a journal is absent;
+  failures keep the drive origin. All journal binding, integrity, hardware and
+  firmware catalogue checks remain mandatory.
   It exits 0 for a valid file,
   1 for an invalid one, 2 for usage errors. `unemu run --machine FILE
   [--max-steps N] [--idle-limit N] [--print CARD]` maps its flags onto

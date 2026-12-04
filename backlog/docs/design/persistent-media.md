@@ -567,8 +567,9 @@ For a file-backed journal drive, mounting performs exactly one SHA-256 pass over
 all base bytes with a 64 KiB buffer. The verified length/digest are reused for
 header creation, header binding, replay, retention and prefix verification;
 maintenance never hashes the original base again. A configured digest still
-must match: large images never bypass integrity checks. An offline tool open
-performs its own single verification pass. Export separately hashes its outgoing
+must match: large images never bypass integrity checks. A standalone offline
+tool open performs its own single verification pass; machine checks pass the
+loader's verified descriptor to inspection instead. Export separately hashes its outgoing
 stream and rereads the temporary in bounded chunks to verify length and SHA-256
 before synchronization and atomic no-clobber publication.
 
@@ -970,7 +971,30 @@ note. Recoverable tails and unsealed tips are valid with a warning that the next
 mount will recover them. Interior damage or a wrong base binding is invalid,
 with the drive's machine-file origin. A journal in use is valid with a warning
 that inspection was skipped. Hardware/catalogue validation then assembles the
-journal drives as volatile, without replaying or mounting journal sessions.
+journal hard disks as read-only sector sources, without replaying or mounting
+journal sessions. Inspection and hard-disk assembly share the descriptors and
+full-base SHA-256 identities retained by lowering (or its eligible verified-digest
+cache). The scanner still checks the header's base binding and every frame/grammar
+invariant; assembly still checks geometry, configured pins, hardware and firmware
+catalogues. Neither path materializes a hard-disk base or hashes it again.
+Checks use small in-memory snapshots for floppies. Normal read-only floppies
+also retain snapshots, including parked catalogue entries, so their contents
+remain independent of later backing-file edits, truncation or read errors. Inactive journaled floppy catalogue
+entries are inspected too. Descriptor metadata guards the immutable base before
+and after scanning and again during hard-disk assembly, as on launch. The base
+is checked even when the journal is absent, so changes retain a drive-positioned
+diagnostic. This uses the same immutable-base and cache trust assumptions
+described in § Memory and hashing; it does not introduce a weaker large-disk
+identity policy.
+
+The opt-in `journal_check_measurement` test in
+`crates/machine-file/tests/sparse_check.rs` measures lowering plus check on a
+7,999,488,000-byte sparse base with a 1,024,001,408-byte journal, both with and
+without an existing stable lock. Set `UNEMUPC_JOURNAL_MEASURE=1` and run that
+ignored test with `--nocapture`. It reports wall time, streamed hash-pass count
+and peak additional live heap bytes; the counting allocator measures application
+allocations, not filesystem cache or process RSS. Ordinary golden runs skip the
+large fixture unless explicitly enabled.
 
 There is no new frontend flag or serialized journal configuration in this step.
 The existing presets and goldens remain volatile; journal selection is explicit
