@@ -53,7 +53,9 @@
 //! explicit emulator policy, then restores the board gate.
 //! See `backlog/docs/design/machine-files.md` §Generic 386 ISA board.
 
-#![forbid(unsafe_code)]
+// Test-only backend probes must uphold the core's unsafe backend contract.
+#![cfg_attr(not(test), forbid(unsafe_code))]
+#![deny(unsafe_code)]
 
 pub mod debug;
 pub mod delivery;

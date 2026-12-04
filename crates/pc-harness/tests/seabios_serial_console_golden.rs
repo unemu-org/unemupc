@@ -25,7 +25,7 @@ fn seabios_serial_console_off_reaches_freedos_prompt_without_int10_hook() {
         }
     }
     assert!(
-        include_str!("../../../Cargo.lock").contains("#a0a8aae44f9aafed6231a7a5f9c552a08c54025a")
+        include_str!("../../../Cargo.lock").contains("#c0323229cc9fda1ccc626da5cf654cffdb296ebc")
     );
     let directory = machine_file::test_support::TempDir::new("seabios-serial-console");
     let vendor = format!("{}/", fixtures::root().join("vendor").display());

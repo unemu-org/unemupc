@@ -168,7 +168,7 @@ impl X86JitCpu {
     pub fn memory_backing_stats(&self) -> MemoryBackingStats {
         let stats = self.vm.memory_stats();
         MemoryBackingStats {
-            sparse: self.vm.mem.is_sparse(),
+            sparse: self.vm.memory().is_sparse(),
             reserved_bytes: stats.guest_ram_reserved,
             committed_bytes: stats.guest_ram_committed,
         }
@@ -195,7 +195,7 @@ impl X86JitCpu {
     /// The engine this CPU runs on, read from the core's backend rather than
     /// from the configuration, so a report names what actually executes.
     pub fn engine(&self) -> CpuEngine {
-        if self.vm.backend.compiles_machine() {
+        if self.vm.backend().compiles_machine() {
             CpuEngine::Jit
         } else {
             CpuEngine::Interpreter
@@ -1721,7 +1721,7 @@ mod tests {
         });
         cpu.run_steps(1, StepRunOptions::default()).unwrap();
         assert_eq!(cpu.reg(CpuReg::Rip), 0x2001);
-        assert!(cpu.vm.mem.is_code_page(2));
+        assert!(cpu.vm.memory().is_code_page(2));
         cpu
     }
 
@@ -1751,7 +1751,7 @@ mod tests {
         let before = cpu.retired();
         cpu.write_mem(0x5008, &pte).unwrap();
         assert!(
-            !cpu.vm.mem.is_code_page(2),
+            !cpu.vm.memory().is_code_page(2),
             "host restore must release stale fetch proofs"
         );
         assert_eq!(cpu.retired(), before);
@@ -1765,7 +1765,7 @@ mod tests {
         let mut cpu = paged_guest();
         let ip = cpu.reg(CpuReg::Rip);
         cpu.set_reg(CpuReg::Rip, ip);
-        assert!(!cpu.vm.mem.is_code_page(2));
+        assert!(!cpu.vm.memory().is_code_page(2));
         assert_eq!(cpu.reg(CpuReg::Rip), ip);
     }
 
@@ -1788,7 +1788,7 @@ mod tests {
         let mut cpu = paged_operand_guest();
         cpu.write_mem(0x5018, &0x7003u32.to_le_bytes()).unwrap();
         assert!(
-            !cpu.vm.mem.is_code_page(2),
+            !cpu.vm.memory().is_code_page(2),
             "host remap must discard fetch proofs"
         );
         cpu.run_steps(1, StepRunOptions::default()).unwrap();
@@ -1807,7 +1807,7 @@ mod tests {
         cpu.read_mem(0x5018, &mut pte).unwrap();
         cpu.write_mem(0x5018, &pte).unwrap();
         assert!(
-            !cpu.vm.mem.is_code_page(2),
+            !cpu.vm.memory().is_code_page(2),
             "equal-byte restore must discard fetch proofs"
         );
         cpu.run_steps(1, StepRunOptions::default()).unwrap();
@@ -1824,7 +1824,7 @@ mod tests {
             .unwrap();
         cpu.set_reg(CpuReg::Rip, cpu.reg(CpuReg::Rip));
         assert!(
-            !cpu.vm.mem.is_code_page(2),
+            !cpu.vm.memory().is_code_page(2),
             "equal-register restore must discard fetch proofs"
         );
         cpu.run_steps(1, StepRunOptions::default()).unwrap();
@@ -1837,7 +1837,7 @@ mod tests {
         let mut before = [0; 4];
         cpu.read_mem(0x5008, &mut before).unwrap();
         cpu.reset().unwrap();
-        assert!(!cpu.vm.mem.is_code_page(2));
+        assert!(!cpu.vm.memory().is_code_page(2));
         let mut after = [0; 4];
         cpu.read_mem(0x5008, &mut after).unwrap();
         assert_eq!(after, before);
@@ -1848,7 +1848,7 @@ mod tests {
     fn dma_page_table_write_keeps_fetch_proofs_without_a_paging_barrier() {
         let mut cpu = paged_guest();
         assert_eq!(cpu.guest_dma_write(0x5008, 0x23), DmaAccess::Complete(()));
-        assert!(cpu.vm.mem.is_code_page(2));
+        assert!(cpu.vm.memory().is_code_page(2));
         cpu.run_steps(1, StepRunOptions::default()).unwrap();
         assert_eq!(cpu.reg(CpuReg::Rip), 0x2000);
     }
@@ -3672,7 +3672,10 @@ mod tests {
     /// for interpretation, which is what a real backend falls back to.
     struct ExhaustedCodeSpace;
 
-    impl x86jit_core::Backend for ExhaustedCodeSpace {
+    // SAFETY: The probe returns only interpreted blocks and no executable code.
+    // It owns no compiler workers or executable-code lifetime domain.
+    #[allow(unsafe_code)]
+    unsafe impl x86jit_core::Backend for ExhaustedCodeSpace {
         fn code_space_exhausted(&self) -> bool {
             true
         }
@@ -4052,7 +4055,10 @@ mod engine_tests {
 
         struct CompileProbe(Arc<AtomicU64>);
 
-        impl Backend for CompileProbe {
+        // SAFETY: The probe returns only interpreted blocks and no executable code.
+        // It owns no compiler workers or executable-code lifetime domain.
+        #[allow(unsafe_code)]
+        unsafe impl Backend for CompileProbe {
             fn materialize(
                 &self,
                 ir: &IrBlock,
@@ -4082,7 +4088,8 @@ mod engine_tests {
         let rig = || {
             let calls = Arc::new(AtomicU64::new(0));
             let mut cpu = X86JitCpu::new_i386_bare(0, 0x1000, RealSegments::flat(0)).unwrap();
-            cpu.vm.backend = Box::new(CompileProbe(Arc::clone(&calls)));
+            cpu.vm
+                .set_backend(Box::new(CompileProbe(Arc::clone(&calls))));
             cpu.vm.set_tier_up_after(Some(JIT_TIER_UP_AFTER));
             cpu.set_tier_up_background(true);
             cpu.map_ram(0, 0x2000).unwrap();
