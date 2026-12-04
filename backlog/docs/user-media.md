@@ -631,9 +631,12 @@ package (MIT). The package used is upstream's VMDisp9x `v1.2025.0.119` 2D
 package (release `1.2025.0.119b`) with one file replaced: `vesamini.vxd`
 (upstream SHA-256
 `3a8fec2ad24e2c9b6c0a44e3d616a227d6b974d407d4ee16d33d88c3ca9d803a`) by the
-build from the unemu fork, <https://github.com/unemu-org/vmdisp9x> commit
-`93ffa04`: 26,403 bytes, SHA-256
-`76d7bef32d526c2e1ff47aea3be44d6fad457672a4c35b6bd3d477aab8b418b4`. The
+build from the unemu fork, <https://github.com/unemu-org/vmdisp9x> tag
+`v1.2025.0.119-unemu1` (commit `93ffa04`): 26,403 bytes, SHA-256
+`76d7bef32d526c2e1ff47aea3be44d6fad457672a4c35b6bd3d477aab8b418b4`. That
+release ships the whole package ready to unpack,
+`vmdisp9x-1.2025.0.119-unemu1-driver-2d.zip` (SHA-256
+`474def1a5b06f4d2b5e3efffdbfe0879b5eb08723dfa21f05806f48a11ceb9df`). The
 fork's `unemu/BUILD.md` pins the toolchain (Open Watcom v2 from nixpkgs)
 and `unemu/build.sh` rebuilds that file byte for byte and checks its hash;
 see the DOS-window finding below for what the fork changes. Every other file
