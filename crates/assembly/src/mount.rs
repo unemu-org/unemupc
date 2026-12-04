@@ -431,6 +431,17 @@ impl device::SectorMedia for SparseMedia {
         use journal::SectorSource;
         self.overlay.read_sector(lba).unwrap_or([0; 512])
     }
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; 512]]) {
+        if self
+            .overlay
+            .read_batch(first_lba, sectors.as_flattened_mut())
+            .is_err()
+        {
+            for (index, sector) in sectors.iter_mut().enumerate() {
+                *sector = self.read_sector(first_lba + index as u64);
+            }
+        }
+    }
     fn write_batch(&mut self, sectors: &[device::SectorWrite]) {
         if self.readonly || sectors.iter().any(|s| s.lba >= self.sector_count()) {
             return;

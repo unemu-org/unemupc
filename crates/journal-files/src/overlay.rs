@@ -186,6 +186,11 @@ impl SectorSource for FileSource {
         }
         #[cfg(test)]
         crate::journal_file::IO_WORK.with(|work| work.set((work.get().0, work.get().1 + 1)));
+        #[cfg(feature = "test-support")]
+        crate::journal_file::MEDIA_READ_WORK.with(|work| {
+            let (reads, checks, frames) = work.get();
+            work.set((reads, checks + 1, frames));
+        });
         let now = self.file.metadata()?;
         #[cfg(unix)]
         let same = {
@@ -301,6 +306,11 @@ fn read_positioned(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Re
     while !bytes.is_empty() {
         #[cfg(test)]
         crate::journal_file::IO_WORK.with(|work| work.set((work.get().0 + 1, work.get().1)));
+        #[cfg(feature = "test-support")]
+        crate::journal_file::MEDIA_READ_WORK.with(|work| {
+            let (reads, checks, frames) = work.get();
+            work.set((reads + 1, checks, frames));
+        });
         #[cfg(unix)]
         let result = {
             use std::os::unix::fs::FileExt;

@@ -36,6 +36,15 @@ pub trait SectorMedia {
     /// Read a complete sector at an LBA within the mounted drive geometry.
     fn read_sector(&self, lba: u64) -> [u8; SECTOR_SIZE];
 
+    /// Read consecutive complete sectors within the mounted geometry.
+    /// Observation callers may batch I/O; ordinary controller reads keep their
+    /// existing access size and timing. Implementations preserve sector bytes.
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; SECTOR_SIZE]]) {
+        for (index, sector) in sectors.iter_mut().enumerate() {
+            *sector = self.read_sector(first_lba + index as u64);
+        }
+    }
+
     /// Apply one nonempty completed command, with no guest-visible error result.
     fn write_batch(&mut self, sectors: &[SectorWrite]);
 
@@ -226,5 +235,26 @@ mod tests {
         assert_eq!(media.read_sector(2), [0xBB; SECTOR_SIZE]);
         assert!(!media.write_protected());
         assert!(InMemoryMedia::new(Vec::new(), 3, true).write_protected());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    #[test]
+    fn default_batch_matches_sector_reads_through_last_sector() {
+        let mut media = InMemoryMedia::new(vec![0x11; 512], 4, false);
+        media.write_batch(&[SectorWrite {
+            lba: 3,
+            bytes: [0x33; 512],
+        }]);
+        let mut sectors = [[0xff; 512]; 4];
+        media.read_batch(0, &mut sectors);
+        for (lba, sector) in sectors.iter().enumerate() {
+            assert_eq!(*sector, media.read_sector(lba as u64));
+        }
+        assert_eq!(sectors[3], [0x33; 512]);
+        media.read_batch(4, &mut []);
     }
 }

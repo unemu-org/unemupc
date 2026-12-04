@@ -25,9 +25,9 @@ pub use journal::{
     Status, Tail, Tip, VerificationReport,
 };
 pub use journal::{ClosingReason, Error, Frame, Header, Record, FRAME_LEN, HEADER_LEN, SECTOR_LEN};
-#[cfg(feature = "test-support")]
-pub use journal_file::journal_read_bytes;
 pub use journal_file::{check_journal_path, JournalFile};
+#[cfg(feature = "test-support")]
+pub use journal_file::{journal_read_bytes, media_read_work};
 pub use overlay::{SectorSource, SparseOverlay, VerifiedBase};
 pub use sink::{JournalMedia, MaintenanceFailure, OpenError, SinkFailure, SinkStatus};
 #[cfg(test)]

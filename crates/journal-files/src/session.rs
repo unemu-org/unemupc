@@ -14,6 +14,9 @@ impl JournalSession for crate::JournalMedia {
     fn read_sector(&self, lba: u64) -> [u8; SECTOR_LEN] {
         journal::JournalMedia::read_sector(std::ops::Deref::deref(self), lba)
     }
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; SECTOR_LEN]]) {
+        journal::JournalMedia::read_batch(std::ops::Deref::deref(self), first_lba, sectors)
+    }
     fn write_batch(&mut self, sectors: &[(u64, [u8; SECTOR_LEN])]) {
         journal::JournalMedia::write_batch(std::ops::DerefMut::deref_mut(self), sectors)
     }

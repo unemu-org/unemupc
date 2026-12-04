@@ -10,6 +10,12 @@ pub trait JournalSession {
     fn mount_report(&self) -> &VerificationReport;
     fn check_base(&self);
     fn read_sector(&self, lba: u64) -> [u8; SECTOR_LEN];
+    /// Observation-only range; adapters without batching retain sector reads.
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; SECTOR_LEN]]) {
+        for (index, sector) in sectors.iter_mut().enumerate() {
+            *sector = self.read_sector(first_lba + index as u64);
+        }
+    }
     fn write_batch(&mut self, sectors: &[(u64, [u8; SECTOR_LEN])]);
     fn write_protected(&self) -> bool;
     fn byte_len(&self) -> u64;
@@ -39,6 +45,9 @@ impl JournalSession for crate::JournalMedia {
     }
     fn read_sector(&self, lba: u64) -> [u8; SECTOR_LEN] {
         crate::JournalMedia::read_sector(self, lba)
+    }
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; SECTOR_LEN]]) {
+        crate::JournalMedia::read_batch(self, first_lba, sectors)
     }
     fn write_batch(&mut self, sectors: &[(u64, [u8; SECTOR_LEN])]) {
         crate::JournalMedia::write_batch(self, sectors)

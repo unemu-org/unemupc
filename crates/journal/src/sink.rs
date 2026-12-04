@@ -430,6 +430,35 @@ impl JournalMedia {
         }
     }
 
+    /// Bounded observation recovers readable neighbours through sector reads.
+    /// Frame failures are latched immediately and their sectors remain zero;
+    /// range-only limitations may retry without poisoning journal output.
+    pub fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; SECTOR_LEN]]) {
+        if let Err(error) = self.image.read_batch(first_lba, sectors.as_flattened_mut()) {
+            let failed_lba = crate::FrameReadError::failed_lba(&error);
+            if failed_lba.is_some()
+                || !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::InvalidInput
+                        | std::io::ErrorKind::Unsupported
+                )
+            {
+                let operation = crate::FrameReadError::operation(&error);
+                self.status.latch(self.failure(operation, error));
+            }
+            // Retrying the failed frame could hide a transient host error.
+            for (index, sector) in sectors.iter_mut().enumerate() {
+                let lba = first_lba + index as u64;
+                *sector = if Some(lba) == failed_lba {
+                    [0; SECTOR_LEN]
+                } else {
+                    self.read_sector(lba)
+                };
+            }
+        }
+    }
+
     pub fn write_protected(&self) -> bool {
         false
     }

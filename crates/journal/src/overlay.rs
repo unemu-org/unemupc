@@ -207,6 +207,8 @@ pub(crate) enum Stored {
 /// it as a host failure, as they do a failed base read.
 #[derive(Debug)]
 pub struct FrameReadError {
+    /// Sector whose failed read must stay zero even if a later retry succeeds.
+    pub lba: u64,
     pub offset: u64,
     pub message: String,
 }
@@ -228,19 +230,25 @@ impl FrameReadError {
     /// for a replayed frame, `base read` for anything else. Every adapter that
     /// latches overlay read errors uses this, during and after the session.
     pub fn operation(error: &io::Error) -> &'static str {
-        if error
-            .get_ref()
-            .is_some_and(|inner| inner.is::<FrameReadError>())
-        {
+        if Self::failed_lba(error).is_some() {
             "journal read"
         } else {
             "base read"
         }
     }
+
+    /// Identify the failed sector so batch recovery never retries away its error.
+    pub fn failed_lba(error: &io::Error) -> Option<u64> {
+        error
+            .get_ref()?
+            .downcast_ref::<Self>()
+            .map(|error| error.lba)
+    }
 }
 
-fn frame_error(offset: u64, message: impl std::fmt::Display) -> io::Error {
+fn frame_error(lba: u64, offset: u64, message: impl std::fmt::Display) -> io::Error {
     io::Error::other(FrameReadError {
+        lba,
         offset,
         message: message.to_string(),
     })
@@ -391,6 +399,44 @@ impl SparseOverlay {
         Ok(bytes)
     }
 
+    /// Observe a bounded aligned range without changing mounted guest reads.
+    /// The original parent is checked on both sides of its maintenance view.
+    pub fn read_batch(&self, first_lba: u64, bytes: &mut [u8]) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.parent.check_unchanged()?;
+        let parent = self
+            .parent
+            .read_batch()
+            .unwrap_or_else(|| self.parent.clone());
+        let result = self.read_range_from(parent.as_ref(), first_lba, bytes);
+        let unchanged = self.parent.check_unchanged();
+        match result {
+            Err(error) if FrameReadError::failed_lba(&error).is_some() => Err(error),
+            result => unchanged.and(result),
+        }
+    }
+
+    fn read_range_from(
+        &self,
+        parent: &dyn SectorSource,
+        first_lba: u64,
+        bytes: &mut [u8],
+    ) -> io::Result<()> {
+        parent.read_range(first_lba, bytes)?;
+        let end = first_lba + bytes.len().div_ceil(SECTOR_LEN) as u64;
+        let first = self.replayed.partition_point(|&(lba, _)| lba < first_lba);
+        let last = self.replayed.partition_point(|&(lba, _)| lba < end);
+        for (lba, stored) in self.entries(&self.replayed[first..last], first_lba..end) {
+            let sector = self.stored_bytes(lba, stored)?;
+            let start = (lba - first_lba) as usize * SECTOR_LEN;
+            let count = (bytes.len() - start).min(SECTOR_LEN);
+            bytes[start..start + count].copy_from_slice(&sector[..count]);
+        }
+        parent.check_unchanged()
+    }
+
     fn stored_bytes<'a>(
         &'a self,
         lba: u64,
@@ -411,12 +457,12 @@ impl SparseOverlay {
         let source = self
             .frames
             .as_ref()
-            .ok_or_else(|| frame_error(offset, "no journal reader"))?;
+            .ok_or_else(|| frame_error(lba, offset, "no journal reader"))?;
         let mut raw = [0; FRAME_LEN];
         source
             .read_frame(offset, &mut raw)
-            .map_err(|error| frame_error(offset, error))?;
-        let frame = Frame::decode(&raw).map_err(|error| frame_error(offset, error))?;
+            .map_err(|error| frame_error(lba, offset, error))?;
+        let frame = Frame::decode(&raw).map_err(|error| frame_error(lba, offset, error))?;
         let sequence = offset
             .checked_sub(HEADER_LEN as u64)
             .map(|position| position / FRAME_LEN as u64 + 1);
@@ -427,6 +473,7 @@ impl SparseOverlay {
                 Ok(*bytes)
             }
             _ => Err(frame_error(
+                lba,
                 offset,
                 "the frame is no longer the replayed sector",
             )),
@@ -441,17 +488,7 @@ impl SectorSource for SparseOverlay {
         self.parent.check_unchanged()
     }
     fn read_range(&self, first_lba: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.parent.read_range(first_lba, bytes)?;
-        let end = first_lba + bytes.len().div_ceil(SECTOR_LEN) as u64;
-        let first = self.replayed.partition_point(|&(lba, _)| lba < first_lba);
-        let last = self.replayed.partition_point(|&(lba, _)| lba < end);
-        for (lba, stored) in self.entries(&self.replayed[first..last], first_lba..end) {
-            let sector = self.stored_bytes(lba, stored)?;
-            let start = (lba - first_lba) as usize * SECTOR_LEN;
-            let count = (bytes.len() - start).min(SECTOR_LEN);
-            bytes[start..start + count].copy_from_slice(&sector[..count]);
-        }
-        self.check_unchanged()
+        self.read_range_from(self.parent.as_ref(), first_lba, bytes)
     }
     fn read_sector(&self, lba: u64) -> io::Result<[u8; SECTOR_LEN]> {
         self.check_unchanged()?;
@@ -805,5 +842,107 @@ mod frame_tests {
         frames.0.borrow_mut().clear();
         assert_eq!(kept.read_sector(3).unwrap(), [0x55; SECTOR_LEN]);
         assert!(kept.read_sector(1).is_err());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn batch_preserves_integrity_errors_over_range_limitations() {
+        struct Parent {
+            frame_failure: bool,
+            read: Cell<bool>,
+        }
+        impl SectorSource for Parent {
+            fn byte_len(&self) -> u64 {
+                512
+            }
+            fn check_unchanged(&self) -> io::Result<()> {
+                if self.read.get() {
+                    Err(io::Error::other("parent changed during range read"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn read_sector(&self, _: u64) -> io::Result<[u8; 512]> {
+                unreachable!("range read is implemented")
+            }
+            fn read_range(&self, lba: u64, _: &mut [u8]) -> io::Result<()> {
+                self.read.set(true);
+                Err(if self.frame_failure {
+                    frame_error(lba, HEADER_LEN as u64, "frame read failed")
+                } else {
+                    io::ErrorKind::UnexpectedEof.into()
+                })
+            }
+        }
+        for frame_failure in [false, true] {
+            let overlay = SparseOverlay::new(Rc::new(Parent {
+                frame_failure,
+                read: Cell::new(false),
+            }));
+            let error = overlay.read_batch(0, &mut [0; 512]).unwrap_err();
+            if frame_failure {
+                assert_eq!(FrameReadError::failed_lba(&error), Some(0));
+            } else {
+                assert!(error.to_string().contains("parent changed"));
+            }
+        }
+    }
+
+    #[test]
+    fn batch_checks_original_parent_before_and_after_the_view() {
+        #[derive(Clone)]
+        struct Parent {
+            changed: Rc<Cell<bool>>,
+            reads: Rc<Cell<usize>>,
+            view: bool,
+        }
+        impl SectorSource for Parent {
+            fn byte_len(&self) -> u64 {
+                512
+            }
+            fn check_unchanged(&self) -> io::Result<()> {
+                if !self.view && self.changed.get() {
+                    Err(io::Error::other("changed"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn read_batch(&self) -> Option<Rc<dyn SectorSource>> {
+                Some(Rc::new(Self {
+                    view: true,
+                    ..self.clone()
+                }))
+            }
+            fn read_sector(&self, _: u64) -> io::Result<[u8; 512]> {
+                assert!(self.view);
+                self.reads.set(self.reads.get() + 1);
+                self.changed.set(true);
+                Ok([0; 512])
+            }
+        }
+        let changed = Rc::new(Cell::new(false));
+        let reads = Rc::new(Cell::new(0));
+        let overlay = SparseOverlay::new(Rc::new(Parent {
+            changed: changed.clone(),
+            reads: reads.clone(),
+            view: false,
+        }));
+        assert!(overlay.read_batch(0, &mut [0; 512]).is_err());
+        assert_eq!(
+            reads.get(),
+            1,
+            "the final check must catch a change during the view"
+        );
+        assert!(overlay.read_batch(0, &mut [0; 512]).is_err());
+        assert_eq!(
+            reads.get(),
+            1,
+            "an already changed source must be refused before reading"
+        );
     }
 }

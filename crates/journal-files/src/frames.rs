@@ -113,6 +113,11 @@ impl FrameSource for JournalFrames {
         if let Some(hook) = self.before_read.borrow_mut().as_mut() {
             hook();
         }
+        #[cfg(feature = "test-support")]
+        crate::journal_file::MEDIA_READ_WORK.with(|work| {
+            let (reads, checks, frames) = work.get();
+            work.set((reads, checks, frames + 1));
+        });
         self.file.read_exact_at(frame, offset)?;
         // Check again after the read: a holder that rolled the file back and
         // wrote new history while the read ran may have left a well-formed

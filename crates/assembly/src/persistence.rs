@@ -436,6 +436,42 @@ impl SectorMedia for JournalAdapter {
         }
     }
 
+    fn read_batch(&self, first_lba: u64, sectors: &mut [[u8; 512]]) {
+        match &*self.0.borrow() {
+            Session::Active(journal) => {
+                journal.read_batch(first_lba, sectors);
+            }
+            Session::Finished(image, status) => {
+                if let Err(error) = image.read_batch(first_lba, sectors.as_flattened_mut()) {
+                    let failed_lba = journal::FrameReadError::failed_lba(&error);
+                    if failed_lba.is_some()
+                        || !matches!(
+                            error.kind(),
+                            std::io::ErrorKind::UnexpectedEof
+                                | std::io::ErrorKind::InvalidInput
+                                | std::io::ErrorKind::Unsupported
+                        )
+                    {
+                        status.latch_host_error(
+                            journal::FrameReadError::operation(&error),
+                            error.to_string(),
+                        );
+                    }
+                    // A retry must not turn a failed frame into successful bytes.
+                    for (index, sector) in sectors.iter_mut().enumerate() {
+                        let lba = first_lba + index as u64;
+                        *sector = if Some(lba) == failed_lba {
+                            [0; 512]
+                        } else {
+                            self.read_sector(lba)
+                        };
+                    }
+                }
+            }
+            Session::Empty => sectors.fill([0; 512]),
+        }
+    }
+
     fn write_batch(&mut self, sectors: &[SectorWrite]) {
         match &mut *self.0.borrow_mut() {
             Session::Active(journal) => {
@@ -538,6 +574,259 @@ mod finished_read_tests {
     use super::*;
     use unemu_core_api::{test_support::MemoryStorage, Storage};
 
+    #[test]
+    fn journal_adapter_batches_active_and_finished_media_with_identical_sectors() {
+        #[derive(Clone)]
+        struct Base(
+            std::rc::Rc<std::cell::Cell<usize>>,
+            std::rc::Rc<std::cell::Cell<Option<std::io::ErrorKind>>>,
+        );
+        impl SectorSource for Base {
+            fn byte_len(&self) -> u64 {
+                4 * 512
+            }
+            fn check_unchanged(&self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn read_sector(&self, lba: u64) -> std::io::Result<[u8; 512]> {
+                Ok([lba as u8; 512])
+            }
+            fn read_range(&self, first: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+                self.0.set(self.0.get() + 1);
+                if let Some(kind) = self.1.get() {
+                    return Err(std::io::Error::new(kind, "range unavailable"));
+                }
+                for (index, sector) in bytes.chunks_mut(512).enumerate() {
+                    sector.fill((first + index as u64) as u8);
+                }
+                Ok(())
+            }
+        }
+        let ranges = std::rc::Rc::new(std::cell::Cell::new(0));
+        let fail_range = std::rc::Rc::new(std::cell::Cell::new(None));
+        let bytes: Vec<_> = (0..4).flat_map(|lba| [lba as u8; 512]).collect();
+        let base = VerifiedBase::from_verified_source(
+            Rc::new(Base(ranges.clone(), fail_range.clone())),
+            VerifiedBase::from_bytes(&bytes).unwrap().identity().clone(),
+        )
+        .unwrap();
+        let storage = MemoryStorage::new();
+        let mut media = journal::JournalMedia::open_record(
+            storage.open("batch.upfj").unwrap(),
+            &base,
+            4 * 512,
+            SinkStatus::default(),
+        )
+        .unwrap();
+        media.write_batch(&[(1, [0x55; 512])]);
+        media.finish().unwrap();
+        let status = SinkStatus::default();
+        let mut media = journal::JournalMedia::open_record(
+            storage.open("batch.upfj").unwrap(),
+            &base,
+            4 * 512,
+            status.clone(),
+        )
+        .unwrap();
+        media.write_batch(&[(2, [0x66; 512])]);
+        let session = Rc::new(RefCell::new(Session::Active(Box::new(media))));
+        let adapter = JournalAdapter(session.clone());
+        for finished in [false, true] {
+            if finished {
+                let Session::Active(media) =
+                    std::mem::replace(&mut *session.borrow_mut(), Session::Empty)
+                else {
+                    panic!("active")
+                };
+                let (image, result) = media.finish_readable();
+                result.unwrap();
+                *session.borrow_mut() = Session::Finished(image, status.clone());
+            }
+            for fallback in [
+                None,
+                Some(std::io::ErrorKind::Unsupported),
+                Some(std::io::ErrorKind::UnexpectedEof),
+                Some(std::io::ErrorKind::InvalidInput),
+            ] {
+                fail_range.set(fallback);
+                let before = ranges.get();
+                let mut sectors = [[0xff; 512]; 4];
+                adapter.read_batch(0, &mut sectors);
+                assert_eq!(ranges.get() - before, 1);
+                for (lba, sector) in sectors.iter().enumerate() {
+                    assert_eq!(*sector, adapter.read_sector(lba as u64));
+                }
+                assert_eq!(sectors, [[0; 512], [0x55; 512], [0x66; 512], [3; 512]]);
+                assert!(status.failure().is_none());
+            }
+        }
+        fail_range.set(Some(std::io::ErrorKind::PermissionDenied));
+        let mut sectors = [[0xff; 512]; 4];
+        adapter.read_batch(0, &mut sectors);
+        assert_eq!(sectors, [[0; 512], [0x55; 512], [0x66; 512], [3; 512]]);
+        assert_eq!(status.failure().unwrap().operation, "base read");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum TransientFrameFault {
+        Read,
+        Checksum,
+        Kind,
+        Lba,
+        Sequence,
+        Seal,
+    }
+
+    struct FailOnceFrames {
+        bytes: Vec<u8>,
+        fault: TransientFrameFault,
+        fail: std::cell::Cell<bool>,
+        sealed: std::cell::Cell<bool>,
+    }
+
+    impl journal::FrameSource for FailOnceFrames {
+        fn read_frame(
+            &self,
+            offset: u64,
+            raw: &mut [u8; journal::FRAME_LEN],
+        ) -> std::io::Result<()> {
+            let start = offset as usize;
+            raw.copy_from_slice(&self.bytes[start..start + journal::FRAME_LEN]);
+            let mut frame = journal::Frame::decode(raw).unwrap();
+            if !matches!(frame.record, journal::Record::Sector { lba: 2, .. })
+                || !self.fail.replace(false)
+            {
+                return Ok(());
+            }
+            match self.fault {
+                TransientFrameFault::Read => {
+                    return Err(std::io::Error::other("frame read failed once"))
+                }
+                TransientFrameFault::Seal => {
+                    assert!(self.sealed.get());
+                    return Err(std::io::Error::other("journal changed after seal"));
+                }
+                TransientFrameFault::Checksum => {
+                    raw[40] ^= 1;
+                    return Ok(());
+                }
+                TransientFrameFault::Kind => {
+                    frame.record = journal::Record::CommandEnd { sectors: 1 }
+                }
+                TransientFrameFault::Lba => {
+                    if let journal::Record::Sector { lba, .. } = &mut frame.record {
+                        *lba = 3;
+                    }
+                }
+                TransientFrameFault::Sequence => frame.sequence += 1,
+            }
+            *raw = frame.encode().unwrap();
+            Ok(())
+        }
+
+        fn seal(&self) {
+            self.sealed.set(true);
+        }
+    }
+
+    fn assert_transient_frame_failure(finished: bool) {
+        use TransientFrameFault::*;
+        for fault in [Read, Checksum, Kind, Lba, Sequence, Seal] {
+            if !finished && matches!(fault, Seal) {
+                continue;
+            }
+            let base = VerifiedBase::from_bytes(&[0x11; 5 * 512]).unwrap();
+            let storage = MemoryStorage::new();
+            let mut media = journal::JournalMedia::open_record(
+                storage.open("transient.upfj").unwrap(),
+                &base,
+                base.byte_len(),
+                SinkStatus::default(),
+            )
+            .unwrap();
+            media.write_batch(&[(1, [0x22; 512]), (2, [0x33; 512]), (3, [0x44; 512])]);
+            media.finish().unwrap();
+            let frames = Rc::new(FailOnceFrames {
+                bytes: storage.contents("transient.upfj").unwrap(),
+                fault,
+                fail: std::cell::Cell::new(true),
+                sealed: std::cell::Cell::new(false),
+            });
+            let status = SinkStatus::default();
+            let mut media = journal::JournalMedia::mount_with_frames(
+                storage.open("transient.upfj").unwrap(),
+                &base,
+                base.byte_len(),
+                status.clone(),
+                false,
+                Some(frames.clone()),
+            )
+            .unwrap();
+            media.write_batch(&[(4, [0x55; 512])]);
+            let report = media.mount_report().clone();
+            let session = if finished {
+                let (image, result) = media.finish_readable();
+                result.unwrap();
+                Session::Finished(image, status.clone())
+            } else {
+                Session::Active(Box::new(media))
+            };
+            let session = Rc::new(RefCell::new(session));
+            let adapter = JournalAdapter(session.clone());
+            let mut handle = PersistenceHandle {
+                drive_index: 0,
+                keep_generations: 0,
+                ata_index: None,
+                session: session.clone(),
+                status: status.clone(),
+                maintenance: None,
+                report,
+                nvram: None,
+                remount: None,
+                ejected: false,
+                floppy: None,
+            };
+            let mut sectors = [[0xff; 512]; 5];
+            adapter.read_batch(0, &mut sectors);
+            assert_eq!(
+                sectors,
+                [[0x11; 512], [0x22; 512], [0; 512], [0x44; 512], [0x55; 512]],
+                "{fault:?}"
+            );
+            let failure = status.failure().unwrap();
+            assert_eq!(failure.operation, "journal read", "{fault:?}");
+            assert!(!frames.fail.get());
+            // A successful later read must not undo the observed failure.
+            assert_eq!(adapter.read_sector(2), [0x33; 512]);
+            assert_eq!(status.failure().unwrap(), failure);
+            let before = storage.contents("transient.upfj").unwrap();
+            assert_eq!(handle.check().unwrap_err().source, failure);
+            let mut rig = crate::assemble(&crate::at_vga_text(vec![0xeb, 0xfe])).unwrap();
+            assert_eq!(
+                handle.checkpoint(&mut rig.machine).unwrap_err().source,
+                failure
+            );
+            assert_eq!(handle.finish(&mut rig.machine).unwrap_err().source, failure);
+            let old = std::mem::replace(&mut *session.borrow_mut(), Session::Empty);
+            if let Session::Active(mut media) = old {
+                media.write_batch(&[(0, [0x66; 512])]);
+                assert_eq!(media.checkpoint().unwrap_err(), failure);
+                assert_eq!(media.finish_readable().1.unwrap_err(), failure);
+            }
+            assert_eq!(storage.contents("transient.upfj").unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn active_batch_retains_a_transient_frame_failure_and_refuses_persistence() {
+        assert_transient_frame_failure(false);
+    }
+
+    #[test]
+    fn finished_batch_retains_a_transient_frame_failure_and_refuses_persistence() {
+        assert_transient_frame_failure(true);
+    }
+
     /// A journal whose file can no longer be read back, as after another
     /// holder changed it once the session released it.
     struct Unreadable;
@@ -581,6 +870,9 @@ mod finished_read_tests {
         ))));
         assert_eq!(adapter.read_sector(0), [0; 512]);
         assert!(status.failure().is_none());
+        let mut sectors = [[0xff; 512]; 4];
+        adapter.read_batch(0, &mut sectors);
+        assert_eq!(sectors, [[0; 512]; 4]);
         assert_eq!(adapter.read_sector(1), [0; 512]);
         let failure = status.failure().unwrap();
         assert_eq!(failure.operation, "journal read");

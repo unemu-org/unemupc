@@ -305,6 +305,31 @@ impl AtaDrive {
             )
     }
 
+    /// Observe consecutive sectors, including the completed command prefix.
+    /// ATA-2 §8.4: completed sectors survive an interrupted transfer.
+    pub fn read_batch(&self, first_lba: u32, sectors: &mut [[u8; SECTOR]]) {
+        let mut start = 0;
+        for index in 0..sectors.len() {
+            if let Some(pending) = self
+                .committed
+                .iter()
+                .rev()
+                .find(|sector| sector.lba == u64::from(first_lba) + index as u64)
+            {
+                // Do not read shadowed backing sectors: their host errors must
+                // remain hidden just as they are for a single-sector read.
+                self.media.read_batch(
+                    u64::from(first_lba) + start as u64,
+                    &mut sectors[start..index],
+                );
+                sectors[index] = pending.bytes;
+                start = index + 1;
+            }
+        }
+        self.media
+            .read_batch(u64::from(first_lba) + start as u64, &mut sectors[start..]);
+    }
+
     fn finish_write(&mut self) {
         if !self.committed.is_empty() {
             self.media.write_batch(&self.committed);
@@ -3521,6 +3546,59 @@ mod tests {
         assert_eq!(drive.read_sector(3), [0xA5; SECTOR]);
         assert_eq!(ata.save(), before);
         assert!(batches.borrow().is_empty());
+    }
+
+    #[test]
+    fn batch_observation_matches_pending_prefix_and_last_sector_without_submission() {
+        struct BatchMedia(std::rc::Rc<std::cell::RefCell<Vec<(u64, usize)>>>);
+        impl SectorMedia for BatchMedia {
+            fn sector_count(&self) -> u64 {
+                64
+            }
+            fn read_sector(&self, lba: u64) -> [u8; SECTOR] {
+                assert_ne!(lba, 62, "shadowed backing sector must not be read");
+                [lba as u8; SECTOR]
+            }
+            fn read_batch(&self, first: u64, sectors: &mut [[u8; SECTOR]]) {
+                self.0.borrow_mut().push((first, sectors.len()));
+                for (index, sector) in sectors.iter_mut().enumerate() {
+                    *sector = self.read_sector(first + index as u64);
+                }
+            }
+            fn write_batch(&mut self, _: &[SectorWrite]) {
+                panic!("observation submitted a command");
+            }
+            fn write_protected(&self) -> bool {
+                false
+            }
+        }
+        let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let drive =
+            AtaDrive::with_media(GEOMETRY, 64, Box::new(BatchMedia(calls.clone()))).unwrap();
+        let mut bus = MockBus::new(Box::new(Ata::with_drives([Some(drive), None]).unwrap()));
+        lba(&mut bus, 62, 2, false);
+        command(&mut bus, 0x30);
+        for _ in 0..256 {
+            bus.port_write(0x1f0, 2, 0x5555).unwrap();
+        }
+        bus.port_write(0x1f0, 2, 0x1234).unwrap();
+        let before = bus.device().save();
+        let ata = bus
+            .device()
+            .as_any()
+            .unwrap()
+            .downcast_ref::<Ata>()
+            .unwrap();
+        let drive = ata.drive(0).unwrap();
+        let mut sectors = [[0; SECTOR]; 64];
+        drive.read_batch(0, &mut sectors);
+        for (lba, sector) in sectors.iter().enumerate() {
+            assert_eq!(*sector, drive.read_sector(lba as u32));
+        }
+        assert_eq!(sectors[62], [0x55; SECTOR]);
+        assert_eq!(sectors[63], [63; SECTOR]);
+        assert_eq!(*calls.borrow(), [(0, 62), (63, 1)]);
+        assert_eq!(bus.device().save(), before);
     }
 
     #[test]

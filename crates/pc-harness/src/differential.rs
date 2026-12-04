@@ -415,12 +415,20 @@ fn media_state(assembled: &AssembledMachine, readonly: &mut MediaState) -> Media
                             continue;
                         }
                     }
-                    sectors.insert(
-                        (index, unit, 0),
-                        (0..drive.capacity())
-                            .map(|lba| Sha256::digest(drive.read_sector(lba)).into())
-                            .collect(),
-                    );
+                    sectors.insert((index, unit, 0), {
+                        let mut digests = Vec::with_capacity(drive.capacity() as usize);
+                        let mut buffer = vec![[0; 512]; 2048];
+                        for first in (0..drive.capacity()).step_by(buffer.len()) {
+                            let count = ((drive.capacity() - first) as usize).min(buffer.len());
+                            drive.read_batch(first, &mut buffer[..count]);
+                            digests.extend(
+                                buffer[..count]
+                                    .iter()
+                                    .map(|sector| <[u8; 32]>::from(Sha256::digest(sector))),
+                            );
+                        }
+                        digests
+                    });
                     if drive.write_protected() {
                         readonly.insert(key, sectors[&key].clone());
                     }
@@ -1771,3 +1779,7 @@ mod tests {
         assert_eq!(first.sectors[&(index, 0, 0)].len(), 4);
     }
 }
+
+#[cfg(test)]
+#[path = "differential_media_tests.rs"]
+mod media_tests;

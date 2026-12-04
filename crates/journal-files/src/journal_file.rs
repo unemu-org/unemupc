@@ -534,6 +534,18 @@ thread_local! {
     static JOURNAL_READ_BYTES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
+/// Mounted base reads, base metadata checks and replayed-frame reads on this
+/// thread. Snapshot differences measure observation work without tracing a host.
+#[cfg(feature = "test-support")]
+pub fn media_read_work() -> (u64, u64, u64) {
+    MEDIA_READ_WORK.with(|work| work.get())
+}
+
+#[cfg(feature = "test-support")]
+thread_local! {
+    pub(crate) static MEDIA_READ_WORK: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
 /// Successful positional bytes read on this thread from journal records and
 /// their replacements, respectively. Excludes base reads and mounted frame reads.
 #[cfg(feature = "test-support")]
