@@ -351,9 +351,30 @@ impl JournalMedia {
                 .commit()
                 .map_err(|error| host("publish header", error))?;
         }
-        let mut media = Self::mount_file(record, base, geometry_length, status, created)?;
+        let frames = if created {
+            None
+        } else {
+            Self::frame_reader(path)
+        };
+        let mut media = Self::mount_file(record, base, geometry_length, status, created, frames)?;
         media.path = path.to_owned();
         Ok(media)
+    }
+
+    /// A read-only descriptor through which the overlay reads replayed sectors
+    /// back from the journal file; see `crate::frames`. Where the host cannot
+    /// keep reading a renamed-over file, or the descriptor cannot be opened,
+    /// the overlay keeps copies of replayed sectors in memory as before.
+    #[cfg(unix)]
+    fn frame_reader(path: &Path) -> Option<Rc<dyn journal::FrameSource>> {
+        crate::frames::JournalFrames::open(path)
+            .ok()
+            .map(|frames| Rc::new(frames) as Rc<dyn journal::FrameSource>)
+    }
+
+    #[cfg(not(unix))]
+    fn frame_reader(_path: &Path) -> Option<Rc<dyn journal::FrameSource>> {
+        None
     }
 
     fn mount_file(
@@ -362,14 +383,16 @@ impl JournalMedia {
         geometry_length: u64,
         status: SinkStatus,
         created: bool,
+        frames: Option<Rc<dyn journal::FrameSource>>,
     ) -> Result<Self, OpenError> {
         let record = Rc::new(RefCell::new(record));
-        let inner = journal::JournalMedia::mount(
+        let inner = journal::JournalMedia::mount_with_frames(
             Box::new(SharedRecord(record.clone())),
             base.core(),
             geometry_length,
             status,
             created,
+            frames,
         )?;
         Ok(Self::wrap(inner, Some(record)))
     }
@@ -475,7 +498,7 @@ impl JournalMedia {
         };
         let (record, created) =
             crate::journal_file::tests::open(fs, path, &header, base_metadata).map_err(host)?;
-        let mut media = Self::mount_file(record, base, geometry_length, status, created)?;
+        let mut media = Self::mount_file(record, base, geometry_length, status, created, None)?;
         media.path = path.to_owned();
         Ok(media)
     }

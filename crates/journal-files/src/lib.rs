@@ -10,6 +10,8 @@
 use journal::codec;
 use journal::history;
 pub mod base_cache;
+#[cfg(unix)]
+mod frames;
 mod journal_file;
 pub mod offline;
 #[doc(hidden)]

@@ -5,8 +5,9 @@
 //! rather than retaining journal payload history.
 
 use crate::codec::intact_generation_end;
+use crate::overlay::Stored;
 use crate::{ClosingReason, Error, Frame, Header, Record, FRAME_LEN, HEADER_LEN, SECTOR_LEN};
-use crate::{SectorSource, SparseOverlay, VerifiedBase};
+use crate::{FrameSource, SectorSource, SparseOverlay, VerifiedBase};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::rc::Rc;
@@ -129,6 +130,7 @@ pub fn scan(journal: &[u8], base: &[u8], geometry_length: u64) -> Scan {
         &base,
         &base,
         geometry_length,
+        None,
         |offset, bytes| {
             bytes.copy_from_slice(&journal[offset..offset + bytes.len()]);
             Ok::<_, std::convert::Infallible>(())
@@ -161,7 +163,7 @@ pub fn scan_overlay_reader<R: Read + Seek>(
 ) -> io::Result<SparseScan> {
     base.check_unchanged()?;
     let length = journal.seek(SeekFrom::End(0))?;
-    scan_sized(length, base, geometry_length, |offset, bytes| {
+    scan_sized(length, base, geometry_length, None, |offset, bytes| {
         journal.seek(SeekFrom::Start(offset as u64))?;
         journal.read_exact(bytes)
     })
@@ -174,11 +176,25 @@ pub fn scan_record(
     base: &VerifiedBase,
     geometry_length: u64,
 ) -> io::Result<SparseScan> {
+    scan_record_with_frames(journal, base, geometry_length, None)
+}
+
+/// Replay a record whose bytes `frames` can read back later: the returned
+/// overlay keeps replayed sectors as frame offsets rather than copies, so its
+/// memory does not grow with the journal's history. The caller guarantees that
+/// `frames` reads the same journal; every read back is still checked.
+/// See persistent-media.md § Memory and hashing.
+pub fn scan_record_with_frames(
+    journal: &mut (impl unemu_core_api::Record + ?Sized),
+    base: &VerifiedBase,
+    geometry_length: u64,
+    frames: Option<Rc<dyn FrameSource>>,
+) -> io::Result<SparseScan> {
     base.check_unchanged()?;
     let length = journal
         .size()
         .map_err(|error| io::Error::other(error.message))?;
-    scan_sized(length, base, geometry_length, |offset, bytes| {
+    scan_sized(length, base, geometry_length, frames, |offset, bytes| {
         journal
             .read_at(offset as u64, bytes)
             .map_err(|error| io::Error::other(error.message))
@@ -189,12 +205,13 @@ fn scan_sized(
     length: u64,
     base: &VerifiedBase,
     geometry_length: u64,
+    frames: Option<Rc<dyn FrameSource>>,
     read: impl FnMut(usize, &mut [u8]) -> io::Result<()>,
 ) -> io::Result<SparseScan> {
     let length = usize::try_from(length)
         .map_err(|_| io::Error::other("journal offsets exceed address space"))?;
     let read_base = base.read_batch()?;
-    let scan = scan_source(length, base, &read_base, geometry_length, read)?;
+    let scan = scan_source(length, base, &read_base, geometry_length, frames, read)?;
     base.check_unchanged()?;
     let reason = match &scan.report.status {
         Status::TornTail(tail) => Some(&tail.reason),
@@ -212,6 +229,7 @@ fn scan_source<E>(
     base: &VerifiedBase,
     read_base: &VerifiedBase,
     geometry_length: u64,
+    frames: Option<Rc<dyn FrameSource>>,
     mut read: impl FnMut(usize, &mut [u8]) -> Result<(), E>,
 ) -> Result<SparseScan, E> {
     let mut report = VerificationReport {
@@ -242,7 +260,7 @@ fn scan_source<E>(
             });
         }
     };
-    let mut state = State::new(&header, base, read_base);
+    let mut state = State::new(&header, base, read_base, frames);
     if header.anchor_generation == 0 {
         report.safe_offset = HEADER_LEN;
         report.last_closed_generation = Some(0);
@@ -343,7 +361,7 @@ fn finish(state: State, mut report: VerificationReport) -> SparseScan {
 struct State {
     base: VerifiedBase,
     image: SparseOverlay,
-    pending: BTreeMap<u64, Box<[u8; SECTOR_LEN]>>,
+    pending: BTreeMap<u64, Stored>,
     sequence: u64,
     generation: u64,
     commands: u64,
@@ -353,12 +371,17 @@ struct State {
 }
 
 impl State {
-    fn new(header: &Header, base: &VerifiedBase, read_base: &VerifiedBase) -> Self {
+    fn new(
+        header: &Header,
+        base: &VerifiedBase,
+        read_base: &VerifiedBase,
+        frames: Option<Rc<dyn FrameSource>>,
+    ) -> Self {
         Self {
             base: read_base.clone(),
             // Replay may omit per-sector checks, but the mounted overlay must
             // keep checking its original parent after the scan ends.
-            image: SparseOverlay::new(Rc::new(base.clone())),
+            image: SparseOverlay::with_frames(Rc::new(base.clone()), frames),
             pending: BTreeMap::new(),
             sequence: 1,
             generation: if header.anchor_generation == 0 {
@@ -434,7 +457,14 @@ impl State {
                         return Err(Error::Anchor("unchanged base sector"));
                     }
                 }
-                self.pending.insert(lba, bytes);
+                // With a frame source the sector stays in the journal: its
+                // frame starts one frame length before `end_offset`.
+                let stored = if self.image.keeps_frames() {
+                    Stored::Frame((end_offset - FRAME_LEN) as u64)
+                } else {
+                    Stored::Bytes(bytes)
+                };
+                self.pending.insert(lba, stored);
             }
             Record::CommandEnd { sectors } => {
                 if self.anchor_pending && self.anchor_command_ended {
@@ -458,8 +488,8 @@ impl State {
                     .sectors
                     .checked_add(sectors)
                     .ok_or(Error::IntegerExhausted)?;
-                for (lba, bytes) in std::mem::take(&mut self.pending) {
-                    self.image.replace(lba, bytes);
+                for (lba, stored) in std::mem::take(&mut self.pending) {
+                    self.image.replace_stored(lba, stored);
                 }
                 self.commands = commands;
                 self.sectors = total_sectors;
@@ -542,7 +572,7 @@ impl ClosedScan {
             report.last_closed_generation = Some(0);
         }
         Ok(Self {
-            state: State::new(&header, base, base),
+            state: State::new(&header, base, base, None),
             report,
             length,
             offset: HEADER_LEN,
@@ -591,7 +621,7 @@ mod tests {
         let header = Header::new(&base, 0).unwrap();
         let mut report = scan(&header.encode().unwrap(), &base, SECTOR_LEN as u64).report;
         let base = VerifiedBase::memory(&base);
-        let mut state = State::new(&header, &base, &base);
+        let mut state = State::new(&header, &base, &base, None);
         state.sequence = u64::MAX;
         let mut frame = Frame {
             sequence: u64::MAX,
@@ -614,7 +644,9 @@ mod tests {
         );
         state.generation = 1;
         state.commands = u64::MAX;
-        state.pending.insert(0, Box::new([1; SECTOR_LEN]));
+        state
+            .pending
+            .insert(0, Stored::Bytes(Box::new([1; SECTOR_LEN])));
         let frame = Frame {
             sequence: 1,
             generation: 1,

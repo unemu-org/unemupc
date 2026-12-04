@@ -83,7 +83,9 @@ filesystem reflinks.
 
 Choose the append-only journal: incremental command persistence is the requested
 behavior, without an on-disk block lookup tree. Replay only sector replacements
-into a sparse in-memory overlay at mount. For example, a one-sector command
+into a sparse overlay at mount; a file-backed mount on Unix keeps replayed
+sectors in the journal file and indexes their frames (§ Memory and hashing,
+Replayed sectors stay in the journal file). For example, a one-sector command
 adds two 640-byte frames (1,280 bytes); a full 1.44 MB image copy is 1,474,560
 bytes. Heavy repeated overwrites can make the journal larger than full copies;
 retention and export are explicit parts of the design.
@@ -612,6 +614,70 @@ in both maps compare their complete sector bytes directly; an entry present in
 only one compares against the batch base. Explicit restores omitted from the
 new anchor therefore remain equivalent, without repeated overlay lookups or
 checks through a mounted parent. Every retained recovery point is still checked.
+
+#### Replayed sectors stay in the journal file
+
+A mounted overlay used to copy every sector its history replays into memory.
+That copy grew with the journal's distinct written sectors, not with the guest.
+A Windows 95 machine with a journaled C: and a games D: held 1.55 million
+replayed sectors: about 0.8 GB of sector copies and 61 MB of map nodes, for a
+16 MiB guest. Users must be able to run such machines on 8 GB hosts. So a
+file-backed mount on Unix now keeps each replayed sector as the byte offset
+of its frame. This covers the retention anchor's sectors too, which a scan
+holds as pending until their command ends.
+
+- **Where the sectors are read.** The mount opens a read-only descriptor of
+  its own on the journal file. It does so after the record is open, so the
+  record's exclusive lock already covers it. The overlay reads a replayed
+  sector back through that descriptor each time the guest or a tool reads it.
+  The descriptor is a plain host file. It is not opened through the record's
+  filesystem, so it never becomes the durability target.
+- **Every read is checked.** A frame read back must decode with a valid
+  checksum and be a SECTOR record of the requested LBA. It must also carry the
+  sequence its offset implies: frames are numbered from one, directly after
+  the header. Otherwise the read fails with a `FrameReadError` naming the
+  offset. The session latches it as host operation `journal read` and returns
+  a zero sector, as for a failed base read. Wrong bytes are never returned.
+- **Session writes win.** Sectors written in this session are held in memory
+  as before, and they replace a replayed entry of the same LBA. Records that
+  are not host journal files keep copies of replayed sectors, as before. These
+  are front-end contract records, the test filesystems, and hosts other than
+  Unix. A host that cannot open the descriptor also keeps copies; the mount
+  does not fail. Hosts other than Unix are excluded because the record closes
+  its own handle before the retention rename. That suggests a rename over an
+  open file fails there, so an extra descriptor could break retention
+  (INFERRED, not tested on such a host).
+- **Why the offsets stay valid.**
+  - While the session holds the lock, only the session writes the file, and
+    only beyond the replayed frames. It appends; it cuts a torn tail at mount
+    to the safe offset, which every replayed frame precedes; and it rolls a
+    failed append back to the length before it.
+  - Retention and checkpoint retention publish a new file by renaming a
+    temporary over the journal's name. On Unix the descriptor keeps reaching
+    the old file, whose bytes nothing changes, so replayed sectors survive any
+    number of retention commits in one session.
+  - Offline commit and export only read the journal.
+  - Rollback and tail repair cut the file in place, but they need the
+    exclusive lock, which a mounted session holds.
+- **After the session ends.** Finishing releases the lock and returns the
+  readable overlay. Before that release the overlay seals its descriptor: it
+  records the file's device, inode, length and modification and change times.
+  Every later read compares them before reading and again after, and refuses
+  a file that changed. An example is one that `media rollback` cut and a later
+  session extended in place. The check after the read matters: a rewrite during
+  the read could leave a well-formed frame of the same LBA and sequence at the
+  same offset, which no frame check can tell apart. After the session, the
+  assembly adapter latches such a failure as `journal read`, as the live
+  session does.
+- **Unchanged invariants.** Guest-visible bytes, determinism, journal bytes,
+  retention output and recovery are unchanged. A host read failure was already
+  possible for base reads and follows the same latching path. Retention still
+  replays into in-memory copies. Its own scans, the source history and the
+  readback of the replacement, are not frame-backed, so the session-end peak
+  of two coexisting sparse states remains.
+- **Cost.** One 640-byte positional read and one SHA-256 frame check per guest
+  read of a replayed sector, against a memory copy before. The index costs one
+  map entry per replayed sector, about 40 to 50 bytes.
 
 A session is unchanged when no valid nonempty write batch reached its overlay
 since mount. Empty batches, out-of-range batches, invalid NVRAM batches and writes
@@ -1577,7 +1643,7 @@ physical disk-failure or power-cut measurements.
 | Host errors: check every frontend cooperation/final-success boundary; stop further advancement and never seal/prune poison | `crates/assembly/src/persistence.rs`; `crates/cli/src/lib.rs`; [`crates/window/src/main.rs`](https://github.com/unemu-org/unemu/blob/8702727a5f88dae352d095ba456ab0ca5f529c72/crates/window/src/main.rs) | `failing_sink_preserves_guest_prefix_and_stops_at_frontend_boundary`; `journal_host_failures_are_reported_as_persistence_failures`, `journal_frontend_finishes_successful_caps_but_leaves_execution_errors_unsealed`; `journal_host_failure_stops_at_the_first_window_boundary`, `journal_presenter_finishes_halts_and_preserves_unsealed_execution_errors` |
 | Host errors: uncertain retention disables appends at next boundary without altering guest state | `crates/assembly/tests/persistence.rs`; `crates/assembly/src/persistence.rs` | `uncertain_checkpoint_latches_disabled_appends_and_stops_the_next_boundary`; `retention_failures_preserve_controller_status_dma_irq_and_virtual_time` |
 | Determinism: identical memory/status/DMA/IRQ/clock despite synchronous host latency or output failure | `crates/assembly/tests/persistence.rs` | `journal_and_volatile_have_identical_guest_state_at_every_boundary`, `failed_output_preserves_complete_guest_prefix_and_final_media`; no wall-time thresholds |
-| Determinism: no journal/base reads during command access; closed retention uses saved base | `crates/media/src/sink_tests.rs` | `mounted_sector_access_never_reads_or_seeks_host_storage`; `retention_keeps_two_closed_states_with_anchor_ids_reasons_and_new_sequences`; **READ:** `JournalMedia::base` and retention implementation use owned original bytes |
+| Determinism: no journal/base reads during command access; closed retention uses saved base. Amended: command access on a file-backed Unix mount now reads replayed sectors back from journal frames, each one checked; a failed check latches `journal read` with a zero sector, never other bytes (§ Memory and hashing, Replayed sectors stay in the journal file) | `crates/media/src/sink_tests.rs`; `crates/journal-files/src/frames_tests.rs` | `mounted_sector_access_never_reads_or_seeks_host_storage` (records without a frame source); `a_mounted_journal_reads_replayed_sectors_as_a_copied_replay_does`; `a_damaged_frame_latches_a_journal_read_failure_and_reads_zeros`; `retention_keeps_two_closed_states_with_anchor_ids_reasons_and_new_sequences`; **READ:** `JournalMedia::base` and retention implementation use owned original bytes |
 | Determinism: bytes/counters define hashes/sequences/ids; replay is an initial-state input | `crates/assembly/tests/persistence.rs`; `crates/media/tests/journal.rs` | `identical_guest_sessions_produce_byte_identical_journals` compares complete journal bytes across separate directories after identical full/partial writes, checkpoints and session closes; fixed vectors and `replay_preserves_order_padding_and_unchanged_sectors` establish replay |
 
 The strict per-instruction stop, interactive host-input timing, guest filesystem

@@ -426,7 +426,10 @@ impl SectorMedia for JournalAdapter {
         match &*self.0.borrow() {
             Session::Active(journal) => journal.read_sector(lba),
             Session::Finished(image, status) => image.read_sector(lba).unwrap_or_else(|error| {
-                status.latch_host_error("base read", error.to_string());
+                status.latch_host_error(
+                    journal::FrameReadError::operation(&error),
+                    error.to_string(),
+                );
                 [0; 512]
             }),
             Session::Empty => [0; 512],
@@ -528,4 +531,59 @@ pub(crate) fn check_distinct_journals(config: &MachineConfig) -> Result<(), Conf
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod finished_read_tests {
+    use super::*;
+    use unemu_core_api::{test_support::MemoryStorage, Storage};
+
+    /// A journal whose file can no longer be read back, as after another
+    /// holder changed it once the session released it.
+    struct Unreadable;
+    impl journal::FrameSource for Unreadable {
+        fn read_frame(&self, _: u64, _: &mut [u8; journal::FRAME_LEN]) -> std::io::Result<()> {
+            Err(std::io::Error::other(
+                "the journal file changed after its session ended",
+            ))
+        }
+    }
+
+    #[test]
+    fn a_finished_drive_latches_a_failed_frame_read_as_a_journal_read() {
+        let base = journal::VerifiedBase::zero(4 * 512).unwrap();
+        let storage = MemoryStorage::new();
+        let mut media = journal::JournalMedia::open_record(
+            storage.open("disk.upfj").unwrap(),
+            &base,
+            base.byte_len(),
+            SinkStatus::default(),
+        )
+        .unwrap();
+        media.write_batch(&[(1, [0x5A; 512])]);
+        media.finish().unwrap();
+        // The next session keeps LBA 1 as a frame of the journal, then ends.
+        let status = SinkStatus::default();
+        let media = journal::JournalMedia::mount_with_frames(
+            storage.open("disk.upfj").unwrap(),
+            &base,
+            base.byte_len(),
+            status.clone(),
+            false,
+            Some(Rc::new(Unreadable)),
+        )
+        .unwrap();
+        let (overlay, result) = media.finish_readable();
+        result.unwrap();
+        let adapter = JournalAdapter(Rc::new(RefCell::new(Session::Finished(
+            overlay,
+            status.clone(),
+        ))));
+        assert_eq!(adapter.read_sector(0), [0; 512]);
+        assert!(status.failure().is_none());
+        assert_eq!(adapter.read_sector(1), [0; 512]);
+        let failure = status.failure().unwrap();
+        assert_eq!(failure.operation, "journal read");
+        assert!(failure.message.contains("changed"), "{}", failure.message);
+    }
 }

@@ -16,11 +16,11 @@
 //! Tests measure ordering and recovery; physical durability assumes honest barriers.
 
 use crate::durability::{DeferredSync, SyncProgress};
-use crate::scan::scan_record;
+use crate::scan::scan_record_with_frames;
 use crate::store::{io_error, Cursor};
 use crate::{
-    ClosingReason, Error, Frame, Header, Record, Refusal, SectorSource, SparseOverlay, Status,
-    VerificationReport, VerifiedBase, FRAME_LEN, SECTOR_LEN,
+    ClosingReason, Error, Frame, FrameSource, Header, Record, Refusal, SectorSource, SparseOverlay,
+    Status, VerificationReport, VerifiedBase, FRAME_LEN, SECTOR_LEN,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
@@ -241,11 +241,27 @@ impl JournalMedia {
     /// of our own, and seal an interrupted session.
     #[doc(hidden)]
     pub fn mount(
+        record: Box<dyn contract::Record>,
+        base: &VerifiedBase,
+        geometry_length: u64,
+        status: SinkStatus,
+        created: bool,
+    ) -> Result<Self, OpenError> {
+        Self::mount_with_frames(record, base, geometry_length, status, created, None)
+    }
+
+    /// `mount`, keeping replayed sectors in the journal: `frames` reads the
+    /// same journal as `record` through a handle of its own, and the overlay
+    /// keeps frame offsets in place of sector copies. Sectors written by this
+    /// session stay in memory. See persistent-media.md § Memory and hashing.
+    #[doc(hidden)]
+    pub fn mount_with_frames(
         mut record: Box<dyn contract::Record>,
         base: &VerifiedBase,
         geometry_length: u64,
         status: SinkStatus,
         created: bool,
+        frames: Option<Rc<dyn FrameSource>>,
     ) -> Result<Self, OpenError> {
         let confirmed = Cell::new(0);
         let host = |operation, message: String| {
@@ -255,7 +271,7 @@ impl JournalMedia {
                 last_confirmed_sequence: confirmed.get(),
             }))
         };
-        let scan = scan_record(record.as_mut(), base, geometry_length)
+        let scan = scan_record_with_frames(record.as_mut(), base, geometry_length, frames)
             .map_err(|e| host("scan", e.to_string()))?;
         let image = match scan.overlay {
             Some(image) => image,
@@ -346,6 +362,8 @@ impl JournalMedia {
     /// Consume the session after an adapter has closed it through `close_with`.
     #[doc(hidden)]
     pub fn into_overlay(self) -> SparseOverlay {
+        // The record, and with it the journal's lock, is released right after.
+        self.image.seal_frames();
         self.image
     }
 
@@ -404,7 +422,8 @@ impl JournalMedia {
         match self.image.read_sector(lba) {
             Ok(bytes) => bytes,
             Err(error) => {
-                self.status.latch(self.failure("base read", error));
+                let operation = crate::FrameReadError::operation(&error);
+                self.status.latch(self.failure(operation, error));
                 [0; SECTOR_LEN]
             }
         }
@@ -498,7 +517,7 @@ impl JournalMedia {
     /// Preserve readable completed writes even when the closing barrier fails.
     pub fn finish_readable(mut self) -> (SparseOverlay, Result<(), SinkFailure>) {
         let result = self.close_generation(ClosingReason::SessionEnd);
-        (self.image, result)
+        (self.into_overlay(), result)
     }
 
     fn close_generation(&mut self, reason: ClosingReason) -> Result<(), SinkFailure> {
@@ -642,12 +661,13 @@ impl JournalMedia {
                     replacement.append(&header).map_err(storage_error)?;
                     new_header = Some(header);
                     let mut sectors = 0;
-                    for (&lba, bytes) in old.image().replacements() {
-                        if **bytes != base.read_sector(lba)? {
+                    for replacement_sector in old.image().replacements() {
+                        let (lba, bytes) = replacement_sector?;
+                        if *bytes != base.read_sector(lba)? {
                             emit(
                                 Record::Sector {
                                     lba,
-                                    bytes: bytes.clone(),
+                                    bytes: Box::new(*bytes),
                                 },
                                 anchor,
                                 replacement.as_mut(),
@@ -851,39 +871,44 @@ fn equivalent(
     }
     // A restore may be present in only one map. Read its missing value from
     // the operation's batch base, never through an overlay's mounted parent.
-    let mut a = a.replacements().peekable();
-    let mut b = b.replacements().peekable();
-    while a.peek().is_some() || b.peek().is_some() {
-        match (a.peek(), b.peek()) {
+    let mut a_items = a.replacements();
+    let mut b_items = b.replacements();
+    let mut a_next = a_items.next().transpose()?;
+    let mut b_next = b_items.next().transpose()?;
+    loop {
+        // Which sides advance: decided while borrowing, applied after.
+        let (advance_a, advance_b) = match (&a_next, &b_next) {
+            (None, None) => break,
             (Some((a_lba, a_bytes)), Some((b_lba, b_bytes))) if a_lba == b_lba => {
                 if a_bytes != b_bytes {
                     return Ok(false);
                 }
-                a.next();
-                b.next();
+                (true, true)
             }
-            (Some((a_lba, _)), Some((b_lba, _))) if a_lba < b_lba => {
-                if let Some((&lba, bytes)) = a.next() {
-                    if **bytes != base.read_sector(lba)? {
-                        return Ok(false);
-                    }
+            (Some((a_lba, a_bytes)), Some((b_lba, _))) if a_lba < b_lba => {
+                if **a_bytes != base.read_sector(*a_lba)? {
+                    return Ok(false);
                 }
+                (true, false)
             }
-            (_, Some(_)) => {
-                if let Some((&lba, bytes)) = b.next() {
-                    if **bytes != base.read_sector(lba)? {
-                        return Ok(false);
-                    }
+            (_, Some((b_lba, b_bytes))) => {
+                if **b_bytes != base.read_sector(*b_lba)? {
+                    return Ok(false);
                 }
+                (false, true)
             }
-            (Some(_), None) => {
-                if let Some((&lba, bytes)) = a.next() {
-                    if **bytes != base.read_sector(lba)? {
-                        return Ok(false);
-                    }
+            (Some((a_lba, a_bytes)), None) => {
+                if **a_bytes != base.read_sector(*a_lba)? {
+                    return Ok(false);
                 }
+                (true, false)
             }
-            (None, None) => break,
+        };
+        if advance_a {
+            a_next = a_items.next().transpose()?;
+        }
+        if advance_b {
+            b_next = b_items.next().transpose()?;
         }
     }
     base.check_unchanged()?;
