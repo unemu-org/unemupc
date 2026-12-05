@@ -17,7 +17,7 @@ mod iso;
 fn configuration(floppy: bool) -> assembly::MachineConfig {
     assert!(fixtures::fixture("seabios/bios-1.17.0-isa.bin").is_some());
     assert!(
-        include_str!("../../../Cargo.lock").contains("#9e85d6717b20d2cb6823e058db7d766d4d9f2b5e")
+        include_str!("../../../Cargo.lock").contains("#f4e53863b8c693749fd359eb290748ec47e74023")
     );
     let path = fixtures::root().join(if floppy {
         "machines/generic-486-freedos.toml"
