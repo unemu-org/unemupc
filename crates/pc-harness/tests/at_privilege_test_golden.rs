@@ -49,7 +49,7 @@ const OPEN_BIOS_SHA256: &str = "6938dc8b665fa120f33775163ab6bacc559389525db87ade
 const CAP: u64 = 100_000_000;
 // One POST, one floppy boot and the program with the open AT BIOS. Measured
 // at the CPU pin above.
-const GOLDEN_RETIRED: u64 = 6_391_138;
+const GOLDEN_RETIRED: u64 = 6_399_272;
 
 // The open AT BIOS reads the display switch with the IBM polarity; the mono
 // position selects the preset's MDA, where the screen check reads.

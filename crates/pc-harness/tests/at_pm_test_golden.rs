@@ -49,7 +49,7 @@ const OPEN_CAP: u64 = 300_000_000;
 // floppy boot, three INT 15h block moves and 16 rounds that resume without
 // POST, with the open AT BIOS. Measured at the CPU pin above; it moved from
 // 6,589,934 when the BIOS began clearing extended memory during POST.
-const OPEN_GOLDEN_RETIRED: u64 = 6_590_023;
+const OPEN_GOLDEN_RETIRED: u64 = 6_598_157;
 // The IBM BIOS resumes without POST, so one POST and the rounds fit easily.
 const IBM_CAP: u64 = 300_000_000;
 // One POST, one floppy boot, three INT 15h block moves and 16 rounds that

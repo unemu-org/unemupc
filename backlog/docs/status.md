@@ -6010,8 +6010,13 @@ smooth-scrolling timing finer than a frame remain unmodelled. See
   report abnormal termination with ST1 missing-address-mark when the selected
   rate differs from the rate the medium answers at in its drive: 500 kbps for
   1.44/1.2 MB, 250 kbps for 720 KB and for 360 KB in a 360K drive, 300 kbps
-  for 360 KB in a 1.2M drive. Fault result/IRQ occurs on the final command byte, without DMA
-  or rotational delay; DIR reads and seek/sense commands are unchanged.
+  for 360 KB in a 1.2M drive. READ DATA and WRITE DATA faults give their
+  result and IRQ on the final command byte, without DMA or rotational delay.
+  READ ID gives them at the end of its ID search, one sector period on a
+  readable track and two revolutions (MA) otherwise, from the drive's 300 or
+  360 rpm (Intel 82077AA datasheet, READ ID): Windows 95's protected-mode
+  floppy driver ignored the interrupt that came with the last command byte and
+  reported A: not ready. DIR reads and seek/sense commands are unchanged.
   IBM PC AT Technical Reference, Fixed Disk and Diskette Drive Adapter,
   Diskette Control Register (3F7h), does not specify its reset value.
   ASSUMED: device reset selects 500 kbps; DOR reset preserves the adapter

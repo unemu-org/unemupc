@@ -900,9 +900,9 @@ pub fn seabios_int10_modes_have_golden_frames(chip: CpuChip) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         if chip == CpuChip::I80386 {
-            8_530_096
+            8_621_133
         } else {
-            11_104_092
+            11_287_268
         }
     );
     assert_eq!(
@@ -1192,7 +1192,7 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
         text_sha256(&screen),
         match (chip == CpuChip::I80386, ide) {
             (true, false) => "0fbdd8acac3037c89d098ff1a21d43bd767b0ca7a81c18b1ecaebb70907282b2",
-            (true, true) => "998d3feaae41ac8dd1c9ae964923cc87d4b6f1e353c45c02646780db971920d5",
+            (true, true) => "27b21ad7ece7eafc43b2b3a8d8ab822a94a7882b505fee6e1c9d4dfeb5e57b3e",
             (false, false) => "8456147fac982428ea6abeff04a22770f703af09e4ecfb82f087034826177a7e",
             (false, true) => "84c6ed34f1a68f63adcaf3dd7e25b1ba7d0ead0f299307e80b207ebc8bfdfc7e",
         }
@@ -1202,10 +1202,10 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
     assert_eq!(
         assembled.machine.cpu().retired(),
         match (chip == CpuChip::I80386, ide) {
-            (true, false) => 10_718_488,
-            (true, true) => 10_816_201,
-            (false, false) => 13_318_535,
-            (false, true) => 13_416_248,
+            (true, false) => 10_818_488,
+            (true, true) => 10_916_200,
+            (false, false) => 13_418_535,
+            (false, true) => 13_516_248,
         }
     );
     let serial = serial_until(&mut assembled, chip, b"A:\\>");
@@ -1252,7 +1252,7 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
             assert_eq!(
                 text_sha256(&text),
                 if chip == CpuChip::I80386 {
-                    "ea7570aa1cfd5cd6419330d97d46169a947519686e2d92cb26ec099e77315165"
+                    "d503d7a65b55abf626e32c824d9b7daf20929eb8facdf2d3dcb8bfe6a4e6d8d7"
                 } else {
                     "69417229e1b3356358125a6f9fdbfe8ebb65112b7847f18f32d6b13912bc59be"
                 }
@@ -1268,7 +1268,7 @@ fn freedos_prompt(chip: CpuChip, ide: bool, config: assembly::MachineConfig) {
             assert_eq!(
                 retired,
                 if chip == CpuChip::I80386 {
-                    13_991_030
+                    13_991_029
                 } else {
                     16_391_077
                 }
@@ -1467,9 +1467,9 @@ fn seabios_freedos_jemmex_v86_with(chip: CpuChip, differential: bool) {
             assert_eq!(
                 assembled.machine.cpu().retired(),
                 if chip == CpuChip::I80386 {
-                    12_467_725
+                    12_567_725
                 } else {
-                    14_968_535
+                    15_167_977
                 }
             );
             assert_eq!(
@@ -1755,9 +1755,12 @@ fn seabios_freedos_dos32a_with(chip: CpuChip, vcpi: bool, differential: bool) {
                 assembled.machine.cpu().retired(),
                 match (chip, vcpi) {
                     (CpuChip::I80386, false) => 13_491_137,
-                    (CpuChip::I80386, true) => 14_567_171,
-                    (_, false) => 15_991_184,
-                    (_, true) => 17_167_218,
+                    (CpuChip::I80386, true) => 14_667_171,
+                    (_, false) => 16_191_184,
+                    // The two 486 chips leave the prompt poll at different
+                    // points of the monitor's timer handler.
+                    (CpuChip::I80486DxCpuid, true) => 17_267_231,
+                    (_, true) => 17_267_227,
                 }
             );
             assert_eq!(
@@ -1792,9 +1795,9 @@ fn seabios_freedos_dos32a_with(chip: CpuChip, vcpi: bool, differential: bool) {
                         assembled.machine.cpu().retired(),
                         match (chip, vcpi) {
                             (CpuChip::I80386, false) => 13_781_649,
-                            (CpuChip::I80386, true) => 14_857_858,
-                            (_, false) => 16_581_696,
-                            (_, true) => 17_757_730,
+                            (CpuChip::I80386, true) => 14_957_865,
+                            (_, false) => 16_781_696,
+                            (_, true) => 17_857_730,
                         }
                     );
                     assert_eq!(

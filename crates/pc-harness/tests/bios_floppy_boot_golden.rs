@@ -80,7 +80,7 @@ fn bios_int19_reads_boot_sector_over_the_floppy() {
     // CMOS 32h=20h supplies the century in the BIOS RTC date 2000-01-01.
     session::assert_golden(
         &run,
-        18_990_963,
+        18_999_098,
         20_000_000,
         0xbfa3c76f8f761e6b,
         0x92c581d95567fb07,

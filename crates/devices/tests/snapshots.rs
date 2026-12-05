@@ -634,7 +634,7 @@ fn fdc_reset_poll_supersession_continues_at_every_byte_boundary() {
                 }
             }
             let blob = source.device().save();
-            assert_eq!(blob[0], 5);
+            assert_eq!(blob[0], 6);
             let mut restored = MockBus::new(mounted_fdc());
             restored.device_mut().restore(&blob).unwrap();
             assert_eq!(restored.device().save(), blob);
@@ -935,6 +935,10 @@ checks!(
     &[0xC4, 0xC6, 0xD0, 0xD6, 0xD8, 0xDA, 0xDC, 0xDE, 0x8B]
 );
 
+/// Virtual ticks past every READ ID search on the 1.44 MB drive: a missing
+/// address mark ends after two revolutions at 300 rpm.
+const READ_ID_SEARCH_LIMIT: u64 = 477_273;
+
 #[test]
 fn fdc_data_rate_round_trip_preserves_nondefault_and_reserved_selections() {
     for rate in 1..4 {
@@ -942,8 +946,8 @@ fn fdc_data_rate_round_trip_preserves_nondefault_and_reserved_selections() {
         original.port_write(0x3F2, 1, 0x0C).unwrap();
         original.port_write(0x3F7, 1, rate).unwrap();
         let blob = original.device().save();
-        assert_eq!(blob[0], 5);
-        assert_eq!(blob.get(blob.len() - 21), Some(&(rate as u8)));
+        assert_eq!(blob[0], 6);
+        assert_eq!(blob.get(blob.len() - 29), Some(&(rate as u8)));
         let mut restored = MockBus::new(mounted_fdc());
         restored.device_mut().restore(&blob).unwrap();
         assert_eq!(restored.device().save(), blob);
@@ -951,6 +955,7 @@ fn fdc_data_rate_round_trip_preserves_nondefault_and_reserved_selections() {
             for byte in [0x4A, 0] {
                 bus.port_write(0x3F5, 1, byte).unwrap();
             }
+            bus.tick(READ_ID_SEARCH_LIMIT);
             let result: Vec<_> = (0..7).map(|_| bus.port_read(0x3F5, 1).unwrap()).collect();
             assert_eq!(result, [0x40, 1, 0, 0, 0, 1, 2]);
         }
@@ -967,14 +972,15 @@ fn fdc_data_rate_previous_version_restores_with_500_kbps_default() {
     let mut bus = MockBus::new(mounted_fdc());
     bus.port_write(0x3F7, 1, 2).unwrap();
     bus.device_mut().restore(&previous).unwrap();
-    assert_eq!(bus.device().save()[0], 5);
+    assert_eq!(bus.device().save()[0], 6);
     assert_eq!(
-        bus.device().save().get(bus.device().save().len() - 21),
+        bus.device().save().get(bus.device().save().len() - 29),
         Some(&0)
     );
     for byte in [0x4A, 0] {
         bus.port_write(0x3F5, 1, byte).unwrap();
     }
+    bus.tick(READ_ID_SEARCH_LIMIT);
     let result: Vec<_> = (0..7).map(|_| bus.port_read(0x3F5, 1).unwrap()).collect();
     assert_eq!(result, [0, 0, 0, 0, 0, 1, 2]);
 }

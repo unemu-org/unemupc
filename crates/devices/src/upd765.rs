@@ -97,11 +97,11 @@
 //! | RECALIBRATE                    | `0x07` | partial  | PCN=0; installed, even empty: SE; absent: SE+EC, abnormal IRQ6 |
 //! | SENSE INTERRUPT STATUS         | `0x08` | yes      | ST0 + PCN, or invalid if idle; ASSUMED: seek/recalibrate completion discards remaining reset polls |
 //! | SEEK                           | `0x0F` | yes      | set present cylinder, IRQ6     |
-//! | READ ID                        | `0x4A` | partial  | matching rate: synthetic R=1/N=2; empty: waits for index |
+//! | READ ID                        | `0x4A` | partial  | timed ID search; matching rate: synthetic R=1/N=2; empty: waits for index |
 //! | READ DATA                      | `0x06` | yes      | DMA transfer to memory, IRQ6   |
 //! | WRITE DATA                     | `0x05` | yes      | DMA transfer from memory, IRQ6 |
 //! | CCR data rate                  | `3F7h` write | yes | 500/300/250 kbps; rate mismatch faults with ST1 MA |
-//! | Rate-dependent timing          | —      | no       | transfer/ID-search delays are collapsed |
+//! | Rate-dependent timing          | —      | partial  | READ ID search timed; transfer and READ/WRITE DATA ID-search delays collapsed |
 //!
 //! IBM PC AT Technical Reference, Fixed Disk and Diskette Drive Adapter,
 //! Diskette Control Register (3F7h), p. 15: bits 1-0 select 00=500, 01=300,
@@ -146,9 +146,16 @@
 //! mounted media, at the final command byte like other pre-transfer faults,
 //! without DMA. WRITE DATA checks write protection before the ID search: NW
 //! wins over MA/ND. Otherwise MA precedes CHS-based ND, because the wrong rate
-//! prevents decoding any ID field. The two-index search delay is collapsed;
-//! empty bays still wait for index. READ ID faults use PCN/HD/R=1/N=2, the
-//! synthetic ID convention; DATA faults echo C/R/N and physical HD as below.
+//! prevents decoding any ID field. READ ID waits out its ID search before the
+//! result and IRQ6: Intel 82077AA datasheet, Command Set Descriptions, READ ID,
+//! ends the command with MA only after the second index pulse. Drivers rely on
+//! that time: Windows 95's protected-mode floppy driver ignores a READ ID
+//! interrupt raised with the last command byte, times out and reports the drive
+//! not ready. The search lasts one sector period when an ID field is readable
+//! and two revolutions otherwise (see `Upd765::id_search_time`).
+//! READ/WRITE DATA still collapse the two-index search; empty bays still wait
+//! for index. READ ID faults use PCN/HD/R=1/N=2, the synthetic ID convention;
+//! DATA faults echo C/R/N and physical HD as below.
 //! Seek, recalibrate and sense commands do not depend on the selected rate.
 //!
 //! IBM Personal Computer AT Technical Reference, Fixed Disk and Diskette
@@ -214,8 +221,9 @@
 //!   no data-port streaming path.
 //! - **Cycle-accurate timing**: SPECIFY's step-rate / head-load / head-unload
 //!   times are accepted and discarded; seeks complete immediately, and mounted
-//!   reads finish on DMA completion. No rotational-latency model exists; empty
-//!   bays never synthesize index pulses.
+//!   reads finish on DMA completion. Only READ ID's search has a duration, from
+//!   the drive's rotation speed; no angular position is kept, and empty bays
+//!   never synthesize index pulses.
 //! - **The skip (SK) modifier and MFM/FM selection**: SK and MFM do not change
 //!   the transfer; READ and WRITE treat the raw image as normal MFM sectors.
 //!
@@ -227,19 +235,22 @@
 //! Snapshots contain registers, command/result phases, pending DMA context
 //! and request data, and the absolute trace time base. Mounted media and
 //! installed-drive wiring belong to the receiving instance and must match the
-//! saved controller. This model has no timed execution deadlines (NEC µPD765
-//! datasheet, Execution Phase).
+//! saved controller. The one timed execution deadline is READ ID's ID search
+//! (NEC µPD765 datasheet, Execution Phase), which snapshots carry.
 //! Snapshot v4 appends the CCR rate encoding to v3's layout. V3 restores with
 //! the reset rate (500 kbps), because it did not retain CCR writes. V3 stores
 //! the interrupt latch before the DOR gate and permits an empty-bay ID search
 //! without DMA. Version 5 adds catalogue indices and change lines; v3/v4 restore
-//! with medium zero and clear lines. Versions before v3 are rejected. Restore
-//! rejects selection changes in any slot containing journaled media: only the
-//! owning machine can seal/reopen those sessions. A future machine snapshot API
-//! must coordinate that persistence boundary before restoring devices. Restore
-//! validates the waiting opcode, full command, empty slot, and absence of
-//! results and DMA before accepting that execution phase.
+//! with medium zero and clear lines. Version 6 appends READ ID's search
+//! deadline; earlier versions restore without one. Versions before v3 are
+//! rejected. Restore rejects selection changes in any slot containing
+//! journaled media: only the owning machine can seal/reopen those sessions.
+//! A future machine snapshot API must coordinate that persistence boundary
+//! before restoring devices. Restore validates the waiting opcode, full
+//! command, empty slot, and absence of results and DMA before accepting that
+//! execution phase; a search deadline needs a running READ ID on mounted media.
 
+use device::clock::{ClockDomain, Ratio};
 use device::{
     AccessDir, Device, DeviceError, DmaOp, DmaOutcome, DmaRequest, InMemoryMedia, NextEvent,
     SectorMedia, SectorWrite, TraceEvent, VClock,
@@ -526,7 +537,7 @@ pub enum MediaChangeError {
 }
 
 /// Snapshot layout version tag.
-const SNAPSHOT_VERSION: u8 = 5;
+const SNAPSHOT_VERSION: u8 = 6;
 
 /// Assumed adapter reset rate: CCR 00 selects 500 kbps (see module coverage).
 const RESET_DATA_RATE: u8 = 0;
@@ -663,6 +674,9 @@ pub struct Upd765 {
     media_lists: [Vec<Option<Drive>>; 4],
     inserted: [Option<usize>; 4],
     disk_changed: [bool; 4],
+    /// Virtual time at which a READ ID on mounted media ends its ID search;
+    /// `None` when no such search runs.
+    id_search_due: Option<VClock>,
     /// Trace events observed since the last [`Device::take_trace`].
     trace: device::TraceBuffer,
     /// Virtual time of the most recent [`Device::tick`], stamped onto traces.
@@ -693,6 +707,7 @@ impl Upd765 {
             media_lists: std::array::from_fn(|_| Vec::new()),
             inserted: [None; 4],
             disk_changed: [false; 4],
+            id_search_due: None,
             trace: device::TraceBuffer::default(),
             now: VClock::ZERO,
         }
@@ -858,6 +873,14 @@ impl Upd765 {
         if let Some(index) = self.inserted[unit].take() {
             self.media_lists[unit][index] = self.drives[unit].take();
         }
+        if self
+            .command
+            .get(1)
+            .is_some_and(|value| usize::from(value & 3) == unit)
+        {
+            // Without a disk no index pulse can end a running ID search.
+            self.id_search_due = None;
+        }
         self.disk_changed[unit] = true;
         Ok(())
     }
@@ -1015,6 +1038,7 @@ impl Upd765 {
             self.irq = false;
         }
         if value & DOR_NOT_RESET == 0 || leaving_reset {
+            self.id_search_due = None;
             self.phase = Phase::Idle;
             self.command.clear();
             self.result.clear();
@@ -1181,11 +1205,51 @@ impl Upd765 {
         self.phase = Phase::Result;
     }
 
-    /// READ ID: report synthetic C/H/R/N on mounted media. Without index pulses,
-    /// stay in execution until reset or insertion (NEC µPD765A, READ ID and ST1 MA).
+    /// READ ID: start the ID search. Intel 82077AA datasheet, Command Set
+    /// Descriptions, READ ID: the controller reports the first ID field it can
+    /// read, or MA after the second index pulse; the result and its interrupt
+    /// come at the end of that execution phase, never with the last command
+    /// byte. Mounted media end the search after [`Self::id_search_time`]; an
+    /// empty bay supplies no index pulses and waits until reset or insertion.
+    fn cmd_read_id(&mut self) {
+        let unit = usize::from(self.command[1] & 0b11);
+        self.phase = Phase::Execution;
+        self.id_search_due = self.drives[unit].as_ref().map(|media| {
+            let ticks = self.id_search_time(unit, media.geometry);
+            VClock(self.now.0.saturating_add(ticks))
+        });
+    }
+
+    /// Virtual ticks a READ ID on drive `unit` searches before its result.
+    /// ASSUMED, as the model keeps no angular position: an ID field is found
+    /// one sector period after the command (the synthetic R=1 below), and a
+    /// track without a readable ID field ends after two revolutions, the
+    /// latest the second index pulse can come. IBM PC AT Technical Reference,
+    /// High Capacity Diskette Drive: the 1.2 MB drive turns at 360 rpm;
+    /// ASSUMED: every other drive type turns at 300 rpm. The sector period
+    /// ignores gap lengths.
+    fn id_search_time(&self, unit: usize, geometry: FloppyGeometry) -> u64 {
+        let rpm = if self.drive_types[unit] == Some(DriveType::HD1200) {
+            360
+        } else {
+            300
+        };
+        let readable = self.track_under_head(unit, geometry).is_some()
+            && self.data_rate == self.medium_rate(unit, geometry);
+        if readable {
+            let sectors = u64::from(geometry.sectors_per_track.max(1));
+            ClockDomain::from_hz(Ratio::new(rpm * sectors, 60)).ticks(1)
+        } else {
+            ClockDomain::from_hz(Ratio::new(rpm, 60)).ticks(2)
+        }
+    }
+
+    /// End READ ID's ID search: report synthetic C/H/R/N on mounted media, or
+    /// ST1 MA (NEC µPD765A, READ ID and ST1 MA). Media ejected during the
+    /// search leave it waiting for index pulses, like an empty bay.
     /// A double-stepped medium's ID cylinder is the track under the head; between
     /// tracks there is no ID field (see the module's drive and medium types).
-    fn cmd_read_id(&mut self) {
+    fn finish_read_id(&mut self) {
         let drive_head = self.command[1];
         let drive = drive_head & 0b11;
         let head = (drive_head >> 2) & 1;
@@ -1744,15 +1808,21 @@ impl Device for Upd765 {
             return;
         }
         // Empty-bay searches cannot advance without external index pulses;
-        // mounted transfers finish through DMA. This clock only stamps traces.
+        // mounted transfers finish through DMA. READ ID on mounted media ends
+        // at its search deadline.
         self.now = now;
+        if self.id_search_due.is_some_and(|due| due <= now) {
+            self.id_search_due = None;
+            self.finish_read_id();
+        }
     }
 
     /// NEC µPD765 datasheet, SPECIFY, SEEK and RECALIBRATE: step/head timings
     /// are accepted but not enforced here. Reset IRQ and seeks finish on port
-    /// access; READ/WRITE DATA finishes on DMA completion, with no timed phase.
+    /// access; READ/WRITE DATA finishes on DMA completion. The one timed phase
+    /// is READ ID's ID search on mounted media.
     fn next_event(&self, _: VClock) -> NextEvent {
-        NextEvent::Dormant
+        self.id_search_due.map_or(NextEvent::Dormant, NextEvent::At)
     }
 
     fn irq_pending(&self) -> bool {
@@ -1886,6 +1956,12 @@ impl Device for Upd765 {
             );
             blob.push(u8::from(self.disk_changed[unit]));
         }
+        blob.extend_from_slice(
+            &self
+                .id_search_due
+                .map_or(u64::MAX, |due| due.0)
+                .to_le_bytes(),
+        );
         blob
     }
 
@@ -1897,7 +1973,7 @@ impl Device for Upd765 {
         let mut it = snapshot.iter().copied();
         let mut next = || it.next().ok_or(bad("snapshot truncated"));
         let version = next()?;
-        if !matches!(version, 3 | 4 | SNAPSHOT_VERSION) {
+        if !matches!(version, 3..=SNAPSHOT_VERSION) {
             return Err(bad("unsupported snapshot version"));
         }
         let mut inserted = std::array::from_fn(|unit| {
@@ -1908,14 +1984,15 @@ impl Device for Upd765 {
             }
         });
         let mut disk_changed = [false; 4];
+        // Version 6 appends the ID search deadline after the catalogue tail.
+        let deadline_len = if version >= 6 { 8 } else { 0 };
         if version >= 5 {
+            let end = snapshot
+                .len()
+                .checked_sub(deadline_len)
+                .ok_or(bad("snapshot truncated"))?;
             let tail = snapshot
-                .get(
-                    snapshot
-                        .len()
-                        .checked_sub(20)
-                        .ok_or(bad("snapshot truncated"))?..,
-                )
+                .get(end.checked_sub(20).ok_or(bad("snapshot truncated"))?..end)
                 .ok_or(bad("snapshot truncated"))?;
             for unit in 0..4 {
                 let chunk = &tail[unit * 5..unit * 5 + 5];
@@ -2104,6 +2181,17 @@ impl Device for Upd765 {
                 next()?;
             }
         }
+        let mut id_search_due = None;
+        if version >= 6 {
+            let mut due = [0; 8];
+            for byte in &mut due {
+                *byte = next()?;
+            }
+            let due = u64::from_le_bytes(due);
+            if due != u64::MAX {
+                id_search_due = Some(VClock(due));
+            }
+        }
         if it.next().is_some() {
             return Err(bad("trailing snapshot bytes"));
         }
@@ -2117,6 +2205,13 @@ impl Device for Upd765 {
             None => result_len == 1,
             _ => false,
         };
+        let searching_id = command_consistent
+            && phase == Phase::Execution
+            && pending_tag == 0
+            && id_search_due.is_some()
+            && command.first().map(|op| op & 0x1F) == Some(0x0A)
+            && command_len == expected
+            && inserted[usize::from(command[1] & 3)].is_some();
         let valid_phase = command_consistent
             && match phase {
                 Phase::Idle => {
@@ -2131,10 +2226,11 @@ impl Device for Upd765 {
                 }
                 Phase::Execution => {
                     let waiting_for_index = pending_tag == 0
+                        && id_search_due.is_none()
                         && matches!(command.first().map(|op| op & 0x1F), Some(5 | 6 | 0x0A))
                         && command_len == expected
                         && inserted[usize::from(command[1] & 3)].is_none();
-                    (pending_tag != 0 || waiting_for_index)
+                    (pending_tag != 0 || waiting_for_index || searching_id)
                         && result.is_empty()
                         && result_index == 0
                 }
@@ -2145,7 +2241,7 @@ impl Device for Upd765 {
                         && (command.is_empty() || command_len == expected)
                 }
             };
-        if !valid_phase {
+        if !valid_phase || (id_search_due.is_some() && !searching_id) {
             return Err(bad("inconsistent command phase"));
         }
         for (unit, &selected) in inserted.iter().enumerate() {
@@ -2182,6 +2278,7 @@ impl Device for Upd765 {
         self.pending_request = pending_request;
         self.pending_read = pending_read;
         self.pending_write = pending_write;
+        self.id_search_due = id_search_due;
         Ok(())
     }
 
@@ -2478,15 +2575,16 @@ mod tests {
                 "rejected restore is atomic"
             );
             for version in [3, 4] {
-                let mut legacy = saved[..saved.len() - 20].to_vec();
+                let mut legacy = saved[..saved.len() - 28].to_vec();
                 legacy[0] = version;
                 if version == 3 {
                     legacy.pop();
                 }
-                assert!(
-                    bus.device_mut().restore(&legacy).is_err(),
-                    "legacy medium-zero defaults also require persistence"
-                );
+                let error = bus
+                    .device_mut()
+                    .restore(&legacy)
+                    .expect_err("legacy medium-zero defaults also require persistence");
+                assert!(error.to_string().contains("journaled medium"));
                 assert_eq!(bus.device_mut().save(), before);
             }
             swap_fdc(&mut bus).eject(0).unwrap();
@@ -2581,6 +2679,8 @@ mod tests {
         bus_command(&mut bus, &[0x4a, 0]);
         assert_eq!(bus.port_read(MSR, 1).unwrap(), 0x10);
         swap_fdc(&mut bus).insert(0, 1).unwrap();
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), 0x10);
+        bus.tick(id_search_limit());
         assert_eq!(bus_results(&mut bus, 7), [0, 0, 0, 0, 0, 1, 2]);
         let saved = bus.device().save();
         bus.device_mut().restore(&saved).unwrap();
@@ -2599,8 +2699,15 @@ mod tests {
         assert_eq!(swap_fdc(&mut bus).inserted_medium(0), Some(1));
         assert_eq!(swap_fdc(&mut bus).inserted_medium(1), None);
         assert_eq!(bus.device().save(), saved);
+        // Version 5 lacks the ID search deadline; it keeps the catalogue.
+        let mut v5 = saved[..saved.len() - 8].to_vec();
+        v5[0] = 5;
+        bus.device_mut().restore(&v5).unwrap();
+        assert_eq!(swap_fdc(&mut bus).inserted_medium(0), Some(1));
+        assert_eq!(swap_fdc(&mut bus).inserted_medium(1), None);
+        assert_eq!(bus.device().save(), saved);
         for version in [3, 4] {
-            let mut old = saved[..saved.len() - 20 - usize::from(version == 3)].to_vec();
+            let mut old = saved[..saved.len() - 28 - usize::from(version == 3)].to_vec();
             old[0] = version;
             bus.device_mut().restore(&old).unwrap();
             assert_eq!(swap_fdc(&mut bus).inserted_medium(0), Some(0));
@@ -2610,7 +2717,7 @@ mod tests {
         let before = bus.device().save();
         let mut invalid = saved;
         let end = invalid.len();
-        invalid[end - 20] = 99;
+        invalid[end - 28] = 99;
         assert!(bus.device_mut().restore(&invalid).is_err());
         assert_eq!(bus.device().save(), before);
     }
@@ -2622,34 +2729,34 @@ mod tests {
             bus.port_write(DIR_CCR, 1, value).unwrap();
             assert_eq!(bus.port_read(DIR_CCR, 1).unwrap(), 0);
             let saved = bus.device().save();
-            assert_eq!(saved[0], 5);
-            assert_eq!(saved.get(saved.len() - 21), Some(&((value as u8) & 3)));
+            assert_eq!(saved[0], SNAPSHOT_VERSION);
+            assert_eq!(saved.get(saved.len() - 29), Some(&((value as u8) & 3)));
         }
     }
 
     #[test]
     fn data_rate_device_reset_defaults_to_500_but_dor_reset_preserves_selection() {
         let mut bus = MockBus::new(Box::new(ready_fdc(Vec::new())));
-        assert_eq!(bus.device().save()[0], 5);
+        assert_eq!(bus.device().save()[0], SNAPSHOT_VERSION);
         assert_eq!(
-            bus.device().save().get(bus.device().save().len() - 21),
+            bus.device().save().get(bus.device().save().len() - 29),
             Some(&0)
         );
         for rate in 0..4 {
             bus.port_write(DIR_CCR, 1, rate).unwrap();
             bus.port_write(DOR, 1, 0).unwrap();
             assert_eq!(
-                bus.device().save().get(bus.device().save().len() - 21),
+                bus.device().save().get(bus.device().save().len() - 29),
                 Some(&(rate as u8))
             );
             bus.port_write(DOR, 1, 0x1C).unwrap();
             assert_eq!(
-                bus.device().save().get(bus.device().save().len() - 21),
+                bus.device().save().get(bus.device().save().len() - 29),
                 Some(&(rate as u8))
             );
             bus.device_mut().reset();
             assert_eq!(
-                bus.device().save().get(bus.device().save().len() - 21),
+                bus.device().save().get(bus.device().save().len() - 29),
                 Some(&0)
             );
         }
@@ -2684,6 +2791,12 @@ mod tests {
                 bus_command(&mut bus, &bytes[..bytes.len() - 1]);
                 assert!(!bus.device().irq_pending());
                 bus_command(&mut bus, &bytes[bytes.len() - 1..]);
+                if opcode == 0x4A {
+                    // The ID search, not the last command byte, ends READ ID.
+                    assert!(!bus.device().irq_pending());
+                    assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_BUSY));
+                    bus.tick(id_search_limit());
+                }
                 let request = bus.device_mut().take_dma_request();
                 if let Some(request) = &request {
                     assert_eq!(request.op, DmaOp::ToMemory(vec![0xA5; SECTOR_SIZE]));
@@ -2881,9 +2994,7 @@ mod tests {
         ])));
         for (rate, expected) in [(1, [0x40, 1, 0, 0, 0, 1, 2]), (0, [0, 0, 0, 0, 0, 1, 2])] {
             bus.port_write(DIR_CCR, 1, rate).unwrap();
-            bus_command(&mut bus, &[0x4A, 0]);
-            assert!(bus.device().irq_pending());
-            assert_eq!(bus_results(&mut bus, 7), expected);
+            assert_eq!(bus_read_id(&mut bus, 0), expected);
         }
     }
 
@@ -3162,6 +3273,7 @@ mod tests {
         let mut bus = MockBus::new(Box::new(ready_fdc(vec![0x5A; SECTOR_SIZE])));
         let expected: Vec<u8> = if opcode == 0x4A {
             bus_command(&mut bus, &[opcode, 0]);
+            bus.tick(id_search_limit());
             vec![0, 0, 0, 0, 0, 1, 2]
         } else {
             bus_command(&mut bus, &[opcode, 0, 0, 0, 1, 2, 1, 0x1B, 0xFF]);
@@ -3294,8 +3406,7 @@ mod tests {
             bus_command(&mut bus, &[8]);
             assert_eq!(bus_results(&mut bus, 2), vec![ST0_POLL | drive, 0]);
         }
-        bus_command(&mut bus, &[0x4A, 0]);
-        assert_eq!(bus_results(&mut bus, 7), vec![0, 0, 0, 0, 0, 1, 2]);
+        assert_eq!(bus_read_id(&mut bus, 0), vec![0, 0, 0, 0, 0, 1, 2]);
     }
 
     #[test]
@@ -3733,6 +3844,23 @@ mod tests {
         (0..count)
             .map(|_| bus.port_read(DATA, 1).unwrap() as u8)
             .collect()
+    }
+
+    /// Virtual ticks that end every READ ID search the model times: two
+    /// revolutions of a 300 rpm drive.
+    fn id_search_limit() -> u64 {
+        ClockDomain::from_hz(Ratio::new(300, 60)).ticks(2)
+    }
+
+    /// READ ID on mounted media: busy without INT until the search ends,
+    /// then the seven result bytes.
+    fn bus_read_id(bus: &mut MockBus, unit_head: u8) -> Vec<u8> {
+        bus_command(bus, &[0x4A, unit_head]);
+        assert!(!bus.device().irq_pending());
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_BUSY));
+        bus.tick(id_search_limit());
+        assert!(bus.device().irq_pending());
+        bus_results(bus, 7)
     }
 
     #[test]
@@ -4270,6 +4398,8 @@ mod tests {
         let _ = results(&mut fdc, 2);
         fdc.irq = false;
         command(&mut fdc, &[0x4A, 0x00]); // READ ID, drive 0 head 0
+        assert!(!fdc.irq_pending(), "the ID search precedes the result");
+        fdc.tick(VClock(fdc.now.0 + id_search_limit()));
         assert!(fdc.irq_pending());
         let res = results(&mut fdc, 7);
         assert_eq!(res[3], 7, "C = present cylinder");
@@ -5171,8 +5301,7 @@ mod tests {
                 rate,
             );
             bus_seek(&mut bus, 4, 79);
-            bus_command(&mut bus, &[0x4A, 4]);
-            let id = bus_results(&mut bus, 7);
+            let id = bus_read_id(&mut bus, 4);
             let read = try_read(&mut bus, 4, 79, 1, 9);
             if readable {
                 assert_eq!(id, [4, 0, 0, 79, 1, 1, 2]);
@@ -5209,8 +5338,7 @@ mod tests {
                 rate,
             );
             bus_seek(&mut bus, 0, 6);
-            bus_command(&mut bus, &[0x4A, 0]);
-            assert_eq!(bus_results(&mut bus, 7), [0x40, 1, 0, 6, 0, 1, 2]);
+            assert_eq!(bus_read_id(&mut bus, 0), [0x40, 1, 0, 6, 0, 1, 2]);
             assert_eq!(
                 try_read(&mut bus, 0, 3, 0, 1).unwrap_err(),
                 [0x40, 1, 0, 3, 0, 1, 2]
@@ -5224,8 +5352,7 @@ mod tests {
         for track in [0, 1, 20, 39] {
             // The BIOS seeks to twice the track; the ID field carries the track.
             bus_seek(&mut bus, 4, track * 2);
-            bus_command(&mut bus, &[0x4A, 4]);
-            assert_eq!(bus_results(&mut bus, 7), [4, 0, 0, track, 1, 1, 2]);
+            assert_eq!(bus_read_id(&mut bus, 4), [4, 0, 0, track, 1, 1, 2]);
             let offset = FloppyGeometry::DD360.chs_to_offset(track, 1, 9);
             assert_eq!(
                 try_read(&mut bus, 4, track, 1, 9).unwrap(),
@@ -5240,8 +5367,7 @@ mod tests {
         // Between tracks no ID field passes under the head.
         for pcn in [1, 3, 41, 79] {
             bus_seek(&mut bus, 0, pcn);
-            bus_command(&mut bus, &[0x4A, 0]);
-            assert_eq!(bus_results(&mut bus, 7), [0x40, 1, 0, pcn, 0, 1, 2]);
+            assert_eq!(bus_read_id(&mut bus, 0), [0x40, 1, 0, pcn, 0, 1, 2]);
             for c in [pcn / 2, pcn] {
                 assert_eq!(
                     try_read(&mut bus, 0, c, 0, 1).unwrap_err(),
@@ -5315,8 +5441,7 @@ mod tests {
             swap_fdc(&mut restored).drive_type(0),
             Some(DriveType::HD1200)
         );
-        bus_command(&mut restored, &[0x4A, 0]);
-        assert_eq!(bus_results(&mut restored, 7), [0, 0, 0, 11, 0, 1, 2]);
+        assert_eq!(bus_read_id(&mut restored, 0), [0, 0, 0, 11, 0, 1, 2]);
         let image = patterned(FloppyGeometry::DD360, 0x36);
         let offset = FloppyGeometry::DD360.chs_to_offset(11, 0, 5);
         assert_eq!(
@@ -5348,5 +5473,207 @@ mod tests {
         bus_command(&mut bus, &[0x04, 0]);
         assert_eq!(bus_results(&mut bus, 1), [ST3_READY]);
         assert_eq!(bus.port_read(DIR_CCR, 1).unwrap(), 0x80);
+    }
+
+    /// Issue READ ID and check that it stays in execution, busy and without
+    /// INT, until exactly `ticks` after the command, then return its result.
+    fn timed_read_id(bus: &mut MockBus, unit_head: u8, ticks: u64) -> Vec<u8> {
+        let start = bus.clock();
+        bus_command(bus, &[0x4A, unit_head]);
+        assert!(
+            !bus.device().irq_pending(),
+            "no INT with the last command byte"
+        );
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_BUSY));
+        assert_eq!(
+            bus.device().next_event(bus.clock()),
+            NextEvent::At(VClock(start.0 + ticks))
+        );
+        bus.tick(ticks - 1);
+        assert!(!bus.device().irq_pending(), "the search is still running");
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_BUSY));
+        bus.tick(1);
+        assert!(bus.device().irq_pending());
+        assert_eq!(bus.device().next_event(bus.clock()), NextEvent::Dormant);
+        assert_eq!(
+            bus.port_read(MSR, 1).unwrap(),
+            u32::from(MSR_RQM | MSR_DIO | MSR_BUSY)
+        );
+        bus_results(bus, 7)
+    }
+
+    /// One sector period of an 18-sector track at 300 rpm: the PIT input
+    /// clock (14.31818 MHz / 12) over 90 sectors per second, rounded up.
+    const HD1440_SECTOR_TICKS: u64 = 13_258;
+    /// One sector period of a 9-sector track at 300 rpm (45 sectors per second).
+    const DD720_SECTOR_TICKS: u64 = 26_516;
+    /// Two revolutions at 300 rpm (0.4 s of PIT input clocks, rounded up).
+    const TWO_REVOLUTIONS_300_RPM: u64 = 477_273;
+    /// Two revolutions at 360 rpm (1/3 s of PIT input clocks, rounded up).
+    const TWO_REVOLUTIONS_360_RPM: u64 = 397_728;
+
+    #[test]
+    fn read_id_interrupts_after_its_id_search_not_with_the_last_command_byte() {
+        let mut bus = MockBus::new(Box::new(ready_fdc(Vec::new())));
+        bus.tick(1_000);
+        assert_eq!(
+            timed_read_id(&mut bus, 0, HD1440_SECTOR_TICKS),
+            [0, 0, 0, 0, 0, 1, 2]
+        );
+        assert!(!bus.device().irq_pending());
+    }
+
+    #[test]
+    fn read_id_missing_address_mark_comes_after_two_revolutions() {
+        // A 1.44 MB medium probed at 250 kbps first, then at 500 kbps, as
+        // Windows 95's protected-mode floppy driver does.
+        let mut bus = typed_bus(
+            DriveType::HD1440,
+            vec![Drive::new(FloppyGeometry::HD1440, Vec::new())],
+            2,
+        );
+        assert_eq!(
+            timed_read_id(&mut bus, 0, TWO_REVOLUTIONS_300_RPM),
+            [0x40, 1, 0, 0, 0, 1, 2]
+        );
+        bus.port_write(DIR_CCR, 1, 0).unwrap();
+        assert_eq!(
+            timed_read_id(&mut bus, 0, HD1440_SECTOR_TICKS),
+            [0, 0, 0, 0, 0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn read_id_search_follows_the_drive_rotation_speed() {
+        // The 1.2 MB drive turns at 360 rpm: 15 sectors give the same sector
+        // period as 18 at 300 rpm; a 40-track medium between tracks has no ID.
+        let mut bus = typed_bus(
+            DriveType::HD1200,
+            vec![
+                Drive::new(FloppyGeometry::HD1200, Vec::new()),
+                Drive::new(FloppyGeometry::DD360, Vec::new()),
+            ],
+            0,
+        );
+        assert_eq!(
+            timed_read_id(&mut bus, 0, HD1440_SECTOR_TICKS),
+            [0, 0, 0, 0, 0, 1, 2]
+        );
+        swap_fdc(&mut bus).insert(0, 1).unwrap();
+        bus.port_write(DIR_CCR, 1, 1).unwrap();
+        bus_seek(&mut bus, 0, 3);
+        assert_eq!(
+            timed_read_id(&mut bus, 0, TWO_REVOLUTIONS_360_RPM),
+            [0x40, 1, 0, 3, 0, 1, 2]
+        );
+        // A 720 KB medium at 250 kbps in its own drive: 9 sectors at 300 rpm.
+        let mut bus = typed_bus(
+            DriveType::DD720,
+            vec![Drive::new(FloppyGeometry::DD720, Vec::new())],
+            2,
+        );
+        assert_eq!(
+            timed_read_id(&mut bus, 0, DD720_SECTOR_TICKS),
+            [0, 0, 0, 0, 0, 1, 2]
+        );
+    }
+
+    #[test]
+    fn dor_reset_and_eject_end_a_running_id_search() {
+        let mut bus = MockBus::new(Box::new(ready_fdc(Vec::new())));
+        bus_command(&mut bus, &[0x4A, 0]);
+        bus.port_write(DOR, 1, 0x18).unwrap();
+        assert_eq!(bus.device().next_event(bus.clock()), NextEvent::Dormant);
+        bus.tick(TWO_REVOLUTIONS_300_RPM);
+        assert!(!bus.device().irq_pending());
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_RQM));
+
+        // Without the disk no index pulse ends the search; a new disk starts
+        // it again from the insertion.
+        let mut bus = swap_bus();
+        bus_command(&mut bus, &[0x4A, 0]);
+        swap_fdc(&mut bus).eject(0).unwrap();
+        assert_eq!(bus.device().next_event(bus.clock()), NextEvent::Dormant);
+        bus.tick(TWO_REVOLUTIONS_300_RPM);
+        assert!(!bus.device().irq_pending());
+        assert_eq!(bus.port_read(MSR, 1).unwrap(), u32::from(MSR_BUSY));
+        let saved = bus.device().save();
+        bus.device_mut().restore(&saved).unwrap();
+        swap_fdc(&mut bus).insert(0, 0).unwrap();
+        assert_eq!(
+            bus.device().next_event(bus.clock()),
+            NextEvent::At(VClock(bus.clock().0 + HD1440_SECTOR_TICKS))
+        );
+        bus.tick(HD1440_SECTOR_TICKS);
+        assert_eq!(bus_results(&mut bus, 7), [0, 0, 0, 0, 0, 1, 2]);
+    }
+
+    #[test]
+    fn snapshot_rejects_read_id_deadline_during_pending_read_data_atomically() {
+        rejects_read_id_deadline_during_pending_data(0x46);
+    }
+
+    #[test]
+    fn snapshot_rejects_read_id_deadline_during_pending_write_data_atomically() {
+        rejects_read_id_deadline_during_pending_data(0x45);
+    }
+
+    fn rejects_read_id_deadline_during_pending_data(opcode: u8) {
+        let mut bus = swap_bus();
+        bus_command(&mut bus, &[opcode, 0, 0, 0, 1, 2, 1, 0x1B, 0xFF]);
+        assert_eq!(swap_fdc(&mut bus).phase, Phase::Execution);
+        assert!(
+            swap_fdc(&mut bus).pending_read.is_some() || swap_fdc(&mut bus).pending_write.is_some()
+        );
+        let before = bus.device().save();
+        let mut invalid = before.clone();
+        let end = invalid.len();
+        invalid[end - 8..].copy_from_slice(&HD1440_SECTOR_TICKS.to_le_bytes());
+        let error = bus
+            .device_mut()
+            .restore(&invalid)
+            .expect_err("DMA cannot carry an ID-search deadline");
+        assert!(error.to_string().contains("inconsistent command phase"));
+        assert_eq!(bus.device().save(), before, "rejected restore is atomic");
+    }
+
+    #[test]
+    fn snapshot_keeps_a_running_id_search_and_its_deadline() {
+        let mut bus = swap_bus();
+        bus.tick(500);
+        bus_command(&mut bus, &[0x4A, 0]);
+        bus.tick(1_000);
+        let saved = bus.device().save();
+        assert_eq!(saved[0], SNAPSHOT_VERSION);
+        let due = VClock(500 + HD1440_SECTOR_TICKS);
+        assert_eq!(bus.device().next_event(bus.clock()), NextEvent::At(due));
+
+        let mut restored = swap_bus();
+        restored.tick(1_500);
+        restored.device_mut().restore(&saved).unwrap();
+        assert_eq!(restored.device().save(), saved);
+        assert_eq!(
+            restored.device().next_event(restored.clock()),
+            NextEvent::At(due)
+        );
+        restored.tick(HD1440_SECTOR_TICKS - 1_000 - 1);
+        assert!(!restored.device().irq_pending());
+        restored.tick(1);
+        assert!(restored.device().irq_pending());
+        assert_eq!(bus_results(&mut restored, 7), [0, 0, 0, 0, 0, 1, 2]);
+
+        // A deadline needs a running READ ID on mounted media.
+        let end = saved.len();
+        let mut idle = swap_bus().device().save();
+        let idle_end = idle.len();
+        idle[idle_end - 8..].copy_from_slice(&saved[end - 8..]);
+        assert!(restored.device_mut().restore(&idle).is_err());
+        let mut ejected = swap_bus();
+        bus_command(&mut ejected, &[0x4A, 0]);
+        swap_fdc(&mut ejected).eject(0).unwrap();
+        let mut parked = ejected.device().save();
+        let parked_end = parked.len();
+        parked[parked_end - 8..].copy_from_slice(&saved[end - 8..]);
+        assert!(restored.device_mut().restore(&parked).is_err());
     }
 }

@@ -40,11 +40,11 @@ const FETCH_SCRIPT: &str = include_str!("../../../vendor/vgabios/fetch.sh");
 // (it stopped at 880Ah before).
 const PROBE_GOLDEN_STOP: (u64, u64) = (0x0000, 0x88A9);
 const PROBE_GOLDEN_LINES: usize = 14;
-const PROBE_GOLDEN_RETIRED: u64 = 10_524_099;
+const PROBE_GOLDEN_RETIRED: u64 = 10_532_201;
 const PROBE_GOLDEN_TEXT_SHA256: &str =
-    "df1f232b9cd4b8be1c849998ee11b844576611b05f9282a2094bbc70cb8a86d8";
+    "4af852378d33dbe888e11cdc55480da923c182fbb12d89378b4e1c760601fc23";
 // The mode 13h stage moved this from 10,396,703; the 0Dh frames are unchanged.
-const SCROLL_GOLDEN_RETIRED: u64 = 10_688_267;
+const SCROLL_GOLDEN_RETIRED: u64 = 10_698_723;
 const SCROLL_FRAME_SHA256: [&str; 5] = [
     "7723e850306f8e31a0fce846b020d7ad4969c9f34093f037a807f33744d44f54",
     "4cd1269be99016a508dd720dd327b6a0cf86f51608954f05582cbf0e6d4ffad8",
@@ -239,10 +239,10 @@ const VIDEO_BIOS_SEGMENT: u16 = 0xC000;
 /// The video BIOS times the tone by counting port 61h bit 4 refresh toggles
 /// (one per 18 PIT clocks), 32085 of them, for 31/64 s: 577,530 PIT clocks,
 /// 417 short of 31/64 s. The run is deterministic, so the measured length is
-/// pinned: 577,819 PIT clocks, 289 longer than the count. Interrupts stay
+/// pinned: 577,872 PIT clocks, 342 longer than the count. Interrupts stay
 /// enabled during the tone; while the CPU serves a timer interrupt, bit 4 can
 /// flip twice unseen, so the loop misses toggles and counts its 32085 late.
-const BEL_GOLDEN_PIT_CLOCKS: u64 = 577_819;
+const BEL_GOLDEN_PIT_CLOCKS: u64 = 577_872;
 /// The tone's nominal length, and how close the pinned one must stay to it.
 const BEL_SECONDS: (u64, u64) = (31, 64);
 const BEL_TOLERANCE_PERCENT: u64 = 1;
