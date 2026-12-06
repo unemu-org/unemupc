@@ -803,7 +803,7 @@ bash scripts/ci-gate.sh fmt
 bash scripts/ci-gate.sh guard                    # publication, crate boundaries and core host interfaces (self-tests and checks)
 bash scripts/ci-gate.sh clippy
 bash scripts/ci-gate.sh deny                     # advisories, licences, bans, sources; all features
-bash scripts/ci-gate.sh tests
+bash scripts/ci-gate.sh tests                    # workspace tests with the goldens' counter features (shared artifacts), plus release device tests
 bash scripts/ci-gate.sh fixtures                 # build/hash-check BIOSes, FreeDOS, test386, XTIDE, HDD, VGA BIOS, open AT BIOS, at-pm-test, at-loadall-test, at-privilege-test, vga-modex-test, source archives
 bash scripts/ci-gate.sh goldens                  # slow tests in the test profile; requires fixtures
 ```

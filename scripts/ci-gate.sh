@@ -46,8 +46,10 @@ case "$step" in
     tests)
         # Release builds keep a few behaviours that debug builds assert against
         # (devices ignore an earlier clock); run the device tests in both.
+        # The counter features match the goldens gate, so both gates share one
+        # set of test-profile artifacts; a second set does not fit the runner.
         gate_command+=(bash -euc '
-            cargo test --locked --profile test --workspace
+            cargo test --locked --profile test --workspace --features pc-harness/jit-counters,machine-file/jit-counters
             cargo test --locked --release -p devices
         ')
         ;;
