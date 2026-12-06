@@ -59,6 +59,24 @@ class TierUpAndCodegen(unittest.TestCase):
             "\x1b[1m\x1b[32m     Running\x1b[0m \x1b[1m`rustc --crate-name x86jit_core "
             "--crate-type lib -C codegen-units=1 core.rs`\x1b[0m"))
 
+    def test_core_feature_check_requires_artifacts_and_rejects_any_test_hooks(self):
+        check = bench["verify_core_features"]
+        def artifact(features, fresh=False, name="x86jit_core"):
+            return json.dumps(dict(reason="compiler-artifact", target=dict(name=name),
+                                   features=features, fresh=fresh))
+        for fresh in [False, True]:
+            self.assertTrue(check(artifact([], fresh)))
+            self.assertTrue(check(artifact(["other-feature"], fresh)))
+            self.assertFalse(check(artifact(["test-hooks"], fresh)))
+        clean = artifact([])
+        for text in ["", "Fresh x86jit-core v0.4.0", artifact([], name="x86jit_cranelift"),
+                     artifact(None), artifact("other-feature"),
+                     clean + "\n" + artifact(["test-hooks"]),
+                     artifact(["test-hooks"]) + "\n" + clean]:
+            with self.subTest(text=text):
+                self.assertFalse(check(text))
+        self.assertTrue(check("cargo diagnostic\n" + clean))
+
     def test_build_checks_verbose_output_without_an_extra_build(self):
         for flag, succeeds, colored in [("-C codegen-units=1", True, False),
                                         ("-C codegen-units=16", False, False),
@@ -89,6 +107,8 @@ class TierUpAndCodegen(unittest.TestCase):
                         running = "\x1b[1m\x1b[32m     Running\x1b[0m \x1b[1m" if colored else "     Running "
                         log.write_text(f"{running}`rustc --crate-name x86jit_core --crate-type lib {flag} core.rs`\n"
                                        if "test" in command else "Fresh x86jit-core v0.4.0\n")
+                        with log.open("a") as output:
+                            output.write(json.dumps(dict(reason="compiler-artifact", target=dict(name="x86jit_core"), features=[])) + "\n")
                 errors = io.StringIO()
                 with patch.dict(bench, quiet=cargo), patch.dict(os.environ, {"BENCH_CARGO": "cargo"}), contextlib.redirect_stderr(errors):
                     if succeeds:
@@ -98,6 +118,22 @@ class TierUpAndCodegen(unittest.TestCase):
                             bench["build"](root, root / "target", sha, args, "A")
                 self.assertEqual(len(commands), 3)
                 self.assertIn("x86jit-core codegen-units=1: " + ("yes" if succeeds else "no"), errors.getvalue())
+                if succeeds:
+                    (example.parent / "served_vga_stores.rs").touch()
+                    args.workloads = ["open", "win95-boot"]
+                    for target in ["user_media_win95", "cpu_speed_ceiling", "served_vga_stores", "unemupc"]:
+                        for missing in [False, True]:
+                            def contaminated(command, log, **kwargs):
+                                cargo(command, log, **kwargs)
+                                if target in command:
+                                    lines = log.read_text().splitlines()
+                                    lines = [line for line in lines if not line.startswith('{"reason": "compiler-artifact"')]
+                                    if not missing:
+                                        lines.append(json.dumps(dict(reason="compiler-artifact", target=dict(name="x86jit_core"), features=["test-hooks"], fresh=True)))
+                                    log.write_text("\n".join(lines) + "\n")
+                            with self.subTest(target=target, missing=missing), patch.dict(bench, quiet=contaminated), patch.dict(os.environ, {"BENCH_CARGO": "cargo"}), contextlib.redirect_stderr(io.StringIO()):
+                                with self.assertRaisesRegex(ValueError, "x86jit-core.*test-hooks"):
+                                    bench["build"](root, root / "target", sha, args, "A")
                 backend.write_text("older backend")
                 with self.assertRaisesRegex(ValueError, "lacks the synchronous JIT tier-up hook"):
                     bench["build"](root, root / "target", sha, args, "A")

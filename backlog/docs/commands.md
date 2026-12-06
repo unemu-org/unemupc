@@ -314,8 +314,8 @@ cargo run --offline -p unemupc -- --bios /path/to/bios.bin --allow-unlisted-firm
 cargo run --offline -p unemupc -- machine check machines/at-freedos.toml
 cargo test --workspace                       # unit + golden + integration
 cargo test --release -p devices              # release-only device behaviour (CI runs it too)
-cargo test --workspace -- --ignored          # slow goldens: BIOS POST, FreeDOS boot, DOS sessions
-UNEMUPC_REQUIRE_FIXTURES=1 cargo test --workspace -- --include-ignored # CI goldens lane: every fixture test and the goldens; fail if a fixture is missing
+cargo test --workspace --features pc-harness/jit-counters,machine-file/jit-counters -- --ignored # slow goldens: BIOS POST, FreeDOS boot, DOS sessions
+UNEMUPC_REQUIRE_FIXTURES=1 cargo test --workspace --features pc-harness/jit-counters,machine-file/jit-counters -- --include-ignored # CI goldens lane: every fixture test and the goldens; fail if a fixture is missing
 # Corrected per-clock oracle versus production deadlines (no environment gate):
 UNEMUPC_REQUIRE_FIXTURES=1 cargo test --offline -p pc-harness --test scheduler_ab -- --include-ignored --nocapture
 # Opt-in host timing only, BIOS POST and FreeDOS prompt, median of three per engine:
@@ -1071,7 +1071,14 @@ Each build captures verbose Cargo output and checks the `x86jit-core` rustc
 invocation for `-C codegen-units=1`, as required by the workspace release profile
 override. The log prints `x86jit-core codegen-units=1: yes/no` for each variant;
 a missing compile invocation or different codegen-unit count aborts the run.
-No extra build is needed for this check.
+Each measured build (both open examples, the Windows 95 test binary, and the
+CLI) also checks Cargo's JSON `compiler-artifact` records for `x86jit-core`.
+Every record, including a reused artifact, must omit `test-hooks` from its
+`features`; missing records or enabled hooks abort the run. This keeps the
+interpreter code generation representative of user builds. Bench builds leave
+`jit-counters` disabled; counter assertions run with
+`--features pc-harness/jit-counters,machine-file/jit-counters` in the goldens lane.
+No extra build is needed for these checks.
 Uncommitted changes are excluded. The selected ref must contain the open probes'
 `UNEMUPC_PROBE_ENGINE` and startup-count hooks. The 286 reference cases always use
 the interpreter because the host JIT requires a 386 or newer CPU. The open table

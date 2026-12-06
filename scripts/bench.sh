@@ -303,6 +303,22 @@ def verify_codegen_units(text):
         for line in commands)
 
 
+def verify_core_features(text):
+    artifacts = []
+    for line in text.splitlines():
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "x86jit_core":
+            artifacts.append(msg)
+    # Fresh artifacts still describe the features of the linked core. Require
+    # evidence from every build so a different feature set cannot slip through.
+    return bool(artifacts) and all(
+        isinstance(msg.get("features"), list) and "test-hooks" not in msg["features"]
+        for msg in artifacts)
+
+
 def build(source, target, sha, args, label):
     manifest = source / "Cargo.toml"
     old = re.search(r'x86jit-core\s*=.*?rev\s*=\s*"([0-9a-f]{40})"', manifest.read_text())[1]
@@ -334,6 +350,10 @@ def build(source, target, sha, args, label):
         text = log.read_text()
         if params[0] in ("build", "test"):
             compile_logs.append(text)
+            verified = verify_core_features(text)
+            print(f"{label}: {name}: x86jit-core without test-hooks: {'yes' if verified else 'no'}", file=sys.stderr, flush=True)
+            if not verified:
+                raise ValueError(f"{name}: x86jit-core artifacts did not prove test-hooks is disabled; build the measured targets without jit-counters")
         artifacts = []
         for line in text.splitlines():
             try:
@@ -813,6 +833,7 @@ def selftest():
                         targets.append(kwargs["env"]["CARGO_TARGET_DIR"])
                         name = "cpu_speed_ceiling" if "--example" in command else "user_media_win95"
                         with log.open("a") as output:
+                            output.write(json.dumps(dict(reason="compiler-artifact", target=dict(name="x86jit_core"), features=[])) + "\n")
                             output.write(json.dumps(dict(reason="compiler-artifact", target=dict(name=name), executable=str(kwargs["cwd"] / name))) + "\n")
                     elif command[0] == "/usr/bin/time":
                         self.assertEqual(sum("metadata" in c for c in commands), 2)

@@ -329,6 +329,7 @@ fn cached_retraces_match_full_capture_pixels_and_serials_on_both_engines() {
             "off-screen writes keep the serial"
         );
         if engine == CpuEngine::Jit {
+            #[cfg(feature = "jit-counters")]
             assert!(
                 cached
                     .assembled_for_test()
@@ -413,6 +414,7 @@ fn capture_instruction_workload() {
         );
         machine.frame(DisplayId(0)).unwrap();
     }
+    #[cfg(feature = "jit-counters")]
     assert!(
         machine
             .assembled_for_test()
@@ -936,6 +938,7 @@ fn capture_guest_instruction_workload() {
         })
         .min()
         .unwrap();
+    #[cfg(feature = "jit-counters")]
     if engine == CpuEngine::Jit {
         assert!(
             machine

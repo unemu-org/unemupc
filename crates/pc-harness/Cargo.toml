@@ -50,4 +50,3 @@ assembly = { workspace = true, features = ["reference-scheduler", "test-support"
 # Keep compiled-engine capture verification in the PC harness layer.
 unemu-pc-core = { workspace = true, features = ["test-support"] }
 unemu-core-api.workspace = true
-cpu = { workspace = true, features = ["jit-counters"] }
