@@ -649,9 +649,11 @@ carries. It is published as an open installation diskette:
 `fa9d5fb61f4b8c39f3ec14637ed56442c9a1dc43bd7b8a0664e6df31a5cefec9`) holds
 the 1.44M floppy image `vmdisp9x.img` (volume label `VMDISP9X`, SHA-256
 `29f9cc29aabb2d79e9819059954a53cf3f25de3de30e5126b088227641c1778c`), licence
-expression `MIT AND MIT-0 AND LicenseRef-SGI-B-2.0 AND Unlicense`. Installing
-the driver from that diskette in drive A: (Display properties, Change, Have
-Disk) has not been tried yet; this test still reads the unpacked package
+expression `MIT AND MIT-0 AND LicenseRef-SGI-B-2.0 AND Unlicense`. The
+maintainer installed the driver from that diskette in drive A: (Display
+properties, Settings, Advanced, Adapter, Change, Have Disk) on the Windows 95
+OSR2 system with the Bochs VBE card, and Quake then ran from an MS-DOS
+Prompt window (2026-12-07, JIT). This test still reads the unpacked package
 directory. It starts from a copy of the first retained directory it is
 given: `UNEMUPC_USER_WIN95_STAGE4_DIR` (stage 4's result); else
 `UNEMUPC_USER_WIN95_STAGE3_DIR`, after which it runs stage 4; else
