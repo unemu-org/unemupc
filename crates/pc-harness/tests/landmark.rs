@@ -24,7 +24,7 @@ use std::{
 };
 
 const ENTRY_ID: &str = "landmark-rom-post-at-1.2.0";
-const CPU_REV: &str = "4537b8ee0970f8dc9190ded0f8f41b4a88af3de1";
+const CPU_REV: &str = "a69ec630a3e965169b8450a745f2768dda8f7da4";
 const STEP_BUDGET: u64 = 30_000_000;
 // Historical Application Real16 prefix after the PIT refresh calibration.
 const REAL16_GOLDEN_RETIRED: u64 = 15_785_137;
