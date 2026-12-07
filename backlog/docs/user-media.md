@@ -641,7 +641,18 @@ fork's `unemu/BUILD.md` pins the toolchain (Open Watcom v2 from nixpkgs)
 and `unemu/build.sh` rebuilds that file byte for byte and checks its hash;
 see the DOS-window finding below for what the fork changes. Every other file
 of the package is upstream's. Without that variable the
-test skips. It starts from a copy of the first retained directory it is
+test skips. The fork's later release `v1.2025.0.119-unemu5` keeps that
+`vesamini.vxd` and adds the licence notices of the parts the package
+carries. It is published as an open installation diskette:
+`unemu/media/ibm-pc/vmdisp9x:1.2025.0.119-unemu5-r1` (alias
+`:1.2025.0.119-unemu5`, manifest SHA-256
+`fa9d5fb61f4b8c39f3ec14637ed56442c9a1dc43bd7b8a0664e6df31a5cefec9`) holds
+the 1.44M floppy image `vmdisp9x.img` (volume label `VMDISP9X`, SHA-256
+`29f9cc29aabb2d79e9819059954a53cf3f25de3de30e5126b088227641c1778c`), licence
+expression `MIT AND MIT-0 AND LicenseRef-SGI-B-2.0 AND Unlicense`. Installing
+the driver from that diskette in drive A: (Display properties, Change, Have
+Disk) has not been tried yet; this test still reads the unpacked package
+directory. It starts from a copy of the first retained directory it is
 given: `UNEMUPC_USER_WIN95_STAGE4_DIR` (stage 4's result); else
 `UNEMUPC_USER_WIN95_STAGE3_DIR`, after which it runs stage 4; else
 `UNEMUPC_USER_WIN95_STAGE2_DIR`, after which it runs stages 3 and 4; else
